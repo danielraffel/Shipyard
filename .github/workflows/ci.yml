@@ -68,6 +68,8 @@ jobs:
         env:
           # With GITHUB_EVENT_NAME and GITHUB_REPOSITORY, a fork PR skips self-hosted legs.
           PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          # The merge of the version pull request waits for its Release run.
+          HEAD_COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
           # macos (default): only the macOS ARM64 test leg. Set the repo
           # variable CI_PLATFORM_FOCUS=all to resume Linux, Windows and coverage.
           PLATFORM_FOCUS: ${{ inputs.platform_focus || vars.CI_PLATFORM_FOCUS || 'macos' }}
@@ -84,8 +86,10 @@ jobs:
   # self-hosted runners, and GitHub assigns a freed runner to any matching
   # queued job, not the oldest. A step inside `test` cannot yield (the job
   # already owns the runner), so the wait lives here, on a hosted runner.
-  # Only pull request rows that target a self-hosted pool need it
-  # (`release_pool_matrix_json`); every other row is scheduled by `test`
+  # Only self-hosted rows of a pull request, or of the push that merges the
+  # version pull request, need it (`release_pool_matrix_json`). That push waits
+  # up to 10 minutes for its own Release run, which its tag starts seconds
+  # later. Every other row is scheduled by `test`
   # without waiting. This job is advisory: it never fails the run (its
   # script fails open, `continue-on-error` covers a checkout or timeout
   # failure) and `test-release-pool` runs whatever this job's result is.
@@ -110,10 +114,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           POOL_MATRIX_JSON: ${{ needs.resolve-runners.outputs.release_pool_matrix_json }}
+          RELEASE_SHA: ${{ github.event_name == 'push' && github.sha || '' }}
         run: python3 scripts/release_priority_gate.py
 
-  # Rows that never share the Release runner pool (hosted rows, pushes,
-  # manual dispatches). They do not wait for `release-priority`.
+  # Rows that never wait for a Release (hosted rows, other pushes, manual
+  # dispatches). They do not wait for `release-priority`.
   test:
     needs: resolve-runners
     if: needs.resolve-runners.outputs.has_other_rows == 'true'
@@ -129,7 +134,7 @@ jobs:
           fetch-depth: 0
       - uses: ./.github/actions/ci-test
 
-  # Pull request rows on the self-hosted pool Release also uses. Same check
+  # The rows that wait for a Release, on the self-hosted pool it also uses. Same check
   # name as `test` (the required `Test macOS ARM64` context is unchanged);
   # the matrices are disjoint, so exactly one job reports each name.
   # `!cancelled()` lets it run when `release-priority` failed or was skipped.

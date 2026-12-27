@@ -14,6 +14,10 @@ each queued or running run, counting only jobs that are still `queued` and ask
 for a label set that overlaps a PR row's self-hosted labels. A Release that is
 running hosted work only does not hold anything back.
 
+The push that merges the version pull request starts before its Release run
+exists. With `--release-sha` the gate waits for the Release run of that commit
+until its Mac job has started, so "no Release yet" holds instead of passing.
+
 It never blocks for long and never fails: one monotonic deadline covers every
 API read and every sleep, and after `--max-wait` seconds, or on any error
 (including malformed input or a malformed API reply), it exits 0 and the PR
@@ -139,10 +143,39 @@ def release_demand(
     return found
 
 
+def release_not_started(
+    fetch: Fetch, pool: list[LabelSet], budget: Budget, sha: str
+) -> str:
+    """What the Release run of `sha` still waits for; "" once a Mac job of it
+    has started, or the run has ended."""
+    runs = fetch(
+        f"actions/workflows/{RELEASE_WORKFLOW}/runs?head_sha={sha}&per_page=20",
+        budget.request_timeout(),
+    )["workflow_runs"]
+    if not runs:
+        return "its Release run does not exist yet"
+    run = max(runs, key=lambda item: int(item["id"]))
+    if run["status"] == "completed":
+        return ""
+    jobs = fetch(
+        f"actions/runs/{int(run['id'])}/jobs?filter=latest&per_page=100",
+        budget.request_timeout(),
+    )["jobs"]
+    if any(
+        job.get("status") in ("in_progress", "completed")
+        and job.get("conclusion") != "skipped"
+        and _competes(job.get("labels") or [], pool)
+        for job in jobs
+    ):
+        return ""
+    return f"Release run {run['id']} has not started its Mac job"
+
+
 def wait_for_release(
     fetch: Fetch,
     pool: list[LabelSet],
     *,
+    release_sha: str = "",
     max_wait: float,
     interval: float,
     clock: Callable[[], float] = time.monotonic,
@@ -161,16 +194,21 @@ def wait_for_release(
                 )
                 return "timeout"
             try:
-                demand = release_demand(fetch, pool, budget, wall)
+                if release_sha:
+                    reason = release_not_started(fetch, pool, budget, release_sha)
+                else:
+                    demand = release_demand(fetch, pool, budget, wall)
+                    reason = "Release run(s) " + ", ".join(
+                        f"{run_id} ({n} job(s))" for run_id, n in demand
+                    ) if demand else ""
             except DeadlineExceeded:
                 continue  # the top of the loop reports the timeout
-            if not demand:
+            if not reason:
                 return "clear"
             remaining = budget.remaining()
             if remaining <= 0:
                 continue
-            ids = ", ".join(f"{run_id} ({n} job(s))" for run_id, n in demand)
-            log(f"release-priority gate: yielding the Macs to Release run(s) {ids}")
+            log(f"release-priority gate: yielding the Macs: {reason}")
             sleep(min(interval, remaining))
     except Exception as exc:  # noqa: BLE001 - fail open on any problem
         log(f"release-priority gate: cannot read Release state ({exc!r}); proceeding")
@@ -196,16 +234,22 @@ def _github_fetch(repo: str, token: str) -> Fetch:
 def main(argv: Iterable[str] | None = None) -> int:
     try:
         parser = argparse.ArgumentParser(description=__doc__)
-        parser.add_argument("--max-wait", type=float, default=20 * 60)
+        parser.add_argument(
+            "--release-sha", default=os.environ.get("RELEASE_SHA", "").strip()
+        )
+        parser.add_argument("--max-wait", type=float, default=None)
         parser.add_argument("--interval", type=float, default=30)
         parser.add_argument(
             "--pool-matrix-json", default=os.environ.get("POOL_MATRIX_JSON", "")
         )
         args = parser.parse_args(list(argv) if argv is not None else None)
 
+        max_wait = args.max_wait
+        if max_wait is None:
+            max_wait = (10 if args.release_sha else 20) * 60
         pool = pool_label_sets(args.pool_matrix_json)
         if not pool:
-            print("release-priority gate: no self-hosted PR row; nothing to hold")
+            print("release-priority gate: no self-hosted row; nothing to hold")
             return 0
         repo = os.environ.get("GITHUB_REPOSITORY", "")
         token = os.environ.get("GH_TOKEN", "")
@@ -214,7 +258,8 @@ def main(argv: Iterable[str] | None = None) -> int:
             return 0
         result = wait_for_release(
             _github_fetch(repo, token), pool,
-            max_wait=args.max_wait, interval=args.interval,
+            release_sha=args.release_sha,
+            max_wait=max_wait, interval=args.interval,
         )
         print(f"release-priority gate: {result}")
     except Exception as exc:  # noqa: BLE001 - advisory: never fail the run

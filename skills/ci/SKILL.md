@@ -5021,9 +5021,10 @@ Release job.
 How it is wired in `ci.yml`:
 
 - `ci_matrix.py` splits the CI matrix by event and label. Rows of a pull
-  request whose selector carries `self-hosted` go to
-  `release_pool_matrix_json`; every other row (hosted rows, pushes, manual
-  runs, merge groups) goes to `other_matrix_json`.
+  request, or of the push that merges the version pull request, whose selector
+  carries `self-hosted` go to `release_pool_matrix_json`; every other row
+  (hosted rows, other pushes, manual runs, merge groups) goes to
+  `other_matrix_json`.
 - `test` runs `other_matrix_json` and needs only `resolve-runners`, so those
   rows never wait. `test-release-pool` runs `release_pool_matrix_json`. Both are
   named `Test <matrix name>` (the matrix row's `name`) and run the same steps (the shared
@@ -5040,6 +5041,11 @@ How it is wired in `ci.yml`:
   `created_at`) is treated as abandoned. One monotonic 20-minute deadline covers
   every API read and sleep; no request starts after it, and each request's
   timeout is capped by what is left. Any error fails open.
+- The push that merges the version pull request (`HEAD_COMMIT_MESSAGE` names
+  `release/version-at-land`) also waits, because its CI run starts seconds before
+  its Release run exists. `RELEASE_SHA` makes the gate wait for the Release run
+  of that commit until its Mac job starts or the run ends, at most 10 minutes.
+  Then the Mac test runs anyway.
 
 PR jobs already queued when the release starts still compete with it until they
 drain. A runner label only Release uses would remove that last race; that is a
