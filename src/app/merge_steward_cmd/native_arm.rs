@@ -543,6 +543,17 @@ fn consider_candidate(
         }
         skip @ ArmVerdict::Skip(_) => skip,
     };
+    if verdict == ArmVerdict::Arm
+        && let Some(reason) = record_hold(pr)
+    {
+        return NativeArmResult {
+            number,
+            head_sha,
+            outcome: "skipped".to_owned(),
+            skip: Some(ArmSkip::RecordHold { reason }),
+            error: None,
+        };
+    }
     let verdict = if verdict == ArmVerdict::Arm {
         use super::base_mergeability::BaseMergeability;
         match super::base_mergeability::read(actions, replay_cache, repo, base, pr) {
@@ -569,18 +580,6 @@ fn consider_candidate(
                 };
             }
         }
-    } else {
-        verdict
-    };
-    let verdict = if verdict == ArmVerdict::Arm
-        && !(apply
-            && same_head
-            && autonomy
-                .and_then(super::autonomy_pass::Control::clamped_now)
-                .is_some())
-        && let Some(reason) = record_hold(pr)
-    {
-        ArmVerdict::Skip(ArmSkip::RecordHold { reason })
     } else {
         verdict
     };

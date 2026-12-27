@@ -60,7 +60,7 @@ fn read_setting(global_dir: &Path, repo: &str) -> Result<Option<RepoSetting>, ()
     if !valid_list(&setting.branches)
         || !valid_list(&setting.paths)
         || !valid_list(&setting.release_branches)
-        || !(1..=7 * 24 * 60).contains(&setting.max_wait_minutes)
+        || !(1..=360).contains(&setting.max_wait_minutes)
     {
         return Err(());
     }
@@ -147,7 +147,7 @@ pub(super) fn check(
     if detail.release_label {
         return Outcome::Admit(Some("record_hold_release".to_owned()));
     }
-    match open_release(actions, repo, &setting.release_branches) {
+    match open_release(actions, repo, &observation.base, &setting.release_branches) {
         Ok(true) => return Outcome::Admit(Some("record_hold_release".to_owned())),
         Ok(false) => {}
         Err(()) => return unreadable("releases"),
@@ -317,7 +317,12 @@ fn ledger_only(
     Err(())
 }
 
-fn open_release(actions: &GitHubActions, repo: &str, branches: &[String]) -> Result<bool, ()> {
+fn open_release(
+    actions: &GitHubActions,
+    repo: &str,
+    base: &str,
+    branches: &[String],
+) -> Result<bool, ()> {
     for page in 1..=MAX_PAGES {
         let value = gh_json(
             actions,
@@ -330,8 +335,17 @@ fn open_release(actions: &GitHubActions, repo: &str, branches: &[String]) -> Res
         .map_err(|_| ())?;
         let rows = value.as_array().ok_or(())?;
         for row in rows {
+            let head_repo = match row.pointer("/head/repo/full_name").and_then(Value::as_str) {
+                Some(repo) => repo,
+                None if row.pointer("/head/repo").is_some_and(Value::is_null) => continue,
+                None => return Err(()),
+            };
             let branch = row.pointer("/head/ref").and_then(Value::as_str).ok_or(())?;
-            if branches.iter().any(|release| release == branch) {
+            let row_base = row.pointer("/base/ref").and_then(Value::as_str).ok_or(())?;
+            if head_repo == repo
+                && row_base == base
+                && branches.iter().any(|release| release == branch)
+            {
                 return Ok(true);
             }
         }

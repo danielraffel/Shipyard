@@ -683,6 +683,20 @@ fn enqueue_admitted_pull_request(
     fast_track_jump: bool,
     record_notice: &mut Option<String>,
 ) -> (Option<String>, Option<String>) {
+    if !fast_track_jump {
+        match super::record_hold::check(
+            context.actions,
+            context.observation,
+            pr,
+            ledger,
+            &context.mutation_control.global_dir,
+            Some(context.ledger_path),
+            chrono::Utc::now(),
+        ) {
+            super::record_hold::Outcome::Hold(reason) => return (Some(reason), None),
+            super::record_hold::Outcome::Admit(notice) => *record_notice = notice,
+        }
+    }
     // B1: when the protected base requires head approval, re-read the
     // reviewer policy and the live review/comment records immediately before
     // the enqueue mutation. A stale local ship state or LGTM text is never
@@ -778,7 +792,6 @@ fn enqueue_admitted_pull_request(
                     recovery.as_ref(),
                     Some((approval_comment_id, approval_app_id, verdict_audit_events)),
                     fast_track_jump,
-                    record_notice,
                 );
             };
             let audit_error = guard.finish("rejected_stacked_pull_request").err();
@@ -811,7 +824,6 @@ fn enqueue_unstacked_pull_request(
     recovery: Option<&QueueRecoveryEvidence>,
     approval_evidence: Option<(Option<u64>, Option<u64>, Vec<String>)>,
     fast_track_jump: bool,
-    record_notice: &mut Option<String>,
 ) -> (Option<String>, Option<String>) {
     let mut guard = guard;
     let (approval_comment_id, approval_app_id, verdict_audit_events) =
@@ -848,12 +860,6 @@ fn enqueue_unstacked_pull_request(
             );
         }
     };
-    let flake_key = super::flake_requeue::receipt_key(
-        &context.observation.repo,
-        pr.fact.number,
-        &pr.fact.head_sha,
-    );
-    let prior_flake_receipt = ledger.flake_requeue.requeued.get(&flake_key).cloned();
     // Hosted-setup recovery deliberately re-enqueues the same head: its
     // evidence attributes the removal to infrastructure, not to the head.
     if recovery.is_none()
@@ -1025,37 +1031,6 @@ fn enqueue_unstacked_pull_request(
             let outcome = "waiting_base_mergeability";
             let audit_error = guard.finish(outcome).err();
             return (Some(outcome.to_owned()), audit_error.or(Some(error)));
-        }
-    }
-    // An approved fix for a poisoned base must be able to jump the queue.
-    if !fast_track_jump {
-        // A planned retry spends an attempt only if this gate lets it through.
-        let reserved = ledger.flake_requeue.requeued.remove(&flake_key);
-        ledger
-            .flake_requeue
-            .requeued
-            .extend(prior_flake_receipt.map(|receipt| (flake_key.clone(), receipt)));
-        match super::record_hold::check(
-            context.actions,
-            context.observation,
-            &pr,
-            ledger,
-            &context.mutation_control.global_dir,
-            Some(context.ledger_path),
-            chrono::Utc::now(),
-        ) {
-            super::record_hold::Outcome::Hold(reason) => {
-                let audit_error = guard.finish(&reason).err();
-                return (Some(reason), audit_error);
-            }
-            super::record_hold::Outcome::Admit(notice) => {
-                ledger.flake_requeue.requeued.remove(&flake_key);
-                ledger
-                    .flake_requeue
-                    .requeued
-                    .extend(reserved.map(|receipt| (flake_key, receipt)));
-                *record_notice = notice;
-            }
         }
     }
     if let Some(recovery) = recovery {

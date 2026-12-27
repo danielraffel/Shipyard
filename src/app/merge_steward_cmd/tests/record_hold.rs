@@ -58,7 +58,7 @@ impl Fixture {
                     "pageInfo": {"hasNextPage": false}
                 }}}}
             }),
-            releases: r#"[{"number":42,"state":"open","head":{"ref":"automation/ledger"}}]"#,
+            releases: r#"[{"number":42,"state":"open","head":{"ref":"other" ,"repo":{"full_name":"acme/app"}},"base":{"ref":"main"}}]"#,
             detail,
         }
     }
@@ -217,8 +217,41 @@ fn same_named_fork_admits() {
 #[test]
 fn open_release_admits() {
     let mut f = Fixture::new();
-    f.releases = r#"[{"number":18,"state":"open","head":{"ref":"automation/version-bump"}}]"#;
+    f.releases = r#"[{"number":18,"state":"open","head":{"ref":"automation/version-bump","repo":{"full_name":"acme/app"}},"base":{"ref":"main"}}]"#;
     assert_eq!(f.check(now(), true), notice("record_hold_release"));
+}
+
+#[test]
+fn fork_release_does_not_admit() {
+    let mut f = Fixture::new();
+    f.releases = r#"[{"number":18,"state":"open","head":{"ref":"automation/version-bump","repo":{"full_name":"other/app"}},"base":{"ref":"main"}}]"#;
+    assert!(matches!(f.check(now(), true), Outcome::Hold(_)));
+}
+
+#[test]
+fn release_on_another_base_does_not_admit() {
+    let mut f = Fixture::new();
+    f.releases = r#"[{"number":18,"state":"open","head":{"ref":"automation/version-bump","repo":{"full_name":"acme/app"}},"base":{"ref":"develop"}}]"#;
+    assert!(matches!(f.check(now(), true), Outcome::Hold(_)));
+}
+
+#[test]
+fn release_with_deleted_fork_does_not_admit() {
+    let mut f = Fixture::new();
+    f.releases = r#"[{"number":18,"state":"open","head":{"ref":"automation/version-bump","repo":null},"base":{"ref":"main"}}]"#;
+    assert!(matches!(f.check(now(), true), Outcome::Hold(_)));
+}
+
+#[test]
+fn max_wait_configuration_accepts_six_hours_and_rejects_longer() {
+    let mut f = Fixture::new();
+    assert!(matches!(f.check(now(), true), Outcome::Hold(_)));
+    fs::write(
+        f.temp.path().join("config.toml"),
+        CONFIG.replace("max_wait_minutes = 360", "max_wait_minutes = 361"),
+    )
+    .unwrap();
+    f.assert_notice("record_hold_unreadable:config");
 }
 
 #[test]
