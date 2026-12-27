@@ -1584,30 +1584,11 @@ fn no_clamp() -> crate::app::merge_steward_cmd::autonomy_pass::Control {
     crate::app::merge_steward_cmd::autonomy_pass::Control::default()
 }
 
-/// A HOLD that appears during the record reads must stop the arm.
+/// A HOLD or an opt-out label that appears during the record reads must stop
+/// the arm. The arm guard does not know a configured label, so the arm reads it.
 #[cfg(unix)]
 #[test]
-fn the_record_hold_is_asked_before_the_approval_read() {
-    let temp = tempfile::tempdir().expect("temp");
-    let actions = ejected_with_cancelled_macos(&temp, &starved_job());
-    // The same-head check reads the policy once, the approval check again.
-    let policy_reads = || {
-        let log = std::fs::read_to_string(temp.path().join("calls.log")).expect("log");
-        log.matches("config.toml").count()
-    };
-    let mut before = 0;
-    run_backstop_on_8678_under(&actions, &no_clamp(), &mut |_| {
-        before = policy_reads();
-        None
-    });
-    assert_eq!(before, 1);
-    assert!(policy_reads() > 1);
-}
-
-/// The arm guard does not know a configured opt-out label, so the arm reads it.
-#[cfg(unix)]
-#[test]
-fn an_opt_out_label_added_during_the_record_read_stops_the_arm() {
+fn the_approval_and_the_opt_out_label_are_read_after_the_record_hold() {
     for (labels, outcome) in [
         (r#"[{"name":"other"}]"#, "rearmed_same_head"),
         (r#"[{"name":"other"},{"name":"Acme:No-Arm"}]"#, "skipped"),
@@ -1615,16 +1596,24 @@ fn an_opt_out_label_added_during_the_record_read_stops_the_arm() {
     ] {
         let temp = tempfile::tempdir().expect("temp");
         let actions = ejected_with_cancelled_macos(&temp, &starved_job());
+        let calls = |text| {
+            let log = std::fs::read_to_string(temp.path().join("calls.log")).expect("log");
+            log.matches(text).count()
+        };
+        let mut policy_reads = 0;
         let result = run_backstop_on_8678_under(&actions, &no_clamp(), &mut |_| {
+            policy_reads = calls("config.toml");
             let script = format!("printf '%s' '{labels}'");
             std::fs::write(temp.path().join("labels"), script).expect("labels");
             None
         });
+        // The same-head check reads the policy once, the approval check again.
+        assert_eq!(policy_reads, 1);
+        assert!(calls("config.toml") > 1);
         assert_eq!(result.outcome, outcome, "{labels}: {result:?}");
         assert_eq!(result.error.is_some(), labels == "{}");
-        let calls = std::fs::read_to_string(temp.path().join("calls.log")).expect("log");
-        let armed = calls.contains("enablePullRequestAutoMerge");
-        assert_eq!(armed, outcome != "skipped", "{calls}");
+        let armed = calls("enablePullRequestAutoMerge") > 0;
+        assert_eq!(armed, outcome != "skipped", "{labels}");
     }
 }
 
@@ -1673,10 +1662,8 @@ fn a_clamp_written_mid_pass_stops_the_backstop_re_arm() {
         ..crate::app::merge_steward_cmd::autonomy_pass::Control::default()
     };
     let result = run_backstop_on_8678_under(&actions, &control, &mut |_| None);
-    assert!(
-        format!("{result:?}").contains("autonomy clamp"),
-        "{result:?}"
-    );
+    let text = format!("{result:?}");
+    assert!(text.contains("autonomy clamp"), "{text}");
     let calls = std::fs::read_to_string(temp.path().join("calls.log")).expect("log");
     assert!(!calls.contains("enablePullRequestAutoMerge"), "{calls}");
 }

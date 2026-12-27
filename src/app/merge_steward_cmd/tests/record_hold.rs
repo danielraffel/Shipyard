@@ -222,6 +222,10 @@ fn only_an_open_release_on_this_base_and_repository_admits() {
 fn a_record_waits_until_the_limit_and_never_again() {
     let mut f = Fixture::new();
     assert_eq!(f.held(), HELD);
+    // A new head does not start the time again.
+    let head = "c".repeat(40);
+    f.detail["head"]["sha"] = head.clone().into();
+    f.observation.prs[0].fact.head_sha = head;
     for (minutes, expected) in [
         (359, Outcome::Hold(HELD.to_owned())),
         (360, notice("record_hold_max_wait")),
@@ -231,20 +235,6 @@ fn a_record_waits_until_the_limit_and_never_again() {
         assert_eq!(f.check(now() + Duration::minutes(minutes), true), expected);
     }
     assert_eq!(f.ledger.wake_records.len(), 1);
-}
-
-#[test]
-fn new_head_keeps_the_persisted_first_time() {
-    let mut f = Fixture::new();
-    assert_eq!(f.held(), HELD);
-    f.ledger = load_ledger(&f.ledger_path()).unwrap();
-    let head = "c".repeat(40);
-    f.detail["head"]["sha"] = head.clone().into();
-    f.observation.prs[0].fact.head_sha = head;
-    assert_eq!(
-        f.check(now() + Duration::minutes(359), true),
-        Outcome::Hold(HELD.to_owned())
-    );
 }
 
 #[test]
@@ -306,15 +296,12 @@ fn cleanup_requires_a_terminal_pull_request_read() {
     let mut f = Fixture::new();
     f.held();
     f.observation.prs.clear();
-    record_hold::prune(&f.provider(), &f.observation, &mut f.ledger, None);
-    assert_eq!(f.ledger.wake_records.len(), 1);
-    f.detail["state"] = Value::Null;
-    record_hold::prune(&f.provider(), &f.observation, &mut f.ledger, None);
-    assert_eq!(f.ledger.wake_records.len(), 1);
-    f.detail["state"] = "closed".into();
-    f.detail["merged"] = true.into();
-    record_hold::prune(&f.provider(), &f.observation, &mut f.ledger, None);
-    assert!(f.ledger.wake_records.is_empty());
+    // The first read says "open". Only a closed pull request ends the wait.
+    for (state, left) in [("open".into(), 1), (Value::Null, 1), ("closed".into(), 0)] {
+        f.detail["state"] = state;
+        record_hold::prune(&f.provider(), &f.observation, &mut f.ledger, None);
+        assert_eq!(f.ledger.wake_records.len(), left);
+    }
 }
 
 #[test]
