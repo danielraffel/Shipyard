@@ -774,20 +774,6 @@ pub(super) fn apply_repo_plan_with_review(
                 let (dir, repo) = (&control.state_dir, &observation.repo);
                 super::replay_cache::ReplayCache::new(dir, repo, args.pass_deadline).ok()
             });
-            let backstop_candidates = super::held_ledger::backstop_candidates(
-                ledger,
-                &observation.repo,
-                reports
-                    .iter()
-                    .filter(|report| {
-                        stall_pass
-                            .defect_fix
-                            .blocking(&observation.repo, report.number, &report.head_sha)
-                            .is_none()
-                    })
-                    .cloned()
-                    .collect(),
-            );
             super::native_arm::apply_native_arm_backstop_under(
                 actions,
                 replay_cache.as_ref(),
@@ -795,7 +781,20 @@ pub(super) fn apply_repo_plan_with_review(
                 // A head a defect-fix removal blocks is never offered to the
                 // backstop: a pull request with no row is no candidate.
                 // Nor a head the steward ledger holds.
-                &backstop_candidates,
+                &super::held_ledger::backstop_candidates(
+                    ledger,
+                    &observation.repo,
+                    reports
+                        .iter()
+                        .filter(|report| {
+                            stall_pass
+                                .defect_fix
+                                .blocking(&observation.repo, report.number, &report.head_sha)
+                                .is_none()
+                        })
+                        .cloned()
+                        .collect(),
+                ),
                 &args.opt_out_label,
                 args.apply,
                 || {
