@@ -494,6 +494,16 @@ fn consider_candidate(
         environment.as_ref(),
     ) {
         ArmVerdict::Arm => {
+            // Slow reads come first: nothing may change unseen after the approval read.
+            if let Some(reason) = record_hold(pr) {
+                return NativeArmResult {
+                    number,
+                    head_sha,
+                    outcome: "skipped".to_owned(),
+                    skip: Some(ArmSkip::RecordHold { reason }),
+                    error: None,
+                };
+            }
             // The same strict read the steward's enqueue and stale-arm sweep
             // use: an absent or unreadable base policy refuses the arm rather
             // than defaulting to "approval not required".
@@ -543,17 +553,6 @@ fn consider_candidate(
         }
         skip @ ArmVerdict::Skip(_) => skip,
     };
-    if verdict == ArmVerdict::Arm
-        && let Some(reason) = record_hold(pr)
-    {
-        return NativeArmResult {
-            number,
-            head_sha,
-            outcome: "skipped".to_owned(),
-            skip: Some(ArmSkip::RecordHold { reason }),
-            error: None,
-        };
-    }
     let verdict = if verdict == ArmVerdict::Arm {
         use super::base_mergeability::BaseMergeability;
         match super::base_mergeability::read(actions, replay_cache, repo, base, pr) {
