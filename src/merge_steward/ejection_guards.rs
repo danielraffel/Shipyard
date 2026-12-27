@@ -209,6 +209,10 @@ pub struct EjectionGuards {
     /// the coordinator (`[auto_merge] repair_unstable_reds`, default off).
     /// It routes; it never admits anything.
     pub repair_unstable_reds: bool,
+    /// Checks that are not required but must not be red when a head is
+    /// enqueued (`[auto_merge] must_not_be_red`, default none). See
+    /// [`super::must_not_be_red`].
+    pub must_not_be_red: super::must_not_be_red::MustNotBeRed,
     /// The base config's `[derived_files]` table: which drift reds
     /// `shipyard apply-derived` can fix ([`crate::apply_derived`]). The
     /// default is unconfigured, and then the steward never names the command.
@@ -283,6 +287,7 @@ impl EjectionGuards {
             unstable_advisory_checks: None,
             unstable_advisory_checks_error: None,
             repair_unstable_reds: false,
+            must_not_be_red: super::must_not_be_red::MustNotBeRed::default(),
             derived_files: crate::apply_derived::DerivedFilesConfig::default(),
             adopt_bot_authors: Vec::new(),
             adopt_bot_authors_error: None,
@@ -351,6 +356,7 @@ impl EjectionGuards {
             }
         }
         (guards.structured_holds, guards.structured_holds_error) = structured_holds_mode(section);
+        guards.must_not_be_red = super::must_not_be_red::MustNotBeRed::from_section(section);
         guards.batch_guard = flag(BATCH_GUARD_KEY, guards.batch_guard);
         guards.repair_unstable_reds = !merge_queue && flag(REPAIR_UNSTABLE_REDS_KEY, false);
         guards.red_outranks_pending = flag(RED_OUTRANKS_PENDING_KEY, guards.red_outranks_pending);
@@ -494,7 +500,7 @@ impl EjectionGuards {
 
 /// A TOML array of non-empty check names, trimmed; `None` for any other
 /// shape, so a malformed safety list is never read as an empty one.
-fn parse_check_names(value: &toml::Value) -> Option<Vec<String>> {
+pub(super) fn parse_check_names(value: &toml::Value) -> Option<Vec<String>> {
     value
         .as_array()?
         .iter()

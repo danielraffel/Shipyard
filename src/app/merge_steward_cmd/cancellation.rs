@@ -275,6 +275,7 @@ pub(super) fn apply_repo_plan_with_review(
     let bot_adoption_errors = bot_adoption_errors
         .into_iter()
         .chain(policy.ejection_guards.adopt_bot_authors_error.clone())
+        .chain(policy.ejection_guards.must_not_be_red.error.clone())
         .collect::<Vec<_>>();
     // Solo entry, before any admission: while a ready solo pull request
     // holds the repository, nothing else is enqueued or armed. Reads nothing
