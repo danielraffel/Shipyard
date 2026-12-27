@@ -605,23 +605,19 @@ fn consider_candidate(
             error: None,
         },
         ArmVerdict::Arm => {
-            // A clamp written since the pass started stops a re-enqueue.
-            if same_head
-                && let Some(why) = autonomy.and_then(super::autonomy_pass::Control::clamped_now)
-            {
-                return NativeArmResult {
-                    number,
-                    head_sha,
-                    outcome: "skipped".to_owned(),
-                    skip: Some(ArmSkip::Unknown {
-                        detail: format!("autonomy clamp: {why}"),
-                    }),
-                    error: None,
-                };
-            }
             // The arm guard knows only the built-in labels, and this one may be new since the pass read.
             let (skip, error) = match live_opt_out(actions, repo, number, opt_out_label) {
-                Ok(None) => return arm(actions, number, head_sha, &pr.node_id, same_head),
+                // Last, after every network read: a clamp written since the pass started stops a re-enqueue.
+                Ok(None) => match autonomy
+                    .filter(|_| same_head)
+                    .and_then(super::autonomy_pass::Control::clamped_now)
+                {
+                    None => return arm(actions, number, head_sha, &pr.node_id, same_head),
+                    Some(why) => {
+                        let detail = format!("autonomy clamp: {why}");
+                        (ArmSkip::Unknown { detail }, None)
+                    }
+                },
                 Ok(Some(label)) => (ArmSkip::OptedOut { label }, None),
                 Err(detail) => (
                     ArmSkip::Unknown {

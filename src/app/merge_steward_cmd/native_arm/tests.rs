@@ -1616,7 +1616,8 @@ fn an_opt_out_label_added_during_the_record_read_stops_the_arm() {
         let temp = tempfile::tempdir().expect("temp");
         let actions = ejected_with_cancelled_macos(&temp, &starved_job());
         let result = run_backstop_on_8678_under(&actions, &no_clamp(), &mut |_| {
-            std::fs::write(temp.path().join("labels"), labels).expect("labels");
+            let script = format!("printf '%s' '{labels}'");
+            std::fs::write(temp.path().join("labels"), script).expect("labels");
             None
         });
         assert_eq!(result.outcome, outcome, "{labels}: {result:?}");
@@ -1648,7 +1649,7 @@ fn a_clamp_stops_the_backstop_re_arming_an_ejected_head() {
     assert!(!calls.contains("enablePullRequestAutoMerge"), "{calls}");
 }
 
-/// A clamp written after the pass started stops the re-arm at the write.
+/// A clamp written during the last network read stops the re-arm at the write.
 #[cfg(unix)]
 #[test]
 fn a_clamp_written_mid_pass_stops_the_backstop_re_arm() {
@@ -1656,13 +1657,15 @@ fn a_clamp_written_mid_pass_stops_the_backstop_re_arm() {
     let actions = ejected_with_cancelled_macos(&temp, &starved_job());
     let state = temp.path().join("state");
     crate::autonomy::clamp::write_off(
-        &state,
+        &temp.path().join("later"),
         "owner/repo",
         crate::autonomy::clamp::Level::Off,
         "travel",
         chrono::Utc::now(),
     )
     .expect("off");
+    let script = r#"mv "${0%/*}/later" "${0%/*}/state" && printf '[]'"#;
+    std::fs::write(temp.path().join("labels"), script).expect("labels");
     let control = crate::app::merge_steward_cmd::autonomy_pass::Control {
         state_dir: Some(state),
         repo: "owner/repo".to_owned(),
@@ -1670,7 +1673,10 @@ fn a_clamp_written_mid_pass_stops_the_backstop_re_arm() {
         ..crate::app::merge_steward_cmd::autonomy_pass::Control::default()
     };
     let result = run_backstop_on_8678_under(&actions, &control, &mut |_| None);
-    assert_eq!(result.outcome, "skipped", "{result:?}");
+    assert!(
+        format!("{result:?}").contains("autonomy clamp"),
+        "{result:?}"
+    );
     let calls = std::fs::read_to_string(temp.path().join("calls.log")).expect("log");
     assert!(!calls.contains("enablePullRequestAutoMerge"), "{calls}");
 }
