@@ -822,9 +822,7 @@ pub(super) fn apply_repo_plan_with_review(
                     match outcome {
                         super::record_hold::Outcome::Hold(reason) => Some(reason),
                         super::record_hold::Outcome::Admit(notice) => {
-                            if let Some(notice) = notice {
-                                record_notices.insert(pr.fact.number, notice);
-                            }
+                            record_notices.extend(notice.map(|text| (pr.fact.number, text)));
                             None
                         }
                     }
@@ -852,16 +850,13 @@ pub(super) fn apply_repo_plan_with_review(
     super::native_arm::annotate_carried_refusals(&native_arm_status, &mut reports);
     for report in &mut reports {
         if let Some(notice) = record_notices.remove(&report.number) {
-            report.mutation = Some(super::record_hold::with_notice(
-                report.mutation.take(),
-                notice,
-            ));
+            let mutation = report.mutation.take();
+            report.mutation = Some(super::record_hold::with_notice(mutation, notice));
         }
     }
     if args.apply {
         super::record_hold::prune(actions, observation, ledger, args.pass_deadline);
     }
-
     super::dwell_pass::deliver_pages(&dwell_input, ledger, &mut dwell_report);
     // Infra reruns act on every open pull request, owned or not. A dry run
     // never writes, so it reports what an enforcing pass would re-run.

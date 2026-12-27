@@ -82,10 +82,8 @@ pub(super) enum Outcome {
 }
 
 pub(super) fn with_notice(result: Option<String>, notice: String) -> String {
-    match result {
-        Some(result) => format!("{result},{notice}"),
-        None => notice,
-    }
+    let parts = result.into_iter().chain([notice]);
+    parts.collect::<Vec<_>>().join(",")
 }
 
 fn unreadable(input: &str) -> Outcome {
