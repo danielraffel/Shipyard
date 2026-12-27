@@ -7896,16 +7896,3 @@ The recorded gate command is untrusted metadata and must not be executed as poli
 
 Kept-repair tests pass the explicit retry count to `keep_and_announce`. Replacement tests expect the release comment for the prior owner before the new pending-head announcement.
 
-## Record pull requests wait for an empty queue
-
-For an approved ledger-only pull request, configure the machine-global
-`[merge_steward.record_hold."acme/app"]` table with `enabled`, exact
-`branches`, ledger folders in `paths`, `release_branches`, and
-`max_wait_minutes`. The steward waits for other queue entries to leave
-unless a release needs the records or the wait expires. It keeps the first
-hold time until closure or merge. Dry runs never start the clock.
-
-The tick, `steward-admit-ready`, same-head retries, solo entry and the
-native-arm backstop check the hold. Confirmed base fixes can still jump.
-For configuration and row reasons, see [Record pull requests wait for an
-empty queue](../../docs/automated-draining.md#record-pull-requests-wait-for-an-empty-queue).

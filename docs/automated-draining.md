@@ -1831,28 +1831,3 @@ These came from running it for real:
   leases and runner lifecycle.
 - The scheduled reviewer, repair and operator pass-runner lives in fleet-handbook `scripts/pass-runner/` and is installed on a host with fleet-handbook's `scripts/install-pass-runner.sh`.
 
-## Record pull requests wait for an empty queue
-
-```toml
-[merge_steward.record_hold."acme/app"]
-enabled = true
-branches = ["automation/ledger"]
-paths = ["records/ledger/"]
-release_branches = ["automation/version-bump"]
-max_wait_minutes = 360
-```
-
-Use the steward host's machine-global config. An eligible same-repository PR
-from a listed branch waits behind another live queue entry. All changed files
-and rename origins must be under listed folders. A listed open release PR or
-`release-needs-records` lets it through. The clock survives head changes,
-expiry and ejection. Closure or merge clears it. Dry runs never start it.
-
-The tick, solo entry, same-head retries, and `steward-admit-ready` share the
-enqueue gate. The native-arm backstop checks before arming. A confirmed base
-fix can jump ahead to restore the queue. Reordering an already-queued base
-fix has the same exemption. `runner carrier` preserves an existing native request across a push.
-
-Rows show `held_record_pr:queue_has:#<n>:until:<time>`, `record_hold_release`,
-`record_hold_max_wait`, or `record_hold_unreadable:<what>`. Admission keeps its
-existing gates when settings are absent, disabled, malformed or unreadable.
