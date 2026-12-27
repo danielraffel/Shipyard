@@ -56,9 +56,9 @@ The first match wins:
 |---|---|
 | `ready`, `admission_pending`, `merge_state:BEHIND` (the queue tests on top of main, so behind is never an act), `enqueue_refused:*`, `generated_path_batch:*` | `ready` |
 | `no_verdict`, `awaiting_review:*`, `waiting_head_approval`, `approval_excluded:*`, `approval_void:*`, `waiting_code_owner:*`, `code_owner_review`, `carries_unapproved_commits:*` | `awaiting_review` |
-| `required_pending`, `waiting_full_test_tier`, `waiting_enqueue_requirements`, `merge_state:` other than `DIRTY`/`BEHIND` | `check_running` |
+| `required_pending`, `waiting_full_test_tier`, `waiting_enqueue_requirements`, `must_not_be_red_running:*`, `merge_state:` other than `DIRTY`/`BEHIND` | `check_running` |
 | `capacity_queued` | `capacity_queued` |
-| `required_failed:*`, `unstable_failed:*`, `unstable_red_exhausted:*` (actor `coordinator`, see below) | `required_red` |
+| `required_failed:*`, `unstable_failed:*`, `unstable_red_exhausted:*` (actor `coordinator`, see below), `must_not_be_red:*` | `required_red` |
 | `held:*` | `hold` |
 | `merge_state:DIRTY` | `dirty` |
 | `ejected_same_head:*`, `ejection_cap`, `defect_fix_removed:*` (removed for a defect; this head is never put back) | `ejected` |

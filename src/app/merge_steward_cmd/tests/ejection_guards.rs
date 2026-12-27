@@ -42,7 +42,7 @@ fn files_answer(paths: &[&str]) -> String {
 /// queue events after the head commit, `queued` the other queue entries as
 /// `(number, files)`, and `group_conclusion` the ejecting merge group's
 /// required `macos` check.
-fn script(
+pub(super) fn script(
     log: &Path,
     removals: &str,
     candidate_files: &[&str],

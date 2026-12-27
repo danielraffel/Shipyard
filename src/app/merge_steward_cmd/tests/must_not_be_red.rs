@@ -1,0 +1,360 @@
+//! `[auto_merge] must_not_be_red` through the real enqueue path: a check that
+//! is not required keeps an approved head out of the merge queue while it is
+//! red, holds it for a bounded time while it is unfinished, and does nothing
+//! when it is absent, green or not named.
+use super::ejection_guards::script;
+use super::*;
+use crate::app::merge_steward_cmd::blocked_on::{GateRead, RowFacts, classify};
+use crate::app::merge_steward_cmd::must_not_be_red::Wait;
+use crate::app::merge_steward_cmd::next_action::{RowContext, for_row};
+use crate::app::merge_steward_cmd::pr_mutations::mutate_pr;
+use crate::app::merge_steward_cmd::scheduling_loop::{LoopState, state_for};
+use crate::merge_steward::EjectionGuards;
+
+const NAMED: &str = "[auto_merge]\nmust_not_be_red = [\"web view\", \"ios\"]\n";
+const LINK: &str = "https://github.com/owner/repo/actions/runs/5/job/9";
+
+fn guards(config: &str) -> EjectionGuards {
+    EjectionGuards::from_table(&config.parse().expect("config"), true)
+}
+
+/// The `web view` check with this id, status and conclusion, as `gh pr view`
+/// lists it.
+fn web(id: u64, status: &str, conclusion: &str) -> serde_json::Value {
+    serde_json::json!({
+        "__typename": "CheckRun", "name": "web view",
+        "status": status.to_uppercase(), "conclusion": conclusion.to_uppercase(),
+        "detailsUrl": format!("https://github.com/owner/repo/actions/runs/5/job/{id}"),
+        "startedAt": "2026-11-06T09:00:00Z",
+    })
+}
+
+/// A fake `gh` that lists `seen` on the first read of the pull request and
+/// `live` on every later one.
+fn fake(
+    temp: &tempfile::TempDir,
+    seen: &[serde_json::Value],
+    live: &[serde_json::Value],
+) -> String {
+    let body = script(&temp.path().join("calls"), "", &["a.cpp"], &[], "success");
+    let (before, rest) = body.split_once("  \"pr view \"*)\n").expect("pr view");
+    let (answer, after) = rest.split_once(";;\n").expect("answer");
+    let listing = |checks: &[serde_json::Value]| {
+        checks.iter().fold(answer.to_owned(), |answer, check| {
+            answer.replace(
+                r#""statusCheckRollup":["#,
+                &format!(r#""statusCheckRollup":[{check},"#),
+            )
+        })
+    };
+    format!(
+        "{before}  \"pr view \"*)\n if [ -e '{marker}' ]; then {}; else touch '{marker}'; {}; fi ;;\n{after}",
+        listing(live).trim(),
+        listing(seen).trim(),
+        marker = temp.path().join("viewed").display(),
+    )
+}
+
+struct Pass {
+    mutation: Option<String>,
+    error: Option<String>,
+    enqueued: bool,
+    blocked_on: String,
+    detail: Option<String>,
+    next_action: String,
+    calls: String,
+}
+
+fn pr_with(checks: &[serde_json::Value]) -> ObservedPr {
+    let mut pr = ready_pr();
+    let listed = parse_pr(
+        &serde_json::json!({
+            "id": "PR_kw", "number": 42, "state": "OPEN", "isDraft": false,
+            "baseRefName": "main", "headRefOid": pr.fact.head_sha, "headRefName": "feature",
+            "mergeStateStatus": "CLEAN", "autoMergeRequest": null, "labels": [],
+            "statusCheckRollup": checks,
+        }),
+        &BTreeMap::new(),
+    )
+    .expect("pull request");
+    pr.fact.checks.extend(listed.fact.checks);
+    pr
+}
+
+/// One apply pass over PR 42. `seen` is what the pass's own observation of
+/// the head holds, `live` what the final read returns.
+fn pass(
+    config: &str,
+    seen: &[serde_json::Value],
+    live: &[serde_json::Value],
+    ledger: &mut StewardLedger,
+) -> Pass {
+    let temp = tempfile::tempdir().expect("temp");
+    let log = temp.path().join("calls");
+    let actions = fake_gh(&temp, &fake(&temp, seen, live));
+    let pr = pr_with(seen);
+    let observation = observation_for(pr.clone(), true);
+    let control = mutation_control(&temp, "studio", "studio");
+    let ledger_path = temp.path().join("ledger.json");
+    let mut context = mutation_apply_context(&actions, &observation, &ledger_path, &control);
+    let guards = guards(config);
+    context.ejection_guards = guards.clone();
+    let mut policy = queue_policy();
+    policy.ejection_guards = guards;
+    let (mutation, error) = mutate_pr(
+        &context,
+        &pr,
+        &policy,
+        &StewardDecision::ArmMergeQueue,
+        ledger,
+    );
+    // The row is reported from the pass's own observation.
+    let (stall, _) = classify(
+        &RowFacts {
+            pr: &pr.fact,
+            decision: &StewardDecision::ArmMergeQueue,
+            mutation: mutation.as_deref(),
+            error: error.as_deref(),
+            approval: GateRead::Admits,
+            enqueued_at: None,
+            ejection: None,
+        },
+        &policy,
+    );
+    let next = for_row(
+        &RowContext {
+            repo: "owner/repo",
+            base: "main",
+            pr: &pr.fact,
+            policy: &policy,
+            error: None,
+        },
+        &stall,
+    );
+    let calls = fs::read_to_string(log).unwrap_or_default();
+    Pass {
+        enqueued: calls.contains("enqueuePullRequest"),
+        next_action: serde_json::to_string(&next).expect("next action"),
+        blocked_on: stall.blocked_on,
+        detail: stall.blocked_detail,
+        mutation,
+        error,
+        calls,
+    }
+}
+
+fn once(config: &str, checks: &[serde_json::Value]) -> Pass {
+    pass(config, checks, checks, &mut StewardLedger::default())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_red_named_check_goes_to_the_repair_lane_with_its_name_and_link() {
+    for conclusion in ["failure", "timed_out", "startup_failure", "action_required"] {
+        let held = once(NAMED, &[web(9, "completed", conclusion)]);
+        assert!(!held.enqueued, "{conclusion}: {}", held.calls);
+        assert_eq!(held.error, None);
+        assert_eq!(held.mutation.as_deref(), Some("must_not_be_red:web_view"));
+        assert_eq!(held.blocked_on, "must_not_be_red:web_view");
+        assert_eq!(held.detail.as_deref(), Some("web view (run 5)"));
+        assert!(
+            held.next_action.contains(r#""actor":"repair""#),
+            "{}",
+            held.next_action
+        );
+        assert!(held.next_action.contains(LINK), "{}", held.next_action);
+        assert_eq!(
+            state_for(&held.blocked_on, &StewardDecision::ArmMergeQueue, false),
+            Some(LoopState::RequiredRed)
+        );
+        // Held after the approval read, before the rest of an admission.
+        assert!(!held.calls.contains("stackEntry"), "{}", held.calls);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_check_that_turned_red_after_the_observation_is_caught_on_the_final_read() {
+    let red = [web(9, "completed", "failure")];
+    let held = pass(NAMED, &[], &red, &mut StewardLedger::default());
+    assert!(!held.enqueued, "{}", held.calls);
+    assert_eq!(held.mutation.as_deref(), Some("must_not_be_red:web_view"));
+    assert_eq!(held.blocked_on, "must_not_be_red:web_view");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_dry_run_reports_the_red_check_too() {
+    let mut policy = queue_policy();
+    policy.ejection_guards = guards(NAMED);
+    let pr = pr_with(&[web(9, "completed", "failure")]);
+    for (approval, want) in [
+        (GateRead::Admits, "must_not_be_red:web_view"),
+        // Whether it is approved is unknown: that comes first.
+        (GateRead::Unread, "approval_unread"),
+    ] {
+        let (stall, _) = classify(
+            &RowFacts {
+                pr: &pr.fact,
+                decision: &StewardDecision::ArmMergeQueue,
+                mutation: None,
+                error: None,
+                approval,
+                enqueued_at: None,
+                ejection: None,
+            },
+            &policy,
+        );
+        assert_eq!(stall.blocked_on, want);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_absent_green_or_skipped_named_check_has_no_effect() {
+    for checks in [
+        vec![],
+        vec![web(9, "completed", "success")],
+        vec![web(9, "completed", "skipped")],
+        // A rerun that passed clears the red run it replaced.
+        vec![
+            web(9, "completed", "failure"),
+            web(10, "completed", "success"),
+        ],
+    ] {
+        let admitted = once(NAMED, &checks);
+        assert!(admitted.enqueued, "{:?} {}", admitted.error, admitted.calls);
+        assert_eq!(admitted.mutation.as_deref(), Some("enqueued"));
+        assert_eq!(admitted.blocked_on, "admitted");
+    }
+    // And a rerun that failed is red again, whatever passed before it.
+    let again = [
+        web(9, "completed", "success"),
+        web(10, "completed", "failure"),
+    ];
+    assert!(!once(NAMED, &again).enqueued);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_base_that_names_no_check_behaves_as_before() {
+    for config in ["", "[auto_merge]\nmust_not_be_red = []\n"] {
+        for checks in [web(9, "completed", "failure"), web(9, "queued", "")] {
+            let mut ledger = StewardLedger::default();
+            let admitted = pass(
+                config,
+                std::slice::from_ref(&checks),
+                std::slice::from_ref(&checks),
+                &mut ledger,
+            );
+            assert!(admitted.enqueued, "{:?} {}", admitted.error, admitted.calls);
+            assert_eq!(admitted.mutation.as_deref(), Some("enqueued"));
+            assert_eq!(admitted.blocked_on, "admitted");
+            assert!(ledger.must_not_be_red_waits.is_empty());
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unfinished_named_check_waits_then_is_enqueued_and_named() {
+    for (status, conclusion) in [
+        ("queued", ""),
+        ("in_progress", ""),
+        ("completed", "cancelled"),
+    ] {
+        let checks = [web(9, status, conclusion)];
+        let mut ledger = StewardLedger::default();
+        let waiting = pass(NAMED, &checks, &checks, &mut ledger);
+        assert!(!waiting.enqueued, "{status}: {}", waiting.calls);
+        assert_eq!(waiting.error, None);
+        assert_eq!(waiting.blocked_on, "must_not_be_red_running:web_view");
+        let detail = waiting.detail.expect("detail");
+        assert!(
+            detail.contains("after") || detail.contains("30 minutes"),
+            "{detail}"
+        );
+        assert!(
+            waiting.next_action.contains(r#""actor":"ci""#),
+            "{}",
+            waiting.next_action
+        );
+        assert!(
+            waiting.next_action.contains(LINK),
+            "{}",
+            waiting.next_action
+        );
+
+        // The wait survives the ledger file, and ends 30 minutes on.
+        let mut saved = serde_json::to_value(&ledger.must_not_be_red_waits).expect("waits");
+        let since = &mut saved["owner/repo#42"]["since"]["web view\t9"];
+        assert!(since.is_string(), "{since}");
+        *since = serde_json::json!(chrono::Utc::now() - chrono::Duration::minutes(31));
+        ledger.must_not_be_red_waits =
+            serde_json::from_value::<BTreeMap<String, Wait>>(saved).expect("waits");
+        // The pass's own observation may not hold the check: the final read
+        // decides, and the wait is not started over by the difference.
+        for seen in [&checks[..], &[]] {
+            let mut ledger = StewardLedger {
+                must_not_be_red_waits: ledger.must_not_be_red_waits.clone(),
+                ..StewardLedger::default()
+            };
+            let late = pass(NAMED, seen, &checks, &mut ledger);
+            assert!(late.enqueued, "{status}: {:?} {}", late.error, late.calls);
+            assert_eq!(
+                late.mutation.as_deref(),
+                Some("enqueued,unfinished_not_waited_for:web_view")
+            );
+            assert_eq!(late.blocked_on, "admitted");
+        }
+        // Red in the meantime: the time already waited admits nothing.
+        let red = [web(9, "completed", "failure")];
+        assert!(!pass(NAMED, &red, &red, &mut ledger).enqueued);
+        // Being rerun: a new observation, a new wait.
+        let rerun = [web(10, "in_progress", "")];
+        let rerun = pass(NAMED, &rerun, &rerun, &mut ledger);
+        assert!(!rerun.enqueued, "{}", rerun.calls);
+        assert_eq!(rerun.blocked_on, "must_not_be_red_running:web_view");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_base_config_the_pass_could_not_read_is_read_again_before_an_enqueue() {
+    let red = [web(9, "completed", "failure")];
+    let temp = tempfile::tempdir().expect("temp");
+    let log = temp.path().join("calls");
+    let base = fake(&temp, &red, &red);
+    let listed = base.replace(
+        "'arm_requires_head_approval = false'",
+        "'arm_requires_head_approval = false' 'must_not_be_red = [\"web view\"]'",
+    );
+    assert_ne!(base, listed);
+    let actions = fake_gh(&temp, &listed);
+    let pr = pr_with(&red);
+    let observation = observation_for(pr.clone(), true);
+    let control = mutation_control(&temp, "studio", "studio");
+    let ledger_path = temp.path().join("ledger.json");
+    let mut context = mutation_apply_context(&actions, &observation, &ledger_path, &control);
+    let unread = EjectionGuards {
+        read_error: Some("HTTP 502".to_owned()),
+        ..EjectionGuards::for_base(true)
+    };
+    context.ejection_guards = unread.clone();
+    let mut policy = queue_policy();
+    policy.ejection_guards = unread;
+    let (mutation, _) = mutate_pr(
+        &context,
+        &pr,
+        &policy,
+        &StewardDecision::ArmMergeQueue,
+        &mut StewardLedger::default(),
+    );
+    assert_eq!(mutation.as_deref(), Some("must_not_be_red:web_view"));
+    let calls = fs::read_to_string(log).expect("calls");
+    assert!(
+        calls.contains("contents/.shipyard/config.toml?ref=main"),
+        "{calls}"
+    );
+    assert!(!calls.contains("enqueuePullRequest"), "{calls}");
+}

@@ -553,6 +553,8 @@ close anything. See [superseded-close.md](superseded-close.md).
 | `unstable_failed:<checks>` | `[auto_merge] repair_unstable_reds = true` only (no-queue base): an approved head GitHub holds `UNSTABLE` on red check(s) that are neither required nor in `unstable_advisory_checks` | repair lane: fix the named check(s) like a required red; after two red runs of one check at one head it reads `unstable_red_exhausted:<checks>`, for the coordinator |
 | `ejected_same_head:<cause>` | The queue ejected this exact head and the steward will not re-enqueue it: the failure is the head's, could not be placed, or the head's one retry is spent. `blocked_detail` carries the classifier's reason (the failing job and whether the retry was spent). Read from the same queue state in a dry run and an apply pass; `since` is the removal | repair lane |
 | `ejected_same_head:<cause>:needs_new_head` | The same, under the retry discipline ([Ejection guards](#ejection-guards)): `<cause>` is `failed_checks` with no infrastructure signature, `merge_conflict`, or `invalid_merge_commit`. Only a new head moves it; for `invalid_merge_commit` or `merge_conflict`, merge the base once and push once | author or repair lane |
+| `must_not_be_red:<checks>` | Approved, but a check the base names in `[auto_merge] must_not_be_red` is red on this head. It is not required, yet it keeps the head out of the merge queue. `blocked_detail` names it and its run, `next_action` links the job. See [Named checks](#named-checks-that-are-not-required) | repair lane: fix it and push once, or rerun it; a pass clears it |
+| `must_not_be_red_running:<checks>` | Approved, and a named check has not finished. The steward waits `must_not_be_red_wait_minutes` (default 30), then enqueues the head anyway | CI (nothing to do) |
 | `generated_path_batch:#<n>` | Approved and green, but this head changes a generated path (`[auto_merge] generated_paths`) that queued entry `#<n>` also changes; `blocked_detail` names the shared paths. Not an error: the steward admits it on the first pass after `#<n>` leaves the queue | steward (nothing to do) |
 | `waiting_full_test_tier`, `waiting_enqueue_requirements` | Admission waits on a deferred check tier or a GitHub requirement | CI |
 | `carries_unapproved_commits:#Q` | Approved and green, but carries commits of open pull request #Q, whose head is not approved; `blocked_detail` names the commits | Q's reviewer, or the author: drop Q's commits, or, when this head replaces Q, [close Q into it](superseded-close.md#closing-into-an-approved-open-successor-shipped-guard-only) |
@@ -823,6 +825,46 @@ report. The `--arm-unqueued` native-auto-merge backstop (for pull requests the
 steward does not own), `shipyard auto-merge`, `shipyard ship` and the `ghapp`
 arm guard keep their earlier same-head rules, including re-arming after
 `invalid_merge_commit`.
+
+### Named checks that are not required
+
+A check with a path filter cannot be required: on a pull request its filter
+does not match it never reports, and GitHub then blocks that pull request for
+good. So it stays optional, and an optional red is easy to overlook. The head
+enters the queue, fails there, and takes the entries built on it along. Name
+such checks on the base branch instead:
+
+```toml
+[auto_merge]
+must_not_be_red = ["web-library", "ios-simulator"]   # default: none
+must_not_be_red_wait_minutes = 30                    # default 30, 1 to 1440
+```
+
+After the approval read, and again on the final live read, the steward looks at
+the newest run of each named check on the exact head:
+
+- **Failed:** the head is not enqueued. It reads `must_not_be_red:<checks>` and
+  goes to the repair lane.
+- **Queued, running or cancelled:** the head waits as
+  `must_not_be_red_running:<checks>`. When every such check has been unfinished
+  for the limit, the head is enqueued and its mutation reads
+  `enqueued,unfinished_not_waited_for:<checks>`, which the tick's summary line
+  repeats. The time counts from the first apply pass that found the approved
+  head waiting, per run, so a rerun starts a new wait.
+- **Passed, neutral, skipped or absent:** no effect. A rerun that passes clears
+  a red; one that is cancelled does not.
+
+Names compare exactly, and only the newest run of a name counts, so give the
+jobs unique names. The setting is read from the base branch, never from the
+pull request. A value that does not parse is reported in the pass's errors: a
+bad list watches no check, a bad limit keeps 30 minutes. If the base config
+cannot be read, nothing is enqueued.
+
+It covers every enqueue the steward makes, the flake and infrastructure
+re-enqueues and base-fix pull requests included. The `--arm-unqueued` backstop
+offers no head with a red named check, but does not wait for a running one. On
+a base with no merge queue, `unstable_advisory_checks` already holds a head
+over any check it does not list.
 
 ### Flakes: one test ejecting several pull requests
 

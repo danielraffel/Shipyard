@@ -332,13 +332,17 @@ pub(crate) fn state_for(
         | "waiting_code_owner"
         | "code_owner_review"
         | "carries_unapproved_commits" => LoopState::AwaitingReview,
-        "required_pending" | "waiting_full_test_tier" | "waiting_enqueue_requirements" => {
-            LoopState::CheckRunning
-        }
+        "required_pending"
+        | "waiting_full_test_tier"
+        | "waiting_enqueue_requirements"
+        | "must_not_be_red_running" => LoopState::CheckRunning,
         "capacity_queued" => LoopState::CapacityQueued,
         // A red check that is not required holds an approved UNSTABLE head:
         // the repair lane fixes it like a required red (see `unstable_repair`).
-        "required_failed" | "unstable_failed" | "unstable_red_exhausted" => LoopState::RequiredRed,
+        // So does one the base names in `must_not_be_red`.
+        "required_failed" | "unstable_failed" | "unstable_red_exhausted" | "must_not_be_red" => {
+            LoopState::RequiredRed
+        }
         // The repair lane handles semantic and textual merge conflicts through the same queue.
         "merge_invariant_failed" => LoopState::Dirty,
         "held" => LoopState::Hold,

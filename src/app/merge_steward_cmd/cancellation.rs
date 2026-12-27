@@ -793,6 +793,22 @@ pub(super) fn apply_repo_plan_with_review(
                                 .blocking(&observation.repo, report.number, &report.head_sha)
                                 .is_none()
                         })
+                        // Nor a head on which a check the base names in
+                        // `must_not_be_red` is red.
+                        .filter(|report| {
+                            observation
+                                .prs
+                                .iter()
+                                .find(|pr| pr.fact.number == report.number)
+                                .is_none_or(|pr| {
+                                    crate::merge_steward::must_not_be_red::judge(
+                                        &pr.fact,
+                                        &policy.ejection_guards.must_not_be_red,
+                                    )
+                                    .red
+                                    .is_empty()
+                                })
+                        })
                         .cloned()
                         .collect(),
                 ),
@@ -1688,6 +1704,13 @@ fn apply_pr_plans_with_review(
     // An approved head held UNSTABLE on a red non-advisory check goes to the
     // repair lane, within its route limit. See `unstable_repair`.
     super::unstable_repair::annotate(observation, policy, ledger, &mut reports, args.apply);
+    if args.apply {
+        super::must_not_be_red::prune(
+            &mut ledger.must_not_be_red_waits,
+            &observation.repo,
+            &observation.prs.iter().map(|pr| pr.fact.number).collect(),
+        );
+    }
     if let Some(stall) = merge_group_stall {
         super::merge_group_stall::annotate(stall, &mut reports);
         super::merge_group_stall::annotate_defect_fix(

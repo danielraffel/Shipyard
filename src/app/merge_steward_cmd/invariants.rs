@@ -930,6 +930,8 @@ fn counted(row: &PrReport) -> bool {
         || [
             "waiting_code_owner:",
             "generated_path_batch:",
+            "must_not_be_red:",
+            "must_not_be_red_running:",
             "carries_unapproved_commits:",
             "carried_commits_over_cap:",
         ]

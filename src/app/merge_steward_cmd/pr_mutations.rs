@@ -728,6 +728,21 @@ fn enqueue_admitted_pull_request(
             }
             Err(error) => return (None, Some(error)),
         }
+        match super::must_not_be_red::verdict(
+            context,
+            &policy.ejection_guards.must_not_be_red,
+            pr,
+            ledger,
+            chrono::Utc::now(),
+        ) {
+            // Overdue is decided on the final read, which also reports it.
+            Ok(
+                super::must_not_be_red::Verdict::Clear
+                | super::must_not_be_red::Verdict::Overdue(_),
+            ) => {}
+            Ok(super::must_not_be_red::Verdict::Hold(part)) => return (Some(part), None),
+            Err(error) => return (None, Some(error)),
+        }
         // The enqueue below goes past the `ghapp` arm guard, so the steward
         // applies the guard's deferred-tier rule itself.
         match crate::deferred_tier::deferred_tier_checks(
@@ -884,6 +899,33 @@ fn enqueue_unstacked_pull_request(
             }
         };
     }
+    // The same question as before the guard, on the final live read.
+    let unfinished = match super::must_not_be_red::verdict(
+        context,
+        &policy.ejection_guards.must_not_be_red,
+        &pr,
+        ledger,
+        chrono::Utc::now(),
+    ) {
+        Ok(super::must_not_be_red::Verdict::Clear) => None,
+        Ok(super::must_not_be_red::Verdict::Overdue(part)) => Some(part),
+        Ok(super::must_not_be_red::Verdict::Hold(part)) => {
+            let audit_error = guard.finish(&part).err();
+            return (
+                Some(part),
+                audit_error.map(|error| format!("enqueue skip mutation audit failed: {error}")),
+            );
+        }
+        Err(error) => {
+            let audit_error = guard.finish("must_not_be_red_unreadable").err();
+            return (
+                None,
+                Some(audit_error.map_or(error.clone(), |audit_error| {
+                    format!("{error}; mutation audit also failed: {audit_error}")
+                })),
+            );
+        }
+    };
     // Two heads that change one generated path fail together in a batch;
     // a same-head retry fixes neither. Wait for the queued one to leave.
     if let Some(skip) = super::generated_paths::batch_refusal(context, &policy.ejection_guards, &pr)
@@ -1183,6 +1225,13 @@ fn enqueue_unstacked_pull_request(
         );
         result = enqueue(plain_query);
     }
+    // An enqueue over a named check that never finished says which.
+    let enqueued = |token: &str| {
+        Some(match &unfinished {
+            Some(part) => format!("{token},{part}"),
+            None => token.to_owned(),
+        })
+    };
     match result {
         Ok(raw)
             if serde_json::from_str::<Value>(&raw).is_ok_and(|value| {
@@ -1194,7 +1243,7 @@ fn enqueue_unstacked_pull_request(
         {
             if let Err(error) = guard.finish("enqueued") {
                 return (
-                    Some("enqueued".to_owned()),
+                    enqueued("enqueued"),
                     Some(format!(
                         "enqueue succeeded but mutation audit failed: {error}"
                     )),
@@ -1209,7 +1258,7 @@ fn enqueue_unstacked_pull_request(
                 &pr.fact.head_sha,
             ) {
                 return (
-                    Some("enqueued".to_owned()),
+                    enqueued("enqueued"),
                     Some(format!(
                         "enqueue succeeded but terminal continuation persistence failed: {}",
                         error.message
@@ -1236,16 +1285,16 @@ fn enqueue_unstacked_pull_request(
             if recovery.is_some() {
                 if let Err(error) = save_ledger(context.ledger_path, ledger) {
                     return (
-                        Some("enqueued_priority_restored".to_owned()),
+                        enqueued("enqueued_priority_restored"),
                         Some(format!(
                             "priority restoration succeeded but receipt persistence failed: {}",
                             error.message
                         )),
                     );
                 }
-                (Some("enqueued_priority_restored".to_owned()), None)
+                (enqueued("enqueued_priority_restored"), None)
             } else {
-                (Some("enqueued".to_owned()), None)
+                (enqueued("enqueued"), None)
             }
         }
         Ok(raw) => {

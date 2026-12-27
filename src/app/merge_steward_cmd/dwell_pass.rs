@@ -1970,6 +1970,7 @@ fn off_admission_path(token: &str) -> bool {
             "held"
                 | "ejected_same_head"
                 | "ejection_cap"
+                | "must_not_be_red"
                 | "unmanaged"
                 | "handoff_missing"
                 | "invalid_head"

@@ -65,6 +65,8 @@ fn every_blocked_on_token_maps_to_exactly_one_state_or_is_outside_the_loop() {
         ),
         ("transient_rerun", Some(LoopState::Tooling)),
         ("required_never_ran:macos", Some(LoopState::Tooling)),
+        ("must_not_be_red:web", Some(LoopState::RequiredRed)),
+        ("must_not_be_red_running:web", Some(LoopState::CheckRunning)),
         ("steward_error", Some(LoopState::Tooling)),
         ("approval_unread", Some(LoopState::Tooling)),
         ("some_future_token", Some(LoopState::Tooling)),

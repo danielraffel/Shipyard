@@ -633,11 +633,11 @@ fn arm_candidate(facts: &RowFacts<'_>, policy: &StewardPolicy) -> (Stall, SinceH
     if let Some(part) = parts.iter().find(|part| part.starts_with(HELD_PREFIX)) {
         return undated((*part).to_owned(), None, SinceHint::Known);
     }
-    if let Some(row) = ejection_row(facts, &parts, green_since) {
+    if let Some(row) = ejection_row(facts, &parts, green_since)
+        .or_else(|| named_check_row(facts, policy, &parts, green_since))
+        .or_else(|| generated_path_wait(&parts, green_since))
+    {
         return row;
-    }
-    if let Some((token, detail)) = generated_path_wait(&parts) {
-        return green(token, green_since(), detail);
     }
     if let Some(part) = parts.iter().find(|part| {
         part.starts_with("carries_unapproved_commits")
@@ -732,6 +732,67 @@ fn arm_candidate(facts: &RowFacts<'_>, policy: &StewardPolicy) -> (Stall, SinceH
     )
 }
 
+/// An approved head held by a check the base names in `[auto_merge]
+/// must_not_be_red`: `must_not_be_red:<checks>` for the repair lane while one
+/// is red, or `must_not_be_red_running:<checks>` while the steward waits for
+/// one. A red one is read from the row's own checks, so a dry run reports it
+/// too; the wait is known only to an apply pass. The names in the token are
+/// those of the mutation part; the detail carries the real names and links.
+fn named_check_row(
+    facts: &RowFacts<'_>,
+    policy: &StewardPolicy,
+    parts: &[&str],
+    green_since: impl Fn() -> Option<String>,
+) -> Option<(Stall, SinceHint)> {
+    use super::must_not_be_red::{RED, RUNNING, part};
+    let setting = &policy.ejection_guards.must_not_be_red;
+    let judgement = crate::merge_steward::must_not_be_red::judge(facts.pr, setting);
+    let held_as = |kind: &str| {
+        parts
+            .iter()
+            .find(|part| part.split_once(':').is_some_and(|(found, _)| found == kind))
+    };
+    let names = |checks: &[crate::merge_steward::must_not_be_red::NamedCheck]| {
+        checks
+            .iter()
+            .map(crate::merge_steward::must_not_be_red::NamedCheck::describe)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let unread = facts.mutation.is_none()
+        && facts.error.is_none()
+        && matches!(facts.approval, GateRead::Admits)
+        && !judgement.red.is_empty();
+    if let Some(token) = held_as(RED)
+        .map(|part| (*part).to_owned())
+        .or_else(|| unread.then(|| part(RED, &judgement.red)))
+    {
+        let since = judgement
+            .red
+            .iter()
+            .filter_map(|check| check.observed_at.clone())
+            .max();
+        return Some(dated(
+            token,
+            since,
+            "check_completed",
+            (!judgement.red.is_empty()).then(|| names(&judgement.red)),
+        ));
+    }
+    let token = held_as(RUNNING)?;
+    Some(green(
+        (*token).to_owned(),
+        green_since(),
+        (!judgement.unfinished.is_empty()).then(|| {
+            format!(
+                "{}; enqueued anyway once unfinished for {} minutes",
+                names(&judgement.unfinished),
+                setting.wait_minutes
+            )
+        }),
+    ))
+}
+
 /// The queue's own verdict on this exact head outranks the approval: a dry
 /// run and an apply pass both read it from the gate's queue state. A head the
 /// classifier clears for its one retry is an ordinary admission candidate;
@@ -761,19 +822,20 @@ fn ejection_row(
 
 /// A `generated_path_batch:#<n>` deferral among the mutation parts: the
 /// token and the detail naming the shared paths.
-fn generated_path_wait(parts: &[&str]) -> Option<(String, Option<String>)> {
+fn generated_path_wait(
+    parts: &[&str],
+    green_since: impl Fn() -> Option<String>,
+) -> Option<(Stall, SinceHint)> {
     let (token, shared) = parts
         .iter()
         .find_map(|part| super::generated_paths::parse_token(part))?;
-    Some((
-        token,
-        shared.map(|shared| {
-            format!(
-                "shares generated path(s) {shared} with that queued entry; admitted on the first \
-                 pass after it leaves the queue"
-            )
-        }),
-    ))
+    let detail = shared.map(|shared| {
+        format!(
+            "shares generated path(s) {shared} with that queued entry; admitted on the first \
+             pass after it leaves the queue"
+        )
+    });
+    Some(green(token, green_since(), detail))
 }
 
 fn admitted(mutation: Option<&str>) -> bool {
