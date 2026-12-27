@@ -1830,4 +1830,3 @@ These came from running it for real:
 - [TartCI](https://github.com/danielraffel/tartci) covers VM pools, images,
   leases and runner lifecycle.
 - The scheduled reviewer, repair and operator pass-runner lives in fleet-handbook `scripts/pass-runner/` and is installed on a host with fleet-handbook's `scripts/install-pass-runner.sh`.
-
