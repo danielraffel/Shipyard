@@ -39,6 +39,10 @@ pub struct MustNotBeRed {
     pub checks: Vec<String>,
     /// Minutes an unfinished named check holds a head.
     pub wait_minutes: u32,
+    /// The list did not parse, so which checks matter is unknown: a caller
+    /// must refuse the head, never read this as "no check is named".
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub checks_unreadable: bool,
     /// Why the setting did not parse, when it did not.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -49,6 +53,7 @@ impl Default for MustNotBeRed {
         Self {
             checks: Vec::new(),
             wait_minutes: DEFAULT_WAIT_MINUTES,
+            checks_unreadable: false,
             error: None,
         }
     }
@@ -56,8 +61,8 @@ impl Default for MustNotBeRed {
 
 impl MustNotBeRed {
     /// Read the setting from the base's `[auto_merge]` table. A list that
-    /// does not parse names no check and sets [`Self::error`]; a wait that
-    /// does not parse keeps the default and does the same.
+    /// does not parse sets [`Self::checks_unreadable`] and [`Self::error`]; a
+    /// wait that does not parse keeps the default and sets only the error.
     #[must_use]
     pub fn from_section(section: &toml::Table) -> Self {
         let mut setting = Self::default();
@@ -65,9 +70,13 @@ impl MustNotBeRed {
         if let Some(value) = section.get(CHECKS_KEY) {
             match super::ejection_guards::parse_check_names(value) {
                 Some(checks) => setting.checks = checks,
-                None => errors.push(format!(
-                    "auto_merge.{CHECKS_KEY} must be an array of check names; no check is watched"
-                )),
+                None => {
+                    setting.checks_unreadable = true;
+                    errors.push(format!(
+                        "auto_merge.{CHECKS_KEY} must be an array of check names; nothing is \
+                         enqueued until it is"
+                    ));
+                }
             }
         }
         if let Some(value) = section.get(WAIT_KEY) {
@@ -292,6 +301,7 @@ mod tests {
         for list in ["\"web\"", "[\"web\", 3]", "[\"\"]", "true"] {
             let setting = read(&format!("must_not_be_red = {list}"));
             assert!(setting.checks.is_empty(), "{list}");
+            assert!(setting.checks_unreadable, "{list}");
             assert!(
                 setting
                     .error
@@ -302,6 +312,7 @@ mod tests {
         for wait in ["0", "-5", "1441", "\"30\"", "1.5"] {
             let setting = read(&format!("must_not_be_red = [\"web\"]\n{WAIT_KEY} = {wait}"));
             assert_eq!(setting.checks, ["web"], "{wait}");
+            assert!(!setting.checks_unreadable, "{wait}");
             assert_eq!(setting.wait_minutes, DEFAULT_WAIT_MINUTES, "{wait}");
             assert!(
                 setting.error.is_some_and(|error| error.contains(WAIT_KEY)),
