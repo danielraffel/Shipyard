@@ -7739,7 +7739,9 @@ steward's own `--jq` projections are evaluated (`ALLOWED_FILTERS` in
 `jq.rs`); any other filter, a bare `--paginate`, `-H`, an error page, or output
 that cannot be matched exactly (floats, integers above 2^53, an error inside
 `//`) runs through `gh` unchanged. A new filter needs an entry in the list and
-a recorded `gh` comparison in `fixtures/gh_paged_commits.json`.
+a recorded `gh` comparison in `fixtures/gh_paged_commits.json`, or in
+`fixtures/gh_trusted_signal.json` for the approval readers, whose tests refuse a
+`--jq` string that is not in the list.
 
 Reads the in-process reader does not answer still go through the `ghapp`
 wrapper, which costs about 1.8 s a call against about 0.27 s for native `gh`.

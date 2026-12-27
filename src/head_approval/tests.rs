@@ -3033,6 +3033,10 @@ impl History {
             );
         }
         if joined.contains(".commit.committer.date") {
+            assert!(
+                crate::github_read::jq::Program::parse_allowed(".commit.committer.date").is_some(),
+                "the head date is read in process"
+            );
             // Before the fleet App's approval, so the approval counts.
             return Some(Ok("2026-10-11T00:00:00Z\n".to_owned()));
         }
