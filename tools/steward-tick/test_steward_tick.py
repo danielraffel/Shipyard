@@ -922,6 +922,19 @@ class StewardTickArchiveTests(unittest.TestCase):
         self.assertNotIn("#70:", line)
         self.assertIn("enqueued=3 ", line)
 
+    def test_heads_enqueued_over_an_unfinished_named_check_are_listed(self):
+        self.steward_prints([
+            {"number": 5, "mutation": "enqueued,unfinished_not_waited_for:web|ios"},
+            {"number": 6, "mutation": "enqueued"},
+        ], rc=0)
+        self.run_tick()
+        line = self.summary_line()
+        self.assertTrue(line.endswith(" unfinished_not_waited_for=#5:web|ios"), line)
+        self.assertIn("enqueued=2 ", line)
+        self.steward_prints([{"number": 6, "mutation": "enqueued"}], rc=0)
+        self.run_tick()
+        self.assertNotIn("unfinished_not_waited_for", self.summary_line())
+
     def test_no_advisory_field_without_an_advisory_merge(self):
         self.steward_prints([{"number": 1, "mutation": "merged_exact_head:abc"}], rc=0)
         self.run_tick()

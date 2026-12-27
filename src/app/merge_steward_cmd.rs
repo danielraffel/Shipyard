@@ -405,6 +405,10 @@ struct StewardLedger {
     /// (lowercase repository). See `unstable_repair`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     unstable_routes: BTreeMap<String, unstable_repair::Routes>,
+    /// How long unfinished checks the base names in `must_not_be_red` have
+    /// held a head, keyed `repo#pr`. See `must_not_be_red`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    must_not_be_red_waits: BTreeMap<String, must_not_be_red::Wait>,
     /// Doomed merge groups the steward decided on, keyed
     /// `repo#pr@group-sha`: once per (pull request, group head). See
     /// `merge_group_stall`.
@@ -2508,6 +2512,7 @@ mod ledger_merge;
 mod merge_group_stall;
 mod merge_invariants;
 mod mq_stall;
+mod must_not_be_red;
 mod mutation_outcome;
 mod native_arm;
 pub(super) mod next_action;

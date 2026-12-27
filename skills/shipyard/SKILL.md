@@ -5471,9 +5471,13 @@ same `[auto_merge]` table holds `generated_paths` (globs) and
 also changes waits as `generated_path_batch:#<n>` (no error, nothing to do; it
 arms on the next pass after `#<n>` leaves), and `red_check_outranks_pending`,
 under which a red required check reports `blocked_on=required_failed` while others still run (admission and recovery still wait for a settled head).
-`[auto_merge] must_not_be_red` (check names, default none) and
-`must_not_be_red_wait_minutes` (default 30) are read, and a value that does not
-parse is reported in the pass's errors, but no admission uses them yet.
+`[auto_merge] must_not_be_red` (check names, default none): an approved head on
+which a named check that is not required is red is not enqueued. It reads
+`must_not_be_red:<checks>` for the repair lane, with the job's link in
+`next_action`; fix it, or rerun it, since a pass clears it. An unfinished one
+reads `must_not_be_red_running:<checks>` for at most
+`must_not_be_red_wait_minutes` (default 30), then the head is enqueued with
+`unfinished_not_waited_for:<checks>`. An absent check has no effect.
 See `docs/automated-draining.md` "Ejection guards". The `ghapp`
 Python guard does not mirror this class, so do not expect a manual `ghapp` arm
 of such a head to pass.

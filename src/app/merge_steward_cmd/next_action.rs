@@ -553,7 +553,9 @@ pub(super) fn for_row(context: &RowContext<'_>, stall: &Stall) -> NextAction {
         token,
         arg,
         detail,
-        detail_suffix: detail.map_or_else(String::new, |detail| format!(": {detail}")),
+        detail_suffix: named_check_links(kind, context)
+            .or_else(|| detail.map(str::to_owned))
+            .map_or_else(String::new, |detail| format!(": {detail}")),
         repo: context.repo,
         base: context.base,
         number: context.pr.number,
@@ -576,6 +578,7 @@ pub(super) fn for_row(context: &RowContext<'_>, stall: &Stall) -> NextAction {
     let mut next = callers_move(kind, &facts, stall)
         .or_else(|| code_owners_move(kind, &facts))
         .or_else(|| conflict_move(kind, &facts))
+        .or_else(|| named_checks_move(kind, &facts))
         .or_else(|| someone_elses_move(kind, &facts))
         .unwrap_or_else(|| {
             NextAction::new(
@@ -602,6 +605,53 @@ pub(super) fn for_row(context: &RowContext<'_>, stall: &Stall) -> NextAction {
         add_repair_deadline(&mut next, start, context.pr.created_at.as_deref());
     }
     next
+}
+
+/// A head a check the base names in `must_not_be_red` holds.
+fn named_checks_move(kind: &str, facts: &Facts<'_>) -> Option<NextAction> {
+    let Facts {
+        arg, detail_suffix, ..
+    } = facts;
+    Some(match kind {
+        "must_not_be_red" => NextAction::new(
+            Actor::Repair,
+            format!(
+                "Check(s) {arg} are red on this approved head{detail_suffix}. They are not \
+                 required, but the base's [auto_merge] must_not_be_red keeps such a head out of \
+                 the merge queue: fix what they report and push once, or rerun a check that \
+                 failed for a reason outside this head; a pass clears it."
+            ),
+        ),
+        "must_not_be_red_running" => NextAction::new(
+            Actor::Ci,
+            format!(
+                "The steward waits for check(s) {arg}, which the base's [auto_merge] \
+                 must_not_be_red names{detail_suffix}. Nothing to do."
+            ),
+        ),
+        _ => return None,
+    })
+}
+
+/// The checks the base names in `must_not_be_red` that hold this head, each
+/// with a link to its job.
+fn named_check_links(kind: &str, context: &RowContext<'_>) -> Option<String> {
+    let judgement = crate::merge_steward::must_not_be_red::judge(
+        context.pr,
+        &context.policy.ejection_guards.must_not_be_red,
+    );
+    let checks = match kind {
+        super::must_not_be_red::RED => judgement.red,
+        super::must_not_be_red::RUNNING => judgement.unfinished,
+        _ => return None,
+    };
+    (!checks.is_empty()).then(|| {
+        checks
+            .iter()
+            .map(|check| check.link(context.repo))
+            .collect::<Vec<_>>()
+            .join(", ")
+    })
 }
 
 fn parse_timestamp(stamp: &str) -> Option<DateTime<Utc>> {

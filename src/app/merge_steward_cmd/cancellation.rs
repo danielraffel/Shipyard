@@ -793,6 +793,10 @@ pub(super) fn apply_repo_plan_with_review(
                                 .blocking(&observation.repo, report.number, &report.head_sha)
                                 .is_none()
                         })
+                        // Nor a head a named check holds.
+                        .filter(|row| {
+                            super::must_not_be_red::may_offer(observation, &policy, row.number)
+                        })
                         .cloned()
                         .collect(),
                 ),
@@ -1688,6 +1692,13 @@ fn apply_pr_plans_with_review(
     // An approved head held UNSTABLE on a red non-advisory check goes to the
     // repair lane, within its route limit. See `unstable_repair`.
     super::unstable_repair::annotate(observation, policy, ledger, &mut reports, args.apply);
+    if args.apply {
+        super::must_not_be_red::prune(
+            &mut ledger.must_not_be_red_waits,
+            &observation.repo,
+            &observation.prs.iter().map(|pr| pr.fact.number).collect(),
+        );
+    }
     if let Some(stall) = merge_group_stall {
         super::merge_group_stall::annotate(stall, &mut reports);
         super::merge_group_stall::annotate_defect_fix(

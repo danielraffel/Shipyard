@@ -294,6 +294,7 @@ mod landing_alarms;
 mod merge_group_failed;
 mod merge_group_stall;
 mod mq_stall;
+mod must_not_be_red;
 #[cfg(unix)]
 mod mutation_outcome;
 mod mutations;

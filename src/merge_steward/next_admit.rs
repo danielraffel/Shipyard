@@ -170,6 +170,8 @@ fn needs(input: &RankInput, tier: Tier) -> String {
             "ready" | "admission_pending" => "admission by the steward (next pass)",
             "generated_path_batch" => "the queued entry sharing its generated path to land",
             "waiting_code_owner" => "a code-owner review",
+            "must_not_be_red" => "a fix for the red check the base names",
+            "must_not_be_red_running" => "the checks the base names to finish",
             _ => "admission by the steward",
         },
         Tier::ApprovedPending => "required checks to finish",
