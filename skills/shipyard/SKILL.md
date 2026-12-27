@@ -7895,3 +7895,15 @@ remote repair claim. The existing host finisher remains required for publication
 The recorded gate command is untrusted metadata and must not be executed as policy.
 
 Kept-repair tests pass the explicit retry count to `keep_and_announce`. Replacement tests expect the release comment for the prior owner before the new pending-head announcement.
+
+## Record pull requests wait for an empty queue
+
+The machine-global `[merge_steward.record_hold."owner/name"]` table can enable a
+ledger-only hold with `enabled`, exact `branches`, ledger `paths`,
+`release_branches`, and `max_wait_minutes`. An approved same-repository head
+whose complete changed-file list, including rename origins, is below those
+folders waits when another queue entry exists. Rows use
+`held_record_pr:queue_has:#<n>:until:<time>`, with `record_hold_release`,
+`record_hold_max_wait`, or `record_hold_unreadable:<what>` for other outcomes.
+Unreadable or malformed inputs fail open. The rule applies to the tick and
+`steward-admit-ready`.

@@ -411,6 +411,16 @@ pub(super) fn apply_repo_plan_with_review(
         Some(&solo_gate),
         inspect_optional_review,
     );
+    for report in &mut reports {
+        if let Some(notice) =
+            super::record_hold::take_notice(ledger, &observation.repo, report.number)
+        {
+            report.mutation = Some(match report.mutation.take() {
+                Some(existing) => format!("{existing},{notice}"),
+                None => notice,
+            });
+        }
+    }
     for report in &reports {
         if report.mutation.as_deref().is_some_and(|mutation| {
             mutation
@@ -773,6 +783,42 @@ pub(super) fn apply_repo_plan_with_review(
                 let (dir, repo) = (&control.state_dir, &observation.repo);
                 super::replay_cache::ReplayCache::new(dir, repo, args.pass_deadline).ok()
             });
+            let mut backstop_candidates = super::held_ledger::backstop_candidates(
+                ledger,
+                &observation.repo,
+                reports
+                    .iter()
+                    .filter(|report| {
+                        stall_pass
+                            .defect_fix
+                            .blocking(&observation.repo, report.number, &report.head_sha)
+                            .is_none()
+                    })
+                    .cloned()
+                    .collect(),
+            );
+            if let Some(global_dir) = global_dir {
+                backstop_candidates.retain(|report| {
+                    let Some(pr) = observation
+                        .prs
+                        .iter()
+                        .find(|candidate| candidate.fact.number == report.number)
+                    else {
+                        return true;
+                    };
+                    !matches!(
+                        super::record_hold::check(
+                            actions,
+                            observation,
+                            pr,
+                            ledger,
+                            global_dir,
+                            Utc::now(),
+                        ),
+                        super::record_hold::Outcome::Hold(_)
+                    )
+                });
+            }
             super::native_arm::apply_native_arm_backstop_under(
                 actions,
                 replay_cache.as_ref(),
@@ -780,20 +826,7 @@ pub(super) fn apply_repo_plan_with_review(
                 // A head a defect-fix removal blocks is never offered to the
                 // backstop: a pull request with no row is no candidate.
                 // Nor a head the steward ledger holds.
-                &super::held_ledger::backstop_candidates(
-                    ledger,
-                    &observation.repo,
-                    reports
-                        .iter()
-                        .filter(|report| {
-                            stall_pass
-                                .defect_fix
-                                .blocking(&observation.repo, report.number, &report.head_sha)
-                                .is_none()
-                        })
-                        .cloned()
-                        .collect(),
-                ),
+                &backstop_candidates,
                 &args.opt_out_label,
                 args.apply,
                 || {

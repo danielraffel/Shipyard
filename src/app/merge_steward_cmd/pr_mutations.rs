@@ -93,6 +93,26 @@ pub(super) fn mutate_pr_with_recovery(
             );
         }
     }
+    if matches!(decision, StewardDecision::ArmMergeQueue) {
+        match super::record_hold::check(
+            context.actions,
+            context.observation,
+            pr,
+            ledger,
+            &context.mutation_control.global_dir,
+            chrono::Utc::now(),
+        ) {
+            super::record_hold::Outcome::Hold(reason) => return (Some(reason), None),
+            super::record_hold::Outcome::Admit(Some(notice))
+                if notice.starts_with("record_hold_") =>
+            {
+                // The notice is carried on the row while the normal path
+                // continues. A read failure never changes today's admission.
+                let _ = notice;
+            }
+            super::record_hold::Outcome::Admit(_) => {}
+        }
+    }
     let queue_positions = match merge_queue_snapshot(
         context.actions,
         &context.observation.repo,

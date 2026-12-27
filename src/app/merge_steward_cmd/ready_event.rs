@@ -506,6 +506,16 @@ pub(super) fn admit_ready_event(
             format!("not_ready:{}", decision_name(&decision)),
         );
     }
+    if let super::record_hold::Outcome::Hold(reason) = super::record_hold::check(
+        actions,
+        &observation,
+        pr,
+        &mut ledger,
+        &control.global_dir,
+        now,
+    ) {
+        return ReadyEventOutcome::skipped(event, apply, reason);
+    }
     if super::poison_pause::waiting_report(&ledger, &observation, pr, &decision).is_some() {
         return ReadyEventOutcome::skipped(event, apply, "poison_paused");
     }

@@ -1830,3 +1830,16 @@ These came from running it for real:
 - [TartCI](https://github.com/danielraffel/tartci) covers VM pools, images,
   leases and runner lifecycle.
 - The scheduled reviewer, repair and operator pass-runner lives in fleet-handbook `scripts/pass-runner/` and is installed on a host with fleet-handbook's `scripts/install-pass-runner.sh`.
+
+## Record pull requests wait for an empty queue
+
+The machine-global `[merge_steward.record_hold."acme/app"]` table can hold an
+approved ledger pull request while another entry occupies the live queue.
+Configure `enabled`, exact `branches`, ledger `paths`, `release_branches`, and
+`max_wait_minutes`. Every changed file and rename origin must be below a path.
+An open release branch or `release-needs-records` releases it. The first-held
+time survives head updates. Rows use
+`held_record_pr:queue_has:#<n>:until:<time>`, with `record_hold_release`,
+`record_hold_max_wait`, or `record_hold_unreadable:<what>` for other outcomes.
+Malformed or unreadable inputs fail open, and the same rule runs in the tick and
+`steward-admit-ready`.
