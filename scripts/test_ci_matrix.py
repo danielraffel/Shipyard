@@ -467,6 +467,21 @@ class CiMatrixTests(unittest.TestCase):
                 self.assertEqual(out["has_other_rows"], "true")
                 self.assertEqual(out["other_matrix_json"], out["matrix_json"])
 
+    def test_only_the_version_merge_push_waits_for_release(self) -> None:
+        merge = "Merge pull request #2670 from danielraffel/release/version-at-land"
+        env = {"REQUESTED_PROVIDER": "local", "GITHUB_EVENT_NAME": "push",
+               "GITHUB_REF": "refs/heads/main", "HEAD_COMMIT_MESSAGE": merge + "\n\nchore: versions"}
+        out = ci_matrix.workflow_outputs("ci", env)
+        pool = json.loads(out["release_pool_matrix_json"])["include"]
+        self.assertEqual([r["key"] for r in pool], ["macos-arm64"])
+        for change in ({"HEAD_COMMIT_MESSAGE": merge.replace("version-at-land", "changelog-sync")},
+                       {"HEAD_COMMIT_MESSAGE": "Fix it\n\n" + merge}, {"HEAD_COMMIT_MESSAGE": ""},
+                       {"GITHUB_REF": "refs/heads/other"}, {"GITHUB_EVENT_NAME": "workflow_dispatch"},
+                       {"REQUESTED_PROVIDER": "github-hosted"}):
+            with self.subTest(change=change):
+                out = ci_matrix.workflow_outputs("ci", {**env, **change})
+                self.assertEqual(out["has_release_pool_rows"], "false")
+
     def test_unrelated_self_hosted_selector_is_still_a_pool_candidate_only_by_label(self) -> None:
         env = {"REQUESTED_PROVIDER": "local", "GITHUB_EVENT_NAME": "pull_request",
                "LOCAL_MACOS_ARM64_RUNS_ON_JSON": '"macos-latest"'}

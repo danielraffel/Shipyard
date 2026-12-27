@@ -6,6 +6,7 @@ import sys
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -55,6 +56,14 @@ class FakeApi:
     def __call__(self, path: str, timeout: float) -> dict:
         self.calls.append((path, timeout))
         self.clock.t += self.latency
+        if "/runs?head_sha=" in path:
+            sha = path.split("head_sha=")[1].split("&")[0]
+            if self.on_poll:
+                self.on_poll()
+            return {"workflow_runs": [
+                {"id": rid, "status": r["status"]}
+                for rid, r in self.runs.items() if r.get("sha") == sha
+            ]}
         if "/runs?status=" in path:
             status = path.split("status=")[1].split("&")[0]
             if status == "queued" and self.on_poll:
@@ -68,12 +77,12 @@ class FakeApi:
 
 
 class GateTests(unittest.TestCase):
-    def wait(self, api_runs=None, max_wait=1200, interval=30, latency=0.0, on_poll=None, fetch=None):
+    def wait(self, api_runs=None, max_wait=1200, interval=30, latency=0.0, on_poll=None, fetch=None, sha=""):
         clock = Clock()
         api = FakeApi(clock, api_runs, latency, on_poll)
         logs: list[str] = []
         result = gate.wait_for_release(
-            fetch or api, POOL, max_wait=max_wait, interval=interval,
+            fetch or api, POOL, release_sha=sha, max_wait=max_wait, interval=interval,
             clock=clock, wall=clock, sleep=clock.sleep, log=logs.append,
         )
         return result, clock.t - NOW, logs, api
@@ -159,6 +168,46 @@ class GateTests(unittest.TestCase):
         self.assertEqual(waited, 60)
         self.assertEqual(len([c for c in api.calls if "status=queued" in c[0]]), 2)
 
+    # The merge of the version pull request: its Release run comes later.
+
+    def test_version_merge_waits_for_its_release_to_appear_and_start_its_mac_job(self) -> None:
+        runs: dict = {4: {"sha": "old", "status": "completed", "jobs": []}}
+        polls = {"n": 0}
+
+        def on_poll():
+            polls["n"] += 1
+            if polls["n"] == 2:
+                runs[5] = {"sha": "new", "status": "queued", "jobs": [
+                    job(status="completed", labels=["ubuntu-latest"]),
+                    {**job(status="completed"), "conclusion": "skipped"}, job()]}
+            if polls["n"] == 4:
+                runs[5]["jobs"][-1] = job(status="in_progress")
+
+        result, waited, logs, _ = self.wait(runs, on_poll=on_poll, sha="new")
+        self.assertEqual((result, waited), ("clear", 90))
+        self.assertIn("does not exist yet", logs[0])
+        self.assertIn("run 5 has not started", logs[1])
+
+    def test_version_merge_runs_anyway_when_its_release_never_starts(self) -> None:
+        for runs in ({}, {5: {"sha": "new", "status": "queued", "jobs": [job()]}}):
+            result, waited, _, _ = self.wait(runs, max_wait=600, sha="new")
+            self.assertEqual((result, waited), ("timeout", 600))
+
+    def test_version_merge_does_not_wait_for_an_ended_release(self) -> None:
+        runs = {5: {"sha": "new", "status": "completed", "jobs": [
+            job(status="completed", labels=["ubuntu-latest"])]}}
+        self.assertEqual(self.wait(runs, sha="new")[:2], ("clear", 0))
+
+    def test_version_merge_has_ten_minutes_and_a_pull_request_twenty(self) -> None:
+        pool = json.dumps({"include": [{"runs_on_json": '["self-hosted"]'}]})
+        for sha, limit in (("new", 600), ("", 1200)):
+            env = {"GITHUB_REPOSITORY": "o/r", "GH_TOKEN": "x", "RELEASE_SHA": sha}
+            with mock.patch.dict("os.environ", env), \
+                    mock.patch.object(gate, "wait_for_release", return_value="clear") as wait:
+                self.assertEqual(gate.main(["--pool-matrix-json", pool]), 0)
+            self.assertEqual(wait.call_args.kwargs["max_wait"], limit)
+            self.assertEqual(wait.call_args.kwargs["release_sha"], sha)
+
     def test_api_error_fails_open(self) -> None:
         def boom(path, timeout):
             raise OSError("rate limited")
@@ -210,6 +259,12 @@ class WorkflowWiringTests(unittest.TestCase):
         self.assertEqual(job["runs-on"], "ubuntu-latest")
         self.assertLessEqual(job["timeout-minutes"], 25)
         self.assertEqual(job["permissions"].get("actions"), "read")
+
+    def test_only_a_push_waits_for_the_release_of_its_own_commit(self) -> None:
+        env = self.ci["release-priority"]["steps"][-1]["env"]
+        self.assertEqual(env["RELEASE_SHA"], "${{ github.event_name == 'push' && github.sha || '' }}")
+        resolve = [s for s in self.ci["resolve-runners"]["steps"] if s.get("id") == "resolve"][0]
+        self.assertEqual(resolve["env"]["HEAD_COMMIT_MESSAGE"], "${{ github.event.head_commit.message }}")
 
     def test_gate_failure_cannot_skip_or_fail_the_run(self) -> None:
         self.assertIs(self.ci["release-priority"]["continue-on-error"], True)

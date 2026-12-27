@@ -5202,7 +5202,9 @@ which now understands a `local` provider in addition to `github-hosted` and
 `namespace`. Set repo variable `DEFAULT_RUNNER_PROVIDER=local` (or dispatch
 with `-f runner_provider=local`) and the **macOS ARM64** leg resolves to the
 label set `["self-hosted","local-mac"]`; Linux/Windows have no local box and
-fall back to GitHub-hosted. So to send Shipyard's macOS **release** build to
+fall back to GitHub-hosted. On these Macs a pull request's test, and the test of
+the push that merges the version pull request, waits for a Release that needs
+one (the job "Yield to Release"; limits in the `ci` skill). So to send Shipyard's macOS **release** build to
 the Mac Studio, register a Studio runner that carries those labels —
 
 ```bash

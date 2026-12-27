@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -313,17 +314,31 @@ def _has_self_hosted_label(selector: str) -> bool:
     return isinstance(labels, list) and any(str(l).lower() == "self-hosted" for l in labels)
 
 
+VERSION_MERGE = re.compile(r"Merge pull request #\d+ from [\w.-]+/release/version-at-land")
+
+
+def is_version_merge(env: Mapping[str, str]) -> bool:
+    """A push to main that merges the version pull request. Its tag starts a Release run
+    about 20 seconds later, so this run's Mac row would take the Mac first."""
+    subject = (_env(env, "HEAD_COMMIT_MESSAGE").splitlines() or [""])[0].strip()
+    return (
+        _env(env, "GITHUB_EVENT_NAME") == "push"
+        and _env(env, "GITHUB_REF") == "refs/heads/main"
+        and VERSION_MERGE.fullmatch(subject) is not None
+    )
+
+
 def split_release_pool(
     matrix: Mapping[str, list[dict[str, str]]], env: Mapping[str, str]
 ) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
     """Split rows into (release pool, other).
 
-    Release's macOS jobs queue for the self-hosted runners. Only a pull
-    request row that targets a self-hosted selector can compete with them, so
-    only those rows are scheduled behind the release-priority job. Rows on
-    hosted runners, and every row of a push or manual run, are not.
+    Release's macOS jobs queue for the self-hosted runners. Self-hosted rows
+    of a pull request, and of the push that merges the version pull request,
+    are scheduled behind the release-priority job. Rows on hosted runners,
+    and every row of any other push or a manual run, are not.
     """
-    if _env(env, "GITHUB_EVENT_NAME") != "pull_request":
+    if _env(env, "GITHUB_EVENT_NAME") != "pull_request" and not is_version_merge(env):
         return [], list(matrix["include"])
     pool: list[dict[str, str]] = []
     other: list[dict[str, str]] = []
