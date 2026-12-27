@@ -1819,7 +1819,9 @@ files it edited, because the skill map claims `Cargo.toml` and
 request. A kept bump head that lacks a
 currently required trailer is treated as stale and rebuilt on the next run;
 dispatch `version-at-land.yml` by hand to force that without waiting for a
-landing.
+landing. The gates diff a pull request from its merge base with the base
+branch, so a bump that lands while they start is not read as that pull
+request's own edit.
 
 On a base without a merge queue the steward's own failed
 `shipyard/steward-recovery` status is itself a red non-required context, so

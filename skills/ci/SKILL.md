@@ -1125,17 +1125,19 @@ its own: repair this pull request. The row's `next_action` says which,
 and `[auto_merge] red_everywhere = "enforce"` also holds the unchanged head out
 of the queue. See `docs/automated-draining.md` "Red everywhere".
 
-## A dispatched gate run checks out the bare branch head
+## The versioning gates diff from the merge base
 
-A `pull_request` run checks out GitHub's merge of the head into the base, so
-diffing against `origin/main` is exact. A `workflow_dispatch` run (App-opened
+A `pull_request` run checks out GitHub's merge of the head into the base, but
+main can move on before the run fetches it: a version landed seven seconds
+before the check failed a clean pull request (#2671). A `workflow_dispatch` run (App-opened
 pull requests need `ci.yml` and `version-skill-check.yml` dispatched) checks
 out the branch head itself, and the gate scripts diff two-dot. Against
 `origin/main`, every commit main gained since the branch was cut reads as the
 branch's own change. Once version-at-land bumped `Cargo.toml` on main, every
 such run failed with "Version files are owned by version-at-land" while the
-pull request's own run passed (#795, #799). Diff a non-`pull_request` run from
-`git merge-base origin/main HEAD` (`scripts/resolve_diff_base.py`). Before
+pull request's own run passed (#795, #799). A skill update on main hides a
+missing one the same way. Every run diffs from
+`git merge-base origin/<base> HEAD` (`scripts/resolve_diff_base.py`). Before
 calling such a failure the pull request's, diff the branch from its merge base.
 
 ## A file existing is not the file written
