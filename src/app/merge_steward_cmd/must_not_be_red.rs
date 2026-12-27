@@ -161,6 +161,22 @@ pub(super) fn verdict(
     ))
 }
 
+/// Whether the `--arm-unqueued` backstop may be offered pull request `number`:
+/// not while a named check is red on it, nor any while the list is unreadable.
+pub(super) fn may_offer(
+    observation: &super::RepoObservation,
+    policy: &crate::merge_steward::StewardPolicy,
+    number: u64,
+) -> bool {
+    let setting = &policy.ejection_guards.must_not_be_red;
+    !setting.checks_unreadable
+        && observation
+            .prs
+            .iter()
+            .filter(|pr| pr.fact.number == number)
+            .all(|pr| judge(&pr.fact, setting).red.is_empty())
+}
+
 /// Forget the waits of pull requests in `repo` that are no longer open.
 pub(super) fn prune(waits: &mut BTreeMap<String, Wait>, repo: &str, open: &BTreeSet<u64>) {
     let prefix = ledger_key(repo, 0);

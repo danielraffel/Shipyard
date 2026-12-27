@@ -756,107 +756,94 @@ pub(super) fn apply_repo_plan_with_review(
     // it can never contend with the enqueue path above. See `native_arm`.
     mark_phase(actions, "backstop");
     let mut record_notices = std::collections::BTreeMap::new();
-    let (native_arm_status, native_arm_failed) = if let Some(held) =
-        native_arm_solo_hold(&solo_gate, args.arm_unqueued)
-    {
-        (held, false)
-    } else if args.arm_unqueued && super::pass_budget::deadline_passed(args.pass_deadline) {
-        (
-            super::native_arm::NativeArmRepoStatus {
-                policy: format!(
-                    "deferred: the pass time budget is spent; nothing armed this pass ({})",
-                    super::pass_budget::DEFERRED
-                ),
-                results: Vec::new(),
-            },
-            false,
-        )
-    } else if args.arm_unqueued {
-        let replay_cache = mutation_control.and_then(|control| {
-            let (dir, repo) = (&control.state_dir, &observation.repo);
-            super::replay_cache::ReplayCache::new(dir, repo, args.pass_deadline).ok()
-        });
-        super::native_arm::apply_native_arm_backstop_under(
-            actions,
-            replay_cache.as_ref(),
-            observation,
-            // A head a defect-fix removal blocks is never offered to the
-            // backstop: a pull request with no row is no candidate.
-            // Nor a head the steward ledger holds.
-            &super::held_ledger::backstop_candidates(
-                ledger,
-                &observation.repo,
-                reports
-                    .iter()
-                    .filter(|report| {
-                        stall_pass
-                            .defect_fix
-                            .blocking(&observation.repo, report.number, &report.head_sha)
-                            .is_none()
-                    })
-                    // Nor a head on which a check the base names in
-                    // `must_not_be_red` is red, or any while that list
-                    // cannot be read.
-                    .filter(|report| {
-                        let setting = &policy.ejection_guards.must_not_be_red;
-                        !setting.checks_unreadable
-                            && observation
-                                .prs
-                                .iter()
-                                .find(|pr| pr.fact.number == report.number)
-                                .is_none_or(|pr| {
-                                    crate::merge_steward::must_not_be_red::judge(&pr.fact, setting)
-                                        .red
-                                        .is_empty()
-                                })
-                    })
-                    .cloned()
-                    .collect(),
-            ),
-            &args.opt_out_label,
-            args.apply,
-            || {
-                super::native_arm::arming_authority(
-                    mutation_control.expect("apply mode requires mutation control"),
-                    &observation.repo,
-                    &observation.base,
-                )
-            },
-            Some(&args.autonomy),
-            &mut |pr| {
-                let global_dir = global_dir?;
-                if super::solo_entry::poison_fix_exempt(base_poison.as_ref(), pr.fact.number) {
-                    return None;
-                }
-                let outcome = super::record_hold::check(
-                    actions,
-                    observation,
-                    pr,
+    let (native_arm_status, native_arm_failed) =
+        if let Some(held) = native_arm_solo_hold(&solo_gate, args.arm_unqueued) {
+            (held, false)
+        } else if args.arm_unqueued && super::pass_budget::deadline_passed(args.pass_deadline) {
+            (
+                super::native_arm::NativeArmRepoStatus {
+                    policy: format!(
+                        "deferred: the pass time budget is spent; nothing armed this pass ({})",
+                        super::pass_budget::DEFERRED
+                    ),
+                    results: Vec::new(),
+                },
+                false,
+            )
+        } else if args.arm_unqueued {
+            let replay_cache = mutation_control.and_then(|control| {
+                let (dir, repo) = (&control.state_dir, &observation.repo);
+                super::replay_cache::ReplayCache::new(dir, repo, args.pass_deadline).ok()
+            });
+            super::native_arm::apply_native_arm_backstop_under(
+                actions,
+                replay_cache.as_ref(),
+                observation,
+                // A head a defect-fix removal blocks is never offered to the
+                // backstop: a pull request with no row is no candidate.
+                // Nor a head the steward ledger holds.
+                &super::held_ledger::backstop_candidates(
                     ledger,
-                    global_dir,
-                    args.apply.then_some(ledger_path),
-                    Utc::now(),
-                );
-                match outcome {
-                    super::record_hold::Outcome::Hold(reason) => Some(reason),
-                    super::record_hold::Outcome::Admit(notice) => {
-                        record_notices.extend(notice.map(|text| (pr.fact.number, text)));
-                        None
+                    &observation.repo,
+                    reports
+                        .iter()
+                        .filter(|report| {
+                            stall_pass
+                                .defect_fix
+                                .blocking(&observation.repo, report.number, &report.head_sha)
+                                .is_none()
+                        })
+                        // Nor a head a named check holds.
+                        .filter(|row| {
+                            super::must_not_be_red::may_offer(observation, &policy, row.number)
+                        })
+                        .cloned()
+                        .collect(),
+                ),
+                &args.opt_out_label,
+                args.apply,
+                || {
+                    super::native_arm::arming_authority(
+                        mutation_control.expect("apply mode requires mutation control"),
+                        &observation.repo,
+                        &observation.base,
+                    )
+                },
+                Some(&args.autonomy),
+                &mut |pr| {
+                    let global_dir = global_dir?;
+                    if super::solo_entry::poison_fix_exempt(base_poison.as_ref(), pr.fact.number) {
+                        return None;
                     }
-                }
-            },
-        )
-    } else {
-        (
-            super::native_arm::NativeArmRepoStatus {
-                policy: "disabled: pass --arm-unqueued to arm green, unqueued, unarmed pull \
+                    let outcome = super::record_hold::check(
+                        actions,
+                        observation,
+                        pr,
+                        ledger,
+                        global_dir,
+                        args.apply.then_some(ledger_path),
+                        Utc::now(),
+                    );
+                    match outcome {
+                        super::record_hold::Outcome::Hold(reason) => Some(reason),
+                        super::record_hold::Outcome::Admit(notice) => {
+                            record_notices.extend(notice.map(|text| (pr.fact.number, text)));
+                            None
+                        }
+                    }
+                },
+            )
+        } else {
+            (
+                super::native_arm::NativeArmRepoStatus {
+                    policy: "disabled: pass --arm-unqueued to arm green, unqueued, unarmed pull \
                          requests the steward declines to own"
-                    .to_owned(),
-                results: Vec::new(),
-            },
-            false,
-        )
-    };
+                        .to_owned(),
+                    results: Vec::new(),
+                },
+                false,
+            )
+        };
     // Which auto-merge requests are the steward's own, for the solo hold.
     super::solo_entry::record_native_arms(
         &args.solo_entry,

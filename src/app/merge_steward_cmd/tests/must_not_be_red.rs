@@ -276,6 +276,24 @@ fn a_list_that_does_not_parse_admits_nothing() {
     }
 }
 
+#[test]
+fn the_backstop_is_not_offered_a_head_with_a_red_named_check() {
+    use crate::app::merge_steward_cmd::must_not_be_red::may_offer;
+    let offered = |config: &str, conclusion: &str| {
+        let observation = observation_for(pr_with(&[web(9, "completed", conclusion)]), true);
+        let mut policy = queue_policy();
+        policy.ejection_guards = guards(config);
+        may_offer(&observation, &policy, 42)
+    };
+    assert!(!offered(NAMED, "failure"));
+    assert!(offered(NAMED, "success"));
+    assert!(offered("", "failure"));
+    assert!(!offered(
+        "[auto_merge]\nmust_not_be_red = true\n",
+        "success"
+    ));
+}
+
 #[cfg(unix)]
 #[test]
 fn an_unfinished_named_check_waits_then_is_enqueued_and_named() {
