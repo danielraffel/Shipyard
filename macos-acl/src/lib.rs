@@ -1,5 +1,8 @@
 #![cfg(target_os = "macos")]
 
+mod cmux_peer;
+pub use cmux_peer::cmux_peer_is_trusted;
+
 use std::ffi::CString;
 use std::io;
 use std::os::fd::AsRawFd;
@@ -17,6 +20,13 @@ unsafe extern "C" {
     fn acl_get_fd_np(fd: c_int, acl_type: c_uint) -> Acl;
     fn acl_get_entry(acl: Acl, entry_id: c_int, entry: *mut AclEntry) -> c_int;
     fn acl_free(obj: *mut c_void) -> c_int;
+    fn getattrlist(
+        path: *const c_char,
+        attrs: *mut c_void,
+        buf: *mut c_void,
+        size: usize,
+        options: u32,
+    ) -> c_int;
 }
 
 /// Returns whether `path` has at least one entry in its extended macOS ACL.
@@ -58,6 +68,38 @@ pub fn has_extended_acl(path: &Path) -> io::Result<bool> {
     check_entry_and_free(acl, |acl, entry| unsafe {
         acl_get_entry(acl, ACL_FIRST_ENTRY, entry)
     })
+}
+
+/// Checks socket ACL presence without treating a pathname lookup error as an empty ACL.
+pub fn socket_has_extended_acl(path: &Path) -> io::Result<bool> {
+    // attrlist with ATTR_CMN_EXTENDED_SECURITY. The first three output words
+    // hold the byte count and the offset and length of the security attribute.
+    let mut attrs = [5_u32, 0x0040_0000, 0, 0, 0, 0];
+    let mut header = [0_u32; 3];
+    let path = CString::new(path.as_os_str().as_encoded_bytes())?;
+    const FSOPT_NOFOLLOW: u32 = 1;
+    let result = unsafe {
+        getattrlist(
+            path.as_ptr(),
+            attrs.as_mut_ptr().cast(),
+            header.as_mut_ptr().cast(),
+            size_of_val(&header),
+            FSOPT_NOFOLLOW,
+        )
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if header == [12, 8, 0] {
+        Ok(false)
+    } else if header[2] > 0 {
+        Ok(true)
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "missing extended security attribute",
+        ))
+    }
 }
 
 fn acl_not_found_result(_path: &Path) -> io::Result<bool> {

@@ -4903,6 +4903,21 @@ For an already-created PR, the submitting agent must run
 That command writes a
 successful `shipyard/steward-handoff` status on the expected head, re-reads the
 PR, and only then adds `shipyard:managed` and removes `shipyard:unmanaged`.
+On macOS, Shipyard requires an absolute cmux socket path without `..`, a
+trailing slash or a final `/.`. It resolves trusted ancestor symlinks such as
+`/tmp` and `/var`. Each ancestor must be owned by root or the effective user.
+Group- or other-writable ancestors must be root-owned and sticky. Symlinks
+must belong to root or the effective user. Ownership-ignoring mounts and
+extended ACLs are refused. The final socket must belong to the effective user
+and cannot be a symlink. A group- or other-writable socket, including a cmux
+Nightly socket with mode `0666`, requires a sticky parent.
+Shipyard uses one connected socket for PID resolution, native session
+binding, and the surface census. It checks the connected peer's effective
+user and verifies its running Apple Developer ID signature using the
+kernel's peer audit token. The signing requirement accepts the official cmux
+and cmux Nightly app identities. Shipyard rechecks the peer and the path
+before accepting evidence.
+
 Shipyard persists a stable private machine identity on first use; later host
 renames, launcher environments, or machine-tag changes cannot strand replay.
 If the original provider session expires, a replacement agent must explicitly
