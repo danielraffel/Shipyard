@@ -68,15 +68,14 @@ impl MustNotBeRed {
         let mut setting = Self::default();
         let mut errors = Vec::new();
         if let Some(value) = section.get(CHECKS_KEY) {
-            match super::ejection_guards::parse_check_names(value) {
-                Some(checks) => setting.checks = checks,
-                None => {
-                    setting.checks_unreadable = true;
-                    errors.push(format!(
-                        "auto_merge.{CHECKS_KEY} must be an array of check names; nothing is \
-                         enqueued until it is"
-                    ));
-                }
+            if let Some(checks) = super::ejection_guards::parse_check_names(value) {
+                setting.checks = checks;
+            } else {
+                setting.checks_unreadable = true;
+                errors.push(format!(
+                    "auto_merge.{CHECKS_KEY} must be an array of check names; nothing is enqueued \
+                     until it is"
+                ));
             }
         }
         if let Some(value) = section.get(WAIT_KEY) {
