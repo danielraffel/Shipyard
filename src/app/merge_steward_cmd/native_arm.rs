@@ -219,7 +219,7 @@ pub(super) fn apply_native_arm_backstop<A: ArmAuthority>(
 /// group C act: a clamp turns the opt-in off, and a clamp written since the
 /// pass started stops the re-arm write. Arming a green head that was never
 /// queued is landing and is left alone.
-#[allow(clippy::too_many_arguments)] // The pass's own values, one caller.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)] // The pass's own values, one caller.
 pub(super) fn apply_native_arm_backstop_under<A: ArmAuthority>(
     actions: &GitHubActions,
     replay_cache: Option<&super::replay_cache::ReplayCache>,

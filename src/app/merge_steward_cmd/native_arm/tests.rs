@@ -1580,6 +1580,10 @@ fn run_backstop_on_8678_under(
     status.results[0].clone()
 }
 
+fn no_clamp() -> crate::app::merge_steward_cmd::autonomy_pass::Control {
+    crate::app::merge_steward_cmd::autonomy_pass::Control::default()
+}
+
 /// A HOLD that appears during the record reads must stop the arm.
 #[cfg(unix)]
 #[test]
@@ -1592,7 +1596,7 @@ fn the_record_hold_is_asked_before_the_approval_read() {
         log.matches("config.toml").count()
     };
     let mut before = 0;
-    run_backstop_on_8678_under(&actions, &Default::default(), &mut |_| {
+    run_backstop_on_8678_under(&actions, &no_clamp(), &mut |_| {
         before = policy_reads();
         None
     });
@@ -1611,7 +1615,7 @@ fn an_opt_out_label_added_during_the_record_read_stops_the_arm() {
     ] {
         let temp = tempfile::tempdir().expect("temp");
         let actions = ejected_with_cancelled_macos(&temp, &starved_job());
-        let result = run_backstop_on_8678_under(&actions, &Default::default(), &mut |_| {
+        let result = run_backstop_on_8678_under(&actions, &no_clamp(), &mut |_| {
             std::fs::write(temp.path().join("labels"), labels).expect("labels");
             None
         });

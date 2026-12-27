@@ -91,6 +91,14 @@ esac"#,
         )
     }
 
+    fn config(&self, from: &str, to: &str) {
+        fs::write(
+            self.temp.path().join("config.toml"),
+            CONFIG.replace(from, to),
+        )
+        .unwrap();
+    }
+
     fn ledger_path(&self) -> PathBuf {
         self.temp.path().join("ledger.json")
     }
@@ -107,10 +115,6 @@ esac"#,
             apply.then_some(ledger_path.as_path()),
             time,
         )
-    }
-
-    fn assert_notice(&mut self, reason: &str) {
-        assert_eq!(self.check(now(), true), notice(reason));
     }
 
     fn held(&mut self) -> String {
@@ -134,37 +138,26 @@ fn ledger_only_with_another_entry_has_a_held_row() {
     assert_eq!(f.held(), HELD);
 }
 
-#[test]
-fn absent_configuration_admits() {
-    let mut f = Fixture::new();
-    fs::remove_file(f.temp.path().join("config.toml")).unwrap();
-    assert_eq!(f.check(now(), true), Outcome::Admit(None));
-    assert!(!f.ledger_path().exists());
-}
-
-#[test]
-fn disabled_configuration_admits() {
-    let mut f = Fixture::new();
-    fs::write(
-        f.temp.path().join("config.toml"),
-        CONFIG.replace("true", "false"),
-    )
-    .unwrap();
-    assert_eq!(f.check(now(), true), Outcome::Admit(None));
-    assert!(!f.ledger_path().exists());
-}
-
 type Alter = fn(&mut Fixture);
 
 fn check_with(alter: Alter) -> Outcome {
     let mut f = Fixture::new();
     alter(&mut f);
-    f.check(now(), true)
+    let outcome = f.check(now(), true);
+    assert_eq!(
+        f.ledger_path().exists(),
+        matches!(outcome, Outcome::Hold(_))
+    );
+    outcome
 }
 
 #[test]
-fn a_pull_request_that_is_not_ledger_only_or_has_no_company_is_admitted() {
-    let cases: [(&str, Alter); 8] = [
+fn a_pull_request_outside_the_rule_is_admitted() {
+    let cases: [(&str, Alter); 10] = [
+        ("no configuration", |f| {
+            fs::remove_file(f.temp.path().join("config.toml")).unwrap();
+        }),
+        ("disabled", |f| f.config("true", "false")),
         ("empty queue", |f| {
             f.queue["data"]["repository"]["mergeQueue"]["entries"]["nodes"] = serde_json::json!([]);
         }),
@@ -226,18 +219,6 @@ fn only_an_open_release_on_this_base_and_repository_admits() {
 }
 
 #[test]
-fn max_wait_configuration_accepts_six_hours_and_rejects_longer() {
-    let mut f = Fixture::new();
-    assert!(matches!(f.check(now(), true), Outcome::Hold(_)));
-    fs::write(
-        f.temp.path().join("config.toml"),
-        CONFIG.replace("max_wait_minutes = 360", "max_wait_minutes = 361"),
-    )
-    .unwrap();
-    f.assert_notice("record_hold_unreadable:config");
-}
-
-#[test]
 fn max_wait_admits_even_after_another_pass() {
     let mut f = Fixture::new();
     assert_eq!(f.held(), HELD);
@@ -285,14 +266,12 @@ fn dry_run_reports_hold_without_writing_first_time() {
 
 #[test]
 fn an_unreadable_input_admits_and_is_named() {
-    let cases: [(&str, Alter); 11] = [
+    let cases: [(&str, Alter); 12] = [
         ("config", |f| {
             fs::write(f.temp.path().join("config.toml"), "[").unwrap();
         }),
-        ("config", |f| {
-            let text = CONFIG.replace("true", "1");
-            fs::write(f.temp.path().join("config.toml"), text).unwrap();
-        }),
+        ("config", |f| f.config("true", "1")),
+        ("config", |f| f.config("360", "361")),
         ("labels", |f| f.detail["labels"] = Value::Null),
         ("files", |f| f.files = "unavailable".to_owned()),
         ("files", |f| f.detail["changed_files"] = 2.into()),
