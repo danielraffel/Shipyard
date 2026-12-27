@@ -118,7 +118,7 @@ fn decide(
 }
 
 /// Whether the base's named checks let `pr` be enqueued now. `Err` is a base
-/// config that cannot be read, which never admits.
+/// config or a list in it that cannot be read, which never admits.
 pub(super) fn verdict(
     context: &MutationApplyContext<'_>,
     setting: &MustNotBeRed,
@@ -142,6 +142,12 @@ pub(super) fn verdict(
     } else {
         setting
     };
+    if setting.checks_unreadable {
+        return Err(format!(
+            "a red named check cannot be ruled out: {}",
+            setting.error.as_deref().unwrap_or("the list is unreadable")
+        ));
+    }
     if setting.checks.is_empty() {
         return Ok(Verdict::Clear);
     }

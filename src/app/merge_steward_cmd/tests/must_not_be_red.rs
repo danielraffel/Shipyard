@@ -255,6 +255,27 @@ fn a_base_that_names_no_check_behaves_as_before() {
     }
 }
 
+/// A list that does not parse is not an empty list: which checks matter is
+/// unknown, so nothing is enqueued, green heads included.
+#[cfg(unix)]
+#[test]
+fn a_list_that_does_not_parse_admits_nothing() {
+    for list in ["\"web view\"", "[\"web view\", 3]", "[\"\"]"] {
+        let config = format!("[auto_merge]\nmust_not_be_red = {list}\n");
+        for conclusion in ["failure", "success"] {
+            let held = once(&config, &[web(9, "completed", conclusion)]);
+            assert!(!held.enqueued, "{list} {conclusion}: {}", held.calls);
+            assert_eq!(held.mutation, None);
+            assert!(
+                held.error
+                    .is_some_and(|error| error.contains("must_not_be_red")),
+                "{list}"
+            );
+            assert_eq!(held.blocked_on, "steward_error");
+        }
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn an_unfinished_named_check_waits_then_is_enqueued_and_named() {
