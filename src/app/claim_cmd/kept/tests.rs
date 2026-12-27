@@ -893,6 +893,13 @@ fn a_held_and_then_approved_head_is_said_to_need_a_new_one() {
         let posted = world.posted.borrow();
         assert_eq!(posted.len(), 1, "{posted:?}");
         assert!(posted[0].contains("cannot land until someone pushes a new head"));
+        // A comment outlives the head it was posted at, so it names that head
+        // and says what holds after a move.
+        assert!(posted[0].contains(&format!(
+            "It was made on head {}. While that is",
+            world.base
+        )));
+        assert!(posted[0].contains("cannot be pushed as it is"));
         assert!(
             posted[0].contains("\npending-head: ") && posted[0].contains("`shipyard claim resume")
         );

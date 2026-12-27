@@ -467,7 +467,9 @@ recover it, so `retry` adds none.
 The comment names the owner `repair-lane/kept`, which no lane uses, so the
 release a lane or its runner posts after the pass does not end it. It holds a
 pending head for 5 minutes and no claim. It quotes at most 200 characters of
-`--gate`, as code; the record has the whole text.
+`--gate`, as code; the record has the whole text. It names the head the repair
+was made on: when the pull request has another head, the repair is based on an
+older one and cannot be pushed as it is.
 
 ```sh
 shipyard claim kept --repo OWNER/REPO --pr 929   # JSON; exit 0 kept, 1 nothing kept, 2 a record is unreadable
