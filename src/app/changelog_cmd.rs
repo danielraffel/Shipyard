@@ -165,6 +165,7 @@ fn changelog_regenerate<W: Write>(
     let current = fs::read_to_string(&path).unwrap_or_default();
     let drift = current != rendered;
     if check {
+        let drift = drift && !only_newest_link_is_missing(&current, &entries, &cfg, published_tags);
         render_changelog_check(&path, drift, entries.len(), json, stdout)?;
         return Ok(if drift {
             ExitCode::from(1)
@@ -178,6 +179,23 @@ fn changelog_regenerate<W: Write>(
     fs::write(&path, rendered).map_err(|error| CliFailure::new(1, error.to_string()))?;
     render_changelog_regenerate(&path, drift, entries.len(), json, stdout)?;
     Ok(ExitCode::SUCCESS)
+}
+
+/// True when `current` is what the generator wrote before the newest release
+/// was published. The post-tag sync runs at the tag, so the release is still a
+/// draft then and its heading gets no link; publishing it must not turn the
+/// sync's pull request red. The next sync adds the link. Everything else,
+/// including every older link, must still match.
+fn only_newest_link_is_missing(
+    current: &str,
+    entries: &[crate::changelog::ChangelogEntry],
+    cfg: &ChangelogConfig,
+    mut published_tags: HashSet<String>,
+) -> bool {
+    entries
+        .first()
+        .is_some_and(|newest| published_tags.remove(&newest.tag))
+        && current == render_changelog(entries, cfg, &published_tags)
 }
 
 #[derive(Deserialize)]
@@ -818,6 +836,65 @@ mod tests {
         let payload: Value = serde_json::from_slice(&stdout).expect("json payload");
         assert_eq!(payload["command"], "changelog:check");
         assert_eq!(payload["drift"], true);
+    }
+
+    // `seed_release_list` publishes 0.518.0 (the newest) and 0.517.0.
+    #[test]
+    #[cfg(unix)]
+    fn changelog_check_accepts_only_a_missing_link_to_the_newest_release() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        seed_changelog_repo(temp.path());
+        seed_release_list(temp.path());
+        let run = |command: &str| {
+            let cli = Cli::parse_from([
+                "shipyard",
+                "--json",
+                "--cwd",
+                temp.path().to_str().expect("temp path"),
+                "changelog",
+                command,
+            ]);
+            let mut stdout = Vec::new();
+            let code = run_with(cli, &mut stdout, &mut Vec::new());
+            let payload: Value = serde_json::from_slice(&stdout).expect("json payload");
+            (code, payload)
+        };
+        assert_eq!(run("regenerate").0, ExitCode::SUCCESS);
+        let path = temp.path().join("CHANGELOG.md");
+        let generated = std::fs::read_to_string(&path).expect("generated changelog");
+        let link = |version: &str| {
+            format!("[{version}]: https://github.com/example/demo/releases/tag/v{version}\n")
+        };
+        let without_link = |text: &str, version: &str| {
+            assert!(text.contains(&link(version)));
+            text.replace(&format!("## [{version}] - "), &format!("## {version} - "))
+                .replace(&link(version), "")
+        };
+        let check = |text: &str| {
+            std::fs::write(&path, text).expect("write changelog");
+            let (code, payload) = run("check");
+            let drift = payload["drift"].as_bool().expect("drift");
+            assert_eq!(code, ExitCode::from(u8::from(drift)));
+            drift
+        };
+
+        assert!(!check(&generated));
+        // Written while 0.518.0 was still a draft.
+        let before = without_link(&generated, "0.518.0");
+        assert!(!check(&before));
+        // Any other difference is still drift.
+        assert!(check(&without_link(&generated, "0.517.0")));
+        assert!(check(&without_link(&before, "0.517.0")));
+        assert!(check(
+            &generated.replace("## [0.518.0] - ", "## 0.518.0 - ")
+        ));
+        assert!(check(&generated.replace(&link("0.518.0"), "")));
+        assert!(check(&before.replace("feat: next", "feat: edited")));
+        // The generator still writes the link once the release is published.
+        std::fs::write(&path, &before).expect("write changelog");
+        let (_, payload) = run("regenerate");
+        assert_eq!(payload["drift_before"], true);
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), generated);
     }
 
     #[test]

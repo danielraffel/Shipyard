@@ -181,6 +181,10 @@ Wire `shipyard changelog check` into your regular PR workflow:
   run: shipyard changelog check
 ```
 
+The newest version may lack its link: the sync runs at the tag, usually before
+that release is published, and the next sync adds the link. Any other difference
+from the generator's output is drift.
+
 Exit codes: `0` in sync, `1` drift, `2` config missing / tag missing.
 
 ## Pulp as the reference implementation
