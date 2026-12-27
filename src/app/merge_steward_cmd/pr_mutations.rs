@@ -542,7 +542,6 @@ pub(super) fn enqueue_pull_request(
     enqueue_pull_request_with_recovery(context, pr, policy, ledger, false)
 }
 
-#[allow(clippy::too_many_lines)]
 fn enqueue_pull_request_with_recovery(
     context: &MutationApplyContext<'_>,
     pr: &ObservedPr,
@@ -575,6 +574,7 @@ fn enqueue_pull_request_with_recovery(
         Ok(cache) => cache,
         Err(error) => return (None, Some(error)),
     };
+    let mut notice = None;
     let (mutation, error) = cache.ask_with_repair(
         || {
             enqueue_admitted_pull_request(
@@ -584,6 +584,7 @@ fn enqueue_pull_request_with_recovery(
                 ledger,
                 recover_hosted_setup_eviction_priority,
                 fast_track_jump,
+                &mut notice,
             )
         },
         |(_, error)| error.as_mut(),
@@ -618,6 +619,10 @@ fn enqueue_pull_request_with_recovery(
         &pr.fact.head_sha,
         mutation.as_deref(),
     );
+    let mutation = match notice {
+        Some(notice) => Some(super::record_hold::with_notice(mutation, notice)),
+        None => mutation,
+    };
     match admission.token() {
         Some(token) => (
             Some(mutation.map_or(token.clone(), |mutation| format!("{token},{mutation}"))),
@@ -676,7 +681,22 @@ fn enqueue_admitted_pull_request(
     ledger: &mut StewardLedger,
     recover_hosted_setup_eviction_priority: bool,
     fast_track_jump: bool,
+    record_notice: &mut Option<String>,
 ) -> (Option<String>, Option<String>) {
+    if !super::solo_entry::poison_fix_exempt(context.base_poison, pr.fact.number) {
+        match super::record_hold::check(
+            context.actions,
+            context.observation,
+            pr,
+            ledger,
+            &context.mutation_control.global_dir,
+            Some(context.ledger_path),
+            chrono::Utc::now(),
+        ) {
+            super::record_hold::Outcome::Hold(reason) => return (Some(reason), None),
+            super::record_hold::Outcome::Admit(notice) => *record_notice = notice,
+        }
+    }
     // B1: when the protected base requires head approval, re-read the
     // reviewer policy and the live review/comment records immediately before
     // the enqueue mutation. A stale local ship state or LGTM text is never

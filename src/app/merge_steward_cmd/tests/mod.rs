@@ -22,6 +22,7 @@ pub(super) fn base_mergeability_shim(body: &str, head: &str) -> String {
   done
   printf '%s' '{{"data":{{"repository":{{"mergeQueue":{{"entries":{{"pageInfo":{{"hasNextPage":false}},"nodes":[]}}}},"ref":{{"target":{{"oid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}}},"pullRequest":{{"number":'"$pr_number"',"state":"OPEN","isDraft":false,"baseRefName":"'"$base_ref"'","headRefOid":"{head}","mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","potentialMergeCommit":{{"parents":{{"nodes":[{{"oid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}},{{"oid":"{head}"}}]}}}}}}}}}}}}'
   exit 0 ;;
+  *"/labels?per_page=100") sh "${{0%/*}}/labels" 2>/dev/null || printf '[]'; exit 0 ;;
 esac
 "#
     )
@@ -367,3 +368,6 @@ fn ci_health_probe_timestamp_waits_for_feed_commit() {
     assert!(ledger.ci_health_probed.is_empty());
     assert!(ledger.ci_health_seen.is_empty());
 }
+
+#[cfg(unix)]
+mod record_hold;

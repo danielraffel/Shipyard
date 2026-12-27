@@ -881,6 +881,10 @@ fn someone_elses_move(kind: &str, facts: &Facts<'_>) -> Option<NextAction> {
             Actor::Ci,
             format!("Admission waits on {token}. Nothing to do."),
         ),
+        "held_record_pr" => NextAction::new(
+            Actor::Steward,
+            format!("Waits for the merge queue to empty or the record hold to expire ({arg})."),
+        ),
         "generated_path_batch" => NextAction::new(
             Actor::Steward,
             format!(

@@ -1562,6 +1562,7 @@ fn a_failed_required_check_still_stops_the_backstop() {
 fn run_backstop_on_8678_under(
     actions: &GitHubActions,
     autonomy: &crate::app::merge_steward_cmd::autonomy_pass::Control,
+    record_hold: &mut dyn FnMut(&super::ObservedPr) -> Option<String>,
 ) -> super::NativeArmResult {
     let head = "f0fb2fb38ef5c900efad7ea0630906f081db53a9";
     let observation = observation(pr_row(&serde_json::json!({"headRefOid": head})), true);
@@ -1570,12 +1571,50 @@ fn run_backstop_on_8678_under(
         None,
         &observation,
         &report(StewardDecision::Unmanaged),
-        "shipyard:no-auto-merge",
+        "acme:no-arm",
         true,
         no_authority_needed,
         Some(autonomy),
+        record_hold,
     );
     status.results[0].clone()
+}
+
+fn no_clamp() -> crate::app::merge_steward_cmd::autonomy_pass::Control {
+    crate::app::merge_steward_cmd::autonomy_pass::Control::default()
+}
+
+/// A HOLD or an opt-out label that appears during the record reads must stop
+/// the arm. The arm guard does not know a configured label, so the arm reads it.
+#[cfg(unix)]
+#[test]
+fn the_approval_and_the_opt_out_label_are_read_after_the_record_hold() {
+    for (labels, outcome) in [
+        (r#"[{"name":"other"}]"#, "rearmed_same_head"),
+        (r#"[{"name":"other"},{"name":"Acme:No-Arm"}]"#, "skipped"),
+        ("{}", "skipped"),
+    ] {
+        let temp = tempfile::tempdir().expect("temp");
+        let actions = ejected_with_cancelled_macos(&temp, &starved_job());
+        let calls = |text| {
+            let log = std::fs::read_to_string(temp.path().join("calls.log")).expect("log");
+            log.matches(text).count()
+        };
+        let mut policy_reads = 0;
+        let result = run_backstop_on_8678_under(&actions, &no_clamp(), &mut |_| {
+            policy_reads = calls("config.toml");
+            let script = format!("printf '%s' '{labels}'");
+            std::fs::write(temp.path().join("labels"), script).expect("labels");
+            None
+        });
+        // The same-head check reads the policy once, the approval check again.
+        assert_eq!(policy_reads, 1);
+        assert!(calls("config.toml") > 1);
+        assert_eq!(result.outcome, outcome, "{labels}: {result:?}");
+        assert_eq!(result.error.is_some(), labels == "{}");
+        let armed = calls("enablePullRequestAutoMerge") > 0;
+        assert_eq!(armed, outcome != "skipped", "{labels}");
+    }
 }
 
 /// Re-arming a head the queue ejected is the environment re-enqueue, a
@@ -1593,13 +1632,13 @@ fn a_clamp_stops_the_backstop_re_arming_an_ejected_head() {
         },
         ..crate::app::merge_steward_cmd::autonomy_pass::Control::default()
     };
-    let result = run_backstop_on_8678_under(&actions, &clamped);
+    let result = run_backstop_on_8678_under(&actions, &clamped, &mut |_| None);
     assert_eq!(result.outcome, "skipped", "{result:?}");
     let calls = std::fs::read_to_string(temp.path().join("calls.log")).expect("log");
     assert!(!calls.contains("enablePullRequestAutoMerge"), "{calls}");
 }
 
-/// A clamp written after the pass started stops the re-arm at the write.
+/// A clamp written during the last network read stops the re-arm at the write.
 #[cfg(unix)]
 #[test]
 fn a_clamp_written_mid_pass_stops_the_backstop_re_arm() {
@@ -1607,21 +1646,24 @@ fn a_clamp_written_mid_pass_stops_the_backstop_re_arm() {
     let actions = ejected_with_cancelled_macos(&temp, &starved_job());
     let state = temp.path().join("state");
     crate::autonomy::clamp::write_off(
-        &state,
+        &temp.path().join("later"),
         "owner/repo",
         crate::autonomy::clamp::Level::Off,
         "travel",
         chrono::Utc::now(),
     )
     .expect("off");
+    let script = r#"mv "${0%/*}/later" "${0%/*}/state" && printf '[]'"#;
+    std::fs::write(temp.path().join("labels"), script).expect("labels");
     let control = crate::app::merge_steward_cmd::autonomy_pass::Control {
         state_dir: Some(state),
         repo: "owner/repo".to_owned(),
         base_epoch: Some(0),
         ..crate::app::merge_steward_cmd::autonomy_pass::Control::default()
     };
-    let result = run_backstop_on_8678_under(&actions, &control);
-    assert_eq!(result.outcome, "skipped", "{result:?}");
+    let result = run_backstop_on_8678_under(&actions, &control, &mut |_| None);
+    let text = format!("{result:?}");
+    assert!(text.contains("autonomy clamp"), "{text}");
     let calls = std::fs::read_to_string(temp.path().join("calls.log")).expect("log");
     assert!(!calls.contains("enablePullRequestAutoMerge"), "{calls}");
 }

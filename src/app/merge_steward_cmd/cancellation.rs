@@ -754,6 +754,7 @@ pub(super) fn apply_repo_plan_with_review(
     // The backstop acts only on pull requests the steward declines to own, so
     // it can never contend with the enqueue path above. See `native_arm`.
     mark_phase(actions, "backstop");
+    let mut record_notices = std::collections::BTreeMap::new();
     let (native_arm_status, native_arm_failed) =
         if let Some(held) = native_arm_solo_hold(&solo_gate, args.arm_unqueued) {
             (held, false)
@@ -804,6 +805,28 @@ pub(super) fn apply_repo_plan_with_review(
                     )
                 },
                 Some(&args.autonomy),
+                &mut |pr| {
+                    let global_dir = global_dir?;
+                    if super::solo_entry::poison_fix_exempt(base_poison.as_ref(), pr.fact.number) {
+                        return None;
+                    }
+                    let outcome = super::record_hold::check(
+                        actions,
+                        observation,
+                        pr,
+                        ledger,
+                        global_dir,
+                        args.apply.then_some(ledger_path),
+                        Utc::now(),
+                    );
+                    match outcome {
+                        super::record_hold::Outcome::Hold(reason) => Some(reason),
+                        super::record_hold::Outcome::Admit(notice) => {
+                            record_notices.extend(notice.map(|text| (pr.fact.number, text)));
+                            None
+                        }
+                    }
+                },
             )
         } else {
             (
@@ -825,6 +848,15 @@ pub(super) fn apply_repo_plan_with_review(
         ledger,
     );
     super::native_arm::annotate_carried_refusals(&native_arm_status, &mut reports);
+    for report in &mut reports {
+        if let Some(notice) = record_notices.remove(&report.number) {
+            let mutation = report.mutation.take();
+            report.mutation = Some(super::record_hold::with_notice(mutation, notice));
+        }
+    }
+    if args.apply {
+        super::record_hold::prune(actions, observation, ledger, args.pass_deadline);
+    }
     super::dwell_pass::deliver_pages(&dwell_input, ledger, &mut dwell_report);
     // Infra reruns act on every open pull request, owned or not. A dry run
     // never writes, so it reports what an enforcing pass would re-run.

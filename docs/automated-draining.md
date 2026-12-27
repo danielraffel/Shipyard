@@ -1830,3 +1830,9 @@ These came from running it for real:
 - [TartCI](https://github.com/danielraffel/tartci) covers VM pools, images,
   leases and runner lifecycle.
 - The scheduled reviewer, repair and operator pass-runner lives in fleet-handbook `scripts/pass-runner/` and is installed on a host with fleet-handbook's `scripts/install-pass-runner.sh`.
+
+## Record pull requests wait for an empty queue
+
+`[merge_steward.record_hold."acme/app"]` in the steward host's machine-global config: `enabled = true` and the lists `branches`, `paths` and `release_branches`.
+A same-repository PR from a listed branch that changes only files under `paths` waits while another entry is queued, for at most `max_wait_minutes` (1 to 360, default 360).
+An open release PR or the label `release-needs-records` lets it through. The row says `held_record_pr:` with the reason and the time.

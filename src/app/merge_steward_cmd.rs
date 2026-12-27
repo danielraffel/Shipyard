@@ -32,6 +32,7 @@ use crate::paths::RuntimePaths;
 use crate::ship_state::{ShipState, ShipStateStore};
 
 pub(super) mod carrier;
+pub(super) mod record_hold;
 pub(super) mod recovery_worker;
 
 #[derive(Clone)]

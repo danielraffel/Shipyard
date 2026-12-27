@@ -6,7 +6,7 @@ use crate::merge_steward::StewardCheckSource;
 const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const EARLIER: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
-fn script(log: &Path, config_case: &str, comments_json: &str) -> String {
+pub(super) fn script(log: &Path, config_case: &str, comments_json: &str) -> String {
     script_with_reviews(log, config_case, "", comments_json)
 }
 

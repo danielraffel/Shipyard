@@ -210,6 +210,7 @@ pub(super) fn apply_native_arm_backstop<A: ArmAuthority>(
         apply,
         authorize,
         None,
+        &mut |_| None,
     )
 }
 
@@ -218,7 +219,7 @@ pub(super) fn apply_native_arm_backstop<A: ArmAuthority>(
 /// group C act: a clamp turns the opt-in off, and a clamp written since the
 /// pass started stops the re-arm write. Arming a green head that was never
 /// queued is landing and is left alone.
-#[allow(clippy::too_many_arguments)] // The pass's own values, one caller.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)] // The pass's own values, one caller.
 pub(super) fn apply_native_arm_backstop_under<A: ArmAuthority>(
     actions: &GitHubActions,
     replay_cache: Option<&super::replay_cache::ReplayCache>,
@@ -228,6 +229,7 @@ pub(super) fn apply_native_arm_backstop_under<A: ArmAuthority>(
     apply: bool,
     authorize: impl FnOnce() -> Result<A, ArmAuthorityRefusal>,
     autonomy: Option<&super::autonomy_pass::Control>,
+    record_hold: &mut dyn FnMut(&ObservedPr) -> Option<String>,
 ) -> (NativeArmRepoStatus, bool) {
     if !observation.merge_queue {
         // Without a merge queue an armed request is not consumed on enqueue:
@@ -291,8 +293,7 @@ pub(super) fn apply_native_arm_backstop_under<A: ArmAuthority>(
     } else {
         None
     };
-    let mut unhealthy = false;
-    let mut results = Vec::new();
+    let (mut unhealthy, mut results) = (false, Vec::new());
     let mut carried = super::carried_commits::PassCache::default();
     for pr in &candidates {
         if authority
@@ -311,6 +312,8 @@ pub(super) fn apply_native_arm_backstop_under<A: ArmAuthority>(
                 apply,
                 &mut carried,
                 autonomy,
+                opt_out_label,
+                record_hold,
             )
         };
         let result = match replay_cache {
@@ -437,7 +440,7 @@ fn required_green_despite_blocked(
 }
 
 /// Confirm one candidate authoritatively, then arm it when `apply`.
-#[allow(clippy::too_many_lines)] // One candidate, in order; each check is a call.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)] // One candidate, in order; each check is a call.
 fn consider_candidate(
     actions: &GitHubActions,
     replay_cache: Option<&super::replay_cache::ReplayCache>,
@@ -446,6 +449,8 @@ fn consider_candidate(
     apply: bool,
     carried: &mut super::carried_commits::PassCache,
     autonomy: Option<&super::autonomy_pass::Control>,
+    opt_out_label: &str,
+    record_hold: &mut dyn FnMut(&ObservedPr) -> Option<String>,
 ) -> NativeArmResult {
     let (repo, base) = (observation.repo.as_str(), observation.base.as_str());
     let clamped = autonomy.is_some_and(super::autonomy_pass::Control::clamped);
@@ -491,6 +496,16 @@ fn consider_candidate(
         environment.as_ref(),
     ) {
         ArmVerdict::Arm => {
+            // Slow reads come first: nothing may change unseen after the approval read.
+            if let Some(reason) = record_hold(pr) {
+                return NativeArmResult {
+                    number,
+                    head_sha,
+                    outcome: "skipped".to_owned(),
+                    skip: Some(ArmSkip::RecordHold { reason }),
+                    error: None,
+                };
+            }
             // The same strict read the steward's enqueue and stale-arm sweep
             // use: an absent or unreadable base policy refuses the arm rather
             // than defaulting to "approval not required".
@@ -590,23 +605,56 @@ fn consider_candidate(
             error: None,
         },
         ArmVerdict::Arm => {
-            // A clamp written since the pass started stops a re-enqueue.
-            if same_head
-                && let Some(why) = autonomy.and_then(super::autonomy_pass::Control::clamped_now)
-            {
-                return NativeArmResult {
-                    number,
-                    head_sha,
-                    outcome: "skipped".to_owned(),
-                    skip: Some(ArmSkip::Unknown {
-                        detail: format!("autonomy clamp: {why}"),
-                    }),
-                    error: None,
-                };
+            // The arm guard knows only the built-in labels, and this one may be new since the pass read.
+            let (skip, error) = match live_opt_out(actions, repo, number, opt_out_label) {
+                // Last, after every network read: a clamp written since the pass started stops a re-enqueue.
+                Ok(None) => match autonomy
+                    .filter(|_| same_head)
+                    .and_then(super::autonomy_pass::Control::clamped_now)
+                {
+                    None => return arm(actions, number, head_sha, &pr.node_id, same_head),
+                    Some(why) => {
+                        let detail = format!("autonomy clamp: {why}");
+                        (ArmSkip::Unknown { detail }, None)
+                    }
+                },
+                Ok(Some(label)) => (ArmSkip::OptedOut { label }, None),
+                Err(detail) => (
+                    ArmSkip::Unknown {
+                        detail: detail.clone(),
+                    },
+                    Some(detail),
+                ),
+            };
+            NativeArmResult {
+                number,
+                head_sha,
+                outcome: "skipped".to_owned(),
+                skip: Some(skip),
+                error,
             }
-            arm(actions, number, head_sha, &pr.node_id, same_head)
         }
     }
+}
+
+/// The opt-out label as the pull request carries it now, or `None`.
+fn live_opt_out(
+    actions: &GitHubActions,
+    repo: &str,
+    number: u64,
+    opt_out_label: &str,
+) -> Result<Option<String>, String> {
+    let path = format!("repos/{repo}/issues/{number}/labels?per_page=100");
+    let rows = super::gh_json(actions, &["api".to_owned(), path], "live labels")?;
+    let rows = rows.as_array().ok_or("live labels: not a list")?;
+    let mut names = rows.iter().map(|row| row["name"].as_str());
+    names
+        .find(|name| name.is_none_or(|name| name.eq_ignore_ascii_case(opt_out_label)))
+        .map(|name| {
+            name.map(str::to_owned)
+                .ok_or("live labels: no name".to_owned())
+        })
+        .transpose()
 }
 
 /// [`ArmVerdict::Arm`] unless a required check ran only its deferred test

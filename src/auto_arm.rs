@@ -149,6 +149,11 @@ pub enum ArmSkip {
         /// The shared commits and why the other head is not approved.
         detail: String,
     },
+    /// A record pull request is waiting for the merge queue to empty.
+    RecordHold {
+        /// The queue entry and hold deadline.
+        reason: String,
+    },
     /// The state could not be determined. Never treated as "unarmed".
     Unknown {
         /// What was missing or malformed.
@@ -161,6 +166,7 @@ impl ArmSkip {
     #[must_use]
     pub fn explain(&self) -> String {
         match self {
+            Self::RecordHold { reason } => reason.clone(),
             Self::AlreadyArmed { enabled_at } => format!(
                 "auto-merge is already armed{}; the queue admits it once required checks pass",
                 enabled_at

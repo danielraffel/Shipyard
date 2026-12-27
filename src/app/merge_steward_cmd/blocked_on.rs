@@ -19,6 +19,7 @@ use std::collections::BTreeMap;
 use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
 
+use super::record_hold::HELD_PREFIX;
 use super::{
     ApprovalBlockers, GitHubActions, ObservedPr, PrReport, RepoObservation, StewardDecision,
     StewardLedger, StewardPolicy, gh_json,
@@ -629,6 +630,9 @@ fn arm_candidate(facts: &RowFacts<'_>, policy: &StewardPolicy) -> (Stall, SinceH
         .mutation
         .map(|mutation| mutation.split(',').collect())
         .unwrap_or_default();
+    if let Some(part) = parts.iter().find(|part| part.starts_with(HELD_PREFIX)) {
+        return undated((*part).to_owned(), None, SinceHint::Known);
+    }
     if let Some(row) = ejection_row(facts, &parts, green_since) {
         return row;
     }
