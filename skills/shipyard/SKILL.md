@@ -486,6 +486,8 @@ marker decides, and a newer malformed one makes the hold manual. A label with
 no marker is a manual hold, as before. Full reference:
 `docs/structured-holds.md`.
 
+`held_record_pr:` on a row is no fault: a PR that changes only ledger files waits until no other entry is queued, at most `max_wait_minutes` (`[merge_steward.record_hold]` in `docs/automated-draining.md`). Do not enqueue it by hand; `release-needs-records` lets it through.
+
 ## An empty diff is never admitted: `empty_diff`
 
 The steward refuses a pull request that has commits but changes no files against its base (GitHub
