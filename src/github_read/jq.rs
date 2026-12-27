@@ -69,6 +69,19 @@ pub(crate) const ALLOWED_FILTERS: &[&str] = &[
      performed_via_github_app_id: .performed_via_github_app.id}",
     "[.workflow_runs[] | {id, pr: (.pull_requests[0].number // null), branch: .head_branch}] \
      | .[]",
+    // The approval gate's trusted signal and head date
+    // (`head_approval::trusted_signal`, `head_approval::comments_after_head`).
+    ".object.sha",
+    ".commit.committer.date",
+    "{base_ref: .base.ref, head_ref: .head.ref, head_owner: .head.repo.owner.login}",
+    "{truncated, tree: [.tree[] | {path, type, sha}]}",
+    ".[] | {number, base: .base.ref, head_sha: .head.sha}",
+    ".[] | {id, state, context, target_url}",
+    ".check_runs[] | {id, name, app_id: .app.id}",
+    ".workflow_runs[] | {id, path, event, head_sha, head_branch, status, conclusion, \
+     repository: .repository.full_name}",
+    "{id, path, event, head_sha, head_branch, status, conclusion, repository: \
+     .repository.full_name}",
 ];
 
 fn collapse(source: &str) -> String {

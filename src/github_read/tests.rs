@@ -2248,6 +2248,83 @@ fn only_allowlisted_filters_are_classified() {
     }
 }
 
+/// `gh`'s own answers to the trusted-signal reads: nulls, missing fields, no
+/// rows, several pages, wrong shapes and error replies. An answer is either
+/// the same bytes or left to `gh`; whatever `gh` fails on is left to `gh`.
+#[test]
+fn trusted_signal_reads_match_recorded_gh_output_or_go_to_gh() {
+    let value: Value =
+        serde_json::from_str(include_str!("fixtures/gh_trusted_signal.json")).expect("fixture");
+    let key = write_key();
+    let clock = now_clock();
+    let mut declined_by_choice = 0;
+    let mut same = std::collections::BTreeSet::new();
+    for case in value["cases"].as_array().expect("cases") {
+        let text = |key: &str| case[key].as_str().expect("string");
+        let paginate = case["paginate"].as_bool().expect("flag");
+        let status = u16::try_from(case["status"].as_u64().expect("status")).expect("u16");
+        let pages: Vec<String> = case["pages"]
+            .as_array()
+            .expect("pages")
+            .iter()
+            .map(|page| page.as_str().expect("page").to_owned())
+            .collect();
+        let mut args = argv(&["api"]);
+        if paginate {
+            args.push("--paginate".to_owned());
+        }
+        args.extend(argv(&[text("endpoint"), "--jq", text("jq")]));
+        let ask = |mock: &Mock| {
+            reader(mock, &key.path, &clock).try_read(
+                &args,
+                Some("o/r"),
+                Duration::from_secs(10),
+                None,
+            )
+        };
+        let (mock, _base) = if status == 200 {
+            paged_github(Arc::clone(&clock), text("endpoint"), pages.clone())
+        } else {
+            let body = pages[0].clone();
+            let mock = github(Arc::clone(&clock), move |_| Reply {
+                status,
+                headers: Vec::new(),
+                body: body.clone().into_bytes(),
+                delay: Duration::ZERO,
+            });
+            (mock, Arc::default())
+        };
+        match ask(&mock) {
+            ReadOutcome::Answered {
+                success, stdout, ..
+            } => {
+                assert_eq!(case["rc"], json!(0), "gh failed, answered here: {case}");
+                assert!(success, "{case}");
+                assert_eq!(String::from_utf8(stdout).expect("utf8"), text("out"));
+                same.insert(text("jq").to_owned());
+            }
+            ReadOutcome::Declined { reason: Some(_) } => {
+                declined_by_choice += u32::from(case["rc"] == json!(0));
+            }
+            other => panic!("neither answered nor left to gh: {other:?} for {case}"),
+        }
+        if pages.len() > 1 {
+            let (mock, _base) = paged_github(
+                Arc::clone(&clock),
+                text("endpoint"),
+                vec![pages[0].clone(), "{\"cut\":".to_owned()],
+            );
+            assert!(
+                matches!(ask(&mock), ReadOutcome::Declined { reason: Some(_) }),
+                "a later page that cannot be read leaves the whole read to gh: {case}"
+            );
+        }
+    }
+    assert_eq!(same.len(), 9, "every filter is answered in process");
+    // An id above 2^53, which gh rounds.
+    assert_eq!(declined_by_choice, 1);
+}
+
 #[test]
 fn gh_failures_in_the_recording_are_never_answered_in_process() {
     let value: Value = serde_json::from_str(RECORDED).expect("fixture JSON");
