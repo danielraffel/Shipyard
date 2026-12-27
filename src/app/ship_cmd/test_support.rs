@@ -47,6 +47,30 @@ pub(super) fn seed_repo(repo: &std::path::Path) {
         ],
         repo,
     );
+    #[cfg(unix)]
+    {
+        let remote = repo.with_extension("origin.git");
+        git(
+            &[
+                "clone",
+                "--bare",
+                repo.to_str().unwrap(),
+                remote.to_str().unwrap(),
+            ],
+            repo,
+        );
+        super::opt_in_target_tests::fake_pr_origin(repo, &remote, &repo.with_extension("ssh"));
+        git(
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "git@github.com:danielraffel/pulp.git",
+            ],
+            repo,
+        );
+        git(&["fetch", "origin", "main"], repo);
+    }
     git(&["checkout", "-q", "-b", "feature/test"], repo);
     refuse_gh_in(repo);
 }

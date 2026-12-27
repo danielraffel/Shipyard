@@ -78,10 +78,10 @@
 //! Updating an approved head with its base makes a new head no verdict names.
 //! The approval carries to it ([`Approval::Carried`]) only when every commit
 //! on the first-parent chain back to the approved head is a two-parent merge
-//! whose merged parent is on the base, and every file the pull request
-//! changes has the same blob at the new head as at the approved one. A file
-//! the base also changed since, or any binary change in the pull request,
-//! needs a new verdict.
+//! whose merged parent is on the base, the PR diffs have the same
+//! `git patch-id --stable`, and the blob or clean merge-tree proof passes.
+//! Binary changes require a new verdict. The carry receipt records the SHA-256
+//! digest of each PR diff for audit.
 //!
 //! ## Ejections
 //!
@@ -105,6 +105,7 @@ use chrono::{DateTime, Utc};
 use regex::Regex;
 use serde::Serialize;
 use serde_json::Value;
+use sha2::{Digest as _, Sha256};
 
 pub mod base_change;
 mod blocker;
@@ -126,6 +127,8 @@ pub use rebase::{
 pub const CONFIG_TABLE: &str = "auto_merge";
 /// Key turning the check on.
 pub const REQUIRED_KEY: &str = "arm_requires_head_approval";
+/// `[auto_merge]` key enabling approval carry across clean base merges.
+pub const MERGE_CARRY_KEY: &str = "merge_carry";
 /// Key listing logins whose `reviewed:<sha>` comments count as approval.
 pub const REVIEWERS_KEY: &str = "reviewer_logins";
 /// Base-branch data switch that enables fleet review for this repository.
@@ -1122,7 +1125,7 @@ pub type RunGh<'a> = &'a dyn Fn(&[String]) -> Result<String, String>;
 // Each flag is an independent switch read in a different place; an enum would
 // only rename them.
 #[allow(clippy::struct_excessive_bools)]
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ApprovalPolicy {
     /// Whether arming requires an approval of the exact head.
     pub required: bool,
@@ -1153,6 +1156,9 @@ pub struct ApprovalPolicy {
     /// says (`shipyard review-verdict` sets it; a config never does).
     #[serde(default)]
     pub rebase_carry: bool,
+    /// Carry an approval when the PR's own diff is unchanged by a base merge.
+    #[serde(default)]
+    pub merge_carry: bool,
     /// Where [`Self::signers`] came from. [`SignerSource::Base`] is the
     /// repository-side rule ([`read_policy_repository_side`]): only the
     /// base's `[auto_merge] reviewer_signers`, never a host, and with none
@@ -1170,6 +1176,9 @@ pub struct ApprovalPolicy {
     /// it is never read from a config.
     #[serde(skip)]
     pub dry_run: bool,
+    /// Inspect an optional verdict for the wait report using one comment page.
+    #[serde(skip)]
+    pub inspect_optional_review: bool,
     /// What authorizes a head ([`guard`]): comments and reviews, or the
     /// fleet's admission check run.
     #[serde(default)]
@@ -1179,6 +1188,28 @@ pub struct ApprovalPolicy {
     /// run on the exact head before a head is admitted.
     #[serde(default)]
     pub trusted_signals: Vec<trusted_signal::TrustedSignal>,
+}
+
+impl Default for ApprovalPolicy {
+    fn default() -> Self {
+        Self {
+            required: false,
+            reviewer_logins: Vec::new(),
+            any_reviewer_but_author: false,
+            human_reviewer_logins: Vec::new(),
+            signers: None,
+            signer_identities: std::collections::BTreeMap::new(),
+            stamp_sessions: None,
+            rebase_carry: false,
+            merge_carry: true,
+            signer_source: SignerSource::Host,
+            carry_excluded: None,
+            dry_run: false,
+            inspect_optional_review: false,
+            source: guard::ApprovalSource::default(),
+            trusted_signals: Vec::new(),
+        }
+    }
 }
 
 /// Where an [`ApprovalPolicy`]'s signers came from.
@@ -1271,8 +1302,13 @@ impl ApprovalPolicy {
                         .collect()
                 }),
             rebase_carry: false,
+            merge_carry: section
+                .get(MERGE_CARRY_KEY)
+                .and_then(toml::Value::as_bool)
+                .unwrap_or(true),
             signer_source: SignerSource::Host,
             dry_run: false,
+            inspect_optional_review: false,
             carry_excluded: carry_paths(section).unwrap_or_else(|_| Some(vec!["**".to_owned()])),
             source: guard::source_from_section(Some(section))
                 .unwrap_or_else(|detail| guard::ApprovalSource::Misconfigured { detail }),
@@ -1527,6 +1563,10 @@ pub fn ejection_cause(reason: &str) -> &'static str {
 /// let a head that keeps failing in the queue be re-armed without a fresh
 /// review, while counting it costs at most one approval newer than the
 /// removal. When in doubt the gate refuses, never admits.
+///
+/// A `manual` removal while `shipyard:hold` was on the pull request
+/// ([`crate::pr_queue_state::removal_was_a_hold`]) is not an ejection: it says
+/// nothing against the head, which is readmitted once the hold is lifted.
 #[must_use]
 pub fn head_ejections(queue: &Value, head: &str) -> Vec<Ejection> {
     let nodes = queue
@@ -1557,6 +1597,7 @@ pub fn head_ejections(queue: &Value, head: &str) -> Vec<Ejection> {
                 evidence,
             )
         })
+        .filter(|(_, node)| !crate::pr_queue_state::removal_was_a_hold(queue, node))
         .filter_map(|(_, node)| {
             // A removal without a readable reason is not proven a merge, so
             // it counts too.
@@ -2284,7 +2325,7 @@ pub fn decide_excusing(
 /// A HOLD makes its head un-approvable: no APPROVE naming the same head, from
 /// any reviewer, earlier or later, counts against it. Only a new head (a
 /// push) can be approved. The queue-arm guard's `_latest_on` is the same.
-fn head_hold<'a>(
+pub(crate) fn head_hold<'a>(
     head: &str,
     reviews: &'a [Value],
     comments: &'a [Value],
@@ -2752,6 +2793,69 @@ fn read_records(run_gh: RunGh<'_>, path: &str, jq: &str) -> Result<Vec<Value>, S
         .collect()
 }
 
+/// Read one page with edit history so the wait can judge the same records
+/// without a follow-up comment read. A truncated history may hide a HOLD.
+fn read_wait_comments(
+    run_gh: RunGh<'_>,
+    repo: &str,
+    pr: u64,
+    head: &str,
+) -> Result<Vec<Value>, String> {
+    const QUERY: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){headRefOid comments(last:100){pageInfo{hasPreviousPage} nodes{id fullDatabaseId author{__typename login} authorAssociation createdAt updatedAt lastEditedAt body}}}}}";
+    let (owner, name) = repo.split_once('/').ok_or("invalid repository slug")?;
+    let raw = run_gh(&[
+        "api".to_owned(),
+        "graphql".to_owned(),
+        "-f".to_owned(),
+        format!("query={QUERY}"),
+        "-f".to_owned(),
+        format!("owner={owner}"),
+        "-f".to_owned(),
+        format!("name={name}"),
+        "-F".to_owned(),
+        format!("number={pr}"),
+    ])?;
+    let answer: Value = serde_json::from_str(&raw).map_err(|error| error.to_string())?;
+    let pull = answer
+        .pointer("/data/repository/pullRequest")
+        .filter(|_| answer.get("errors").is_none_or(Value::is_null))
+        .filter(|pull| pull.get("headRefOid").and_then(Value::as_str) == Some(head))
+        .ok_or("comment read did not confirm the pull request head")?;
+    if pull.pointer("/comments/pageInfo/hasPreviousPage") != Some(&Value::Bool(false)) {
+        return Err("comment history is incomplete".to_owned());
+    }
+    pull.pointer("/comments/nodes")
+        .and_then(Value::as_array)
+        .filter(|nodes| nodes.len() <= 100)
+        .ok_or("comment records are unreadable")?
+        .iter()
+        .map(|record| {
+            let id = record
+                .get("fullDatabaseId")
+                .and_then(Value::as_str)
+                .and_then(|id| id.parse::<u64>().ok())
+                .filter(|id| *id > 0)
+                .ok_or("comment id is unreadable")?;
+            let edited_at = record
+                .get("lastEditedAt")
+                .ok_or("comment edit history is unreadable")?;
+            let comment = serde_json::json!({
+                "id": id,
+                "node_id": record["id"],
+                "login": record["author"]["login"],
+                "type": record["author"]["__typename"],
+                "association": record["authorAssociation"],
+                "at": record["createdAt"],
+                "updated_at": record["updatedAt"],
+                "last_edited_at": edited_at,
+                "body": record["body"],
+            });
+            comment_edit_stamps(&comment)?;
+            Ok(comment)
+        })
+        .collect()
+}
+
 /// Decide for one pull request, reading what the decision needs.
 ///
 /// A repository that does not require approval costs one read.
@@ -2951,6 +3055,13 @@ fn edit_checked(
 
 /// Read edit history for the REST record's GraphQL node.
 pub(crate) fn comment_was_edited(run_gh: RunGh<'_>, record: &Value) -> Result<bool, String> {
+    if let Some(edited_at) = record.get("last_edited_at") {
+        return match edited_at {
+            Value::Null => Ok(false),
+            Value::String(at) if DateTime::parse_from_rfc3339(at).is_ok() => Ok(true),
+            _ => Err("issue comment edit history unreadable".to_owned()),
+        };
+    }
     let id = record
         .get("id")
         .and_then(Value::as_u64)
@@ -3152,11 +3263,15 @@ fn evaluate_events_by_source(
         &format!("repos/{repo}/pulls/{pr}/reviews"),
         REVIEW_RECORD_JQ,
     )?;
-    let comments = read_records(
-        run_gh,
-        &format!("repos/{repo}/issues/{pr}/comments"),
-        COMMENT_RECORD_JQ,
-    )?;
+    let comments = if policy.inspect_optional_review {
+        read_wait_comments(run_gh, repo, pr, head)?
+    } else {
+        read_records(
+            run_gh,
+            &format!("repos/{repo}/issues/{pr}/comments"),
+            COMMENT_RECORD_JQ,
+        )?
+    };
     verdict_records_checked(&reviews, &comments, policy)
         .map_err(|error| format!("PR #{pr}'s verdicts are unreadable: {error}"))?;
     let all_comments = comments.clone();
@@ -3177,11 +3292,15 @@ fn evaluate_events_by_source(
         policy,
         author,
     };
-    let gate = refuse_self_approval(with_carry(run_gh, &carry, gate), head, &comments);
-    let gate = if rollups {
-        with_rollup(run_gh, &carry, gate)
+    let gate = if policy.inspect_optional_review {
+        refuse_self_approval(gate, head, &comments)
     } else {
-        gate
+        let gate = refuse_self_approval(with_carry(run_gh, &carry, gate), head, &comments);
+        if rollups {
+            with_rollup(run_gh, &carry, gate)
+        } else {
+            gate
+        }
     };
     let (allowed, gate) = (gate.allows(), edit_checked(run_gh, head, &comments, gate)?);
     let edited_away = allowed && !gate.allows();
@@ -3403,16 +3522,35 @@ fn with_carry(run_gh: RunGh<'_>, input: &CarryInput<'_>, gate: HeadGate) -> Head
     // The base the deciding approval's review was shown; a review object
     // records none, and then nothing carries.
     let reviewed_base = review_base::comment_review_base(input.comments, approval.comment_id());
-    let rebase = match merge_only_carry_record(
-        run_gh,
-        input.repo,
-        input.pr,
-        &from,
-        input.head,
-        &excluded,
-        reviewed_base.as_deref(),
-    ) {
-        Ok(carry) => {
+    let try_rebase = || {
+        rebase_carry(
+            run_gh,
+            input.repo,
+            input.pr,
+            &from,
+            input.head,
+            &excluded,
+            reviewed_base.as_deref(),
+        )
+        .map(|record| {
+            if !input.policy.dry_run {
+                rebase::log_carry(input.repo, input.pr, &from, input.head, &record);
+            }
+            true
+        })
+    };
+    let rebase = match input.policy.merge_carry.then(|| {
+        merge_only_carry_record(
+            run_gh,
+            input.repo,
+            input.pr,
+            &from,
+            input.head,
+            &excluded,
+            reviewed_base.as_deref(),
+        )
+    }) {
+        Some(Ok(carry)) => {
             if !input.policy.dry_run {
                 rebase::log_merge_carry(
                     input.repo,
@@ -3425,26 +3563,13 @@ fn with_carry(run_gh: RunGh<'_>, input: &CarryInput<'_>, gate: HeadGate) -> Head
             }
             false
         }
-        Err(_) if input.policy.rebase_carry || host_rebase_carry() => {
-            match rebase_carry(
-                run_gh,
-                input.repo,
-                input.pr,
-                &from,
-                input.head,
-                &excluded,
-                reviewed_base.as_deref(),
-            ) {
-                Ok(record) => {
-                    if !input.policy.dry_run {
-                        rebase::log_carry(input.repo, input.pr, &from, input.head, &record);
-                    }
-                    true
-                }
+        Some(Err(_)) | None if input.policy.rebase_carry || host_rebase_carry() => {
+            match try_rebase() {
+                Ok(carried) => carried,
                 Err(_) => return gate,
             }
         }
-        Err(_) => return gate,
+        Some(Err(_)) | None => return gate,
     };
     HeadGate::Approved {
         approval: Approval::Carried {
@@ -3691,7 +3816,7 @@ pub fn merge_only_carry(
     merge_only_carry_record(run_gh, repo, pr, from, to, &excluded, reviewed_base).map(|_| ())
 }
 
-/// What a merge-only carry checked, for the carry log.
+/// Proof and audit data for a successful merge-only carry.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct MergeCarry {
     /// Base merges between the approved head and the new one.
@@ -3702,6 +3827,10 @@ pub struct MergeCarry {
     pub new_base: String,
     /// Files the pull request changes.
     pub files: usize,
+    /// Audit digest (SHA-256) of the approved head's PR diff against its merge base.
+    pub old_diff_sha256: String,
+    /// Audit digest (SHA-256) of the new head's PR diff against its merge base.
+    pub new_diff_sha256: String,
     #[serde(flatten)]
     proof: MergeProof,
 }
@@ -3774,6 +3903,8 @@ pub fn merge_only_carry_record(
             return Err(format!("the pull request changes a binary file ({name})"));
         }
     }
+    let (old_digest, new_digest, old_patch, new_patch) =
+        merge_carry_diff_data(run_gh, repo, pin, from, to)?;
     let blob_refusal = blob_rule_refusal(run_gh, repo, from, to, &before, &after)?;
     let proof = if let Some(blob_refusal) = blob_refusal {
         let Some(newest) = newest_merged.as_deref() else {
@@ -3809,13 +3940,46 @@ pub fn merge_only_carry_record(
         }
         MergeProof::Blob
     };
+    if old_patch != new_patch {
+        return Err(format!(
+            "the PR diff patch-id changed ({old_patch} -> {new_patch})"
+        ));
+    }
     Ok(MergeCarry {
         merges,
         files: before.0.len(),
+        old_diff_sha256: old_digest,
+        new_diff_sha256: new_digest,
         old_base: before.1,
         new_base: after.1,
         proof,
     })
+}
+
+fn merge_carry_diff_data(
+    run_gh: RunGh<'_>,
+    repo: &str,
+    pin: &str,
+    from: &str,
+    to: &str,
+) -> Result<(String, String, String, String), String> {
+    let diff = |head: &str| {
+        run_gh(&[
+            "api".to_owned(),
+            "-H".to_owned(),
+            "Accept: application/vnd.github.diff".to_owned(),
+            format!("repos/{repo}/compare/{pin}...{head}"),
+        ])
+    };
+    let old_diff = diff(from)?;
+    let new_diff = diff(to)?;
+    let old_patch = patch_id(&old_diff)?
+        .ok_or_else(|| "the approved PR diff has no stable patch-id".to_owned())?;
+    let new_patch =
+        patch_id(&new_diff)?.ok_or_else(|| "the new PR diff has no stable patch-id".to_owned())?;
+    let old_digest = format!("{:x}", Sha256::digest(old_diff.as_bytes()));
+    let new_digest = format!("{:x}", Sha256::digest(new_diff.as_bytes()));
+    Ok((old_digest, new_digest, old_patch, new_patch))
 }
 
 fn merge_tree_paths_moved(before: &PrFiles, after: &PrFiles) -> Option<String> {

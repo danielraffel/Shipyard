@@ -191,7 +191,13 @@ fn a_refusal_names_only_the_take_never_an_override() {
         "{text}"
     );
     assert!(text.contains("owner names can collide"), "{text}");
-    for named in [OWNER_ENV, SWITCH_ENV, DONE_ENV, "=off", "--no-verify"] {
+    for named in [
+        OWNER_ENV,
+        SWITCH_ENV,
+        "SHIPYARD_CLAIM_FENCE_DONE",
+        "=off",
+        "--no-verify",
+    ] {
         assert!(!text.contains(named), "a refusal names {named}: {text}");
     }
 }
@@ -358,28 +364,6 @@ fn the_whole_check_fails_open_at_its_deadline() {
         Fence::FailOpen("the check passed its 15s deadline".to_owned())
     );
     assert_eq!(github.calls.get(), 0);
-}
-
-#[test]
-fn the_hook_skips_a_push_shipyard_pr_already_checked() {
-    let pushed = format!("refs/heads/fix {HEAD} refs/heads/fix {}\n", "0".repeat(40));
-    assert!(already_checked(&pushed, Some(HEAD)));
-    let other = "f".repeat(40);
-    assert!(
-        !already_checked(&pushed, Some(&other)),
-        "another head is checked"
-    );
-    assert!(!already_checked(&pushed, None));
-    assert!(
-        !already_checked(&pushed, Some("0123456")),
-        "only a full SHA"
-    );
-    let two = format!("{pushed}refs/heads/x {other} refs/heads/x {other}\n");
-    assert!(
-        !already_checked(&two, Some(HEAD)),
-        "every pushed ref must match"
-    );
-    assert!(!already_checked("", Some(HEAD)));
 }
 
 fn take_with(
@@ -830,11 +814,7 @@ fn a_hold_label_added_after_the_claim_stops_the_repair_lane_s_push() {
     for enabled in [false, true] {
         assert_eq!(
             push(&github, &repair_lane(enabled), "fix").fence,
-            if enabled {
-                Fence::Allow
-            } else {
-                Fence::Disabled
-            }
+            Fence::Allow
         );
     }
     // The owner labels it before the lane pushes.
@@ -1201,4 +1181,39 @@ fn a_refusal_names_no_claimant_without_a_known_bot_poster() {
             "{kind} {login:?}: {fence:?}"
         );
     }
+}
+
+#[test]
+fn repair_push_rechecks_claims_even_when_the_optional_fence_is_off() {
+    let mut github = FakeGitHub::new(&[]);
+    let lane = repair_lane(false);
+    assert!(!matches!(
+        push(&github, &lane, "fix").fence,
+        Fence::Refuse(_)
+    ));
+    github
+        .comments
+        .push(record(17, "2026-11-16T18:17:00Z", INCIDENT));
+    let outcome = push(&github, &lane, "fix");
+    assert!(refused(&outcome.fence).contains("team-lead"));
+}
+
+#[test]
+fn repair_push_rechecks_claim_read_failures_as_holds() {
+    let github = FakeGitHub::new(&[]);
+    let read = |repo: &str, args: &[String], timeout: Duration| {
+        if args.iter().any(|arg| arg.ends_with("/comments")) {
+            Err("unavailable".to_owned())
+        } else {
+            github.read(repo, args, timeout)
+        }
+    };
+    let io = FenceIo {
+        read: &read,
+        sleep: &|_| {},
+        elapsed: &|| Duration::ZERO,
+        now: at(18, 36),
+    };
+    let outcome = check_push(&io, &repair_lane(false), REPO, &["fix".to_owned()]);
+    assert!(refused(&outcome.fence).contains("unavailable"));
 }

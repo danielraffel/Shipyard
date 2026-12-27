@@ -44,7 +44,7 @@ SYSTEM_WAIT = {
     "transient_rerun", "carried_commits_over_cap", "carried_commits_unreadable",
     "capacity_queued", "required_pending",
 }
-OWNER_STOP = {"excluded_label", "direct_merge_refused", "owner_decision"}
+OWNER_STOP = {"excluded_label", "direct_merge_refused", "owner_decision", "deliberate_cancel"}
 
 
 def _pr_metrics():

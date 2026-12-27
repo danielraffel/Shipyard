@@ -27,6 +27,7 @@ pub(super) fn mutate_pr(
     mutate_pr_with_recovery(context, pr, policy, decision, ledger, false)
 }
 
+#[allow(clippy::too_many_lines)]
 pub(super) fn mutate_pr_with_recovery(
     context: &MutationApplyContext<'_>,
     pr: &ObservedPr,
@@ -41,11 +42,8 @@ pub(super) fn mutate_pr_with_recovery(
     ) {
         return (None, None);
     }
-    // While a solo pull request holds the repository, nothing else is
-    // admitted, and it is admitted only into an empty queue. First, before
-    // any read, so a held row costs nothing. The one exemption is the fix
-    // the base-poison path fast-tracks for a confirmed red base. See
-    // `solo_entry`.
+    // The solo gate reserves admission for a ready head and keeps a
+    // waiting solo head out of the ordinary path.
     if matches!(decision, StewardDecision::ArmMergeQueue)
         && let Some(token) = super::solo_entry::admission_hold(
             context.solo_entry,
@@ -55,6 +53,10 @@ pub(super) fn mutate_pr_with_recovery(
     {
         return (Some(token), None);
     }
+    let solo_admission = context
+        .solo_entry
+        .and_then(super::solo_entry::Gate::admitted_solo)
+        == Some(pr.fact.number);
     // A head removed from the queue for a defect is not put back until it
     // changes. Checked on the census head before any read, and again on the
     // live head below. See `defect_fix_removals`.
@@ -70,13 +72,26 @@ pub(super) fn mutate_pr_with_recovery(
     // `enqueue_pull_request_with_recovery` re-evaluates the gate on the live
     // head, so a moved head or a late HOLD is still refused fail-closed.
     if matches!(decision, StewardDecision::ArmMergeQueue)
-        && let Ok((gate, _events)) = read_head_gate(context, pr, ledger)
-        && !gate_admits(&gate, pr, policy)
+        && let Ok((gate, _, queue)) = read_head_gate_with_queue_state(context, pr, ledger)
     {
-        return (
-            Some("waiting_head_approval".to_owned()),
-            Some(gate_refusal(&gate, pr, policy)),
-        );
+        if solo_admission
+            && let Some(live) = queue.pointer("/data/repository/pullRequest")
+            && live.get("isInMergeQueue") == Some(&Value::Bool(false))
+            && let Some(head) = live.get("headRefOid").and_then(Value::as_str)
+        {
+            if head != pr.fact.head_sha {
+                return (Some("solo_entry_waiting:head_moved".to_owned()), None);
+            }
+            if !gate_admits(&gate, pr, policy) {
+                return (Some("solo_entry_waiting:not_ready".to_owned()), None);
+            }
+        }
+        if !gate_admits(&gate, pr, policy) {
+            return (
+                Some("waiting_head_approval".to_owned()),
+                Some(gate_refusal(&gate, pr, policy)),
+            );
+        }
     }
     let queue_positions = match merge_queue_snapshot(
         context.actions,
@@ -92,6 +107,14 @@ pub(super) fn mutate_pr_with_recovery(
         }
         Err(error) => return (None, Some(error)),
     };
+    if matches!(decision, StewardDecision::ArmMergeQueue)
+        && let Some(solo) = context
+            .solo_entry
+            .and_then(|gate| gate.queued_solo(pr.fact.number, &queue_positions))
+        && !super::solo_entry::poison_fix_exempt(context.base_poison, pr.fact.number)
+    {
+        return (Some(format!("held_solo_entry:#{solo}")), None);
+    }
     let live_pr = match pull_request_with_required_checks(
         context.actions,
         &context.observation.repo,
@@ -105,7 +128,16 @@ pub(super) fn mutate_pr_with_recovery(
         Err(error) => return (None, Some(error)),
     };
     let attempts = attempts_for(ledger, &context.observation.repo, &live_pr.fact);
-    if classify_pr(&live_pr.fact, policy, &attempts) != *decision {
+    let live_decision = classify_pr(&live_pr.fact, policy, &attempts);
+    if solo_admission && live_pr.fact.queue_position.is_none() {
+        if live_pr.fact.head_sha != pr.fact.head_sha {
+            return (Some("solo_entry_waiting:head_moved".to_owned()), None);
+        }
+        if live_decision != *decision {
+            return (Some("solo_entry_waiting:not_ready".to_owned()), None);
+        }
+    }
+    if live_decision != *decision {
         return (Some("skipped_after_live_revalidation".to_owned()), None);
     }
     let pr = &live_pr;
@@ -439,7 +471,30 @@ pub(super) fn read_head_gate_for_report(
     ),
     String,
 > {
-    let approval_policy = read_approval_policy(actions, observation)?;
+    read_report_gate(actions, observation, pr, ledger, false)
+}
+
+pub(super) fn read_report_gate(
+    actions: &GitHubActions,
+    observation: &RepoObservation,
+    pr: &ObservedPr,
+    ledger: &StewardLedger,
+    inspect_optional_review: bool,
+) -> Result<
+    (
+        crate::head_approval::HeadGate,
+        Value,
+        Option<crate::head_approval::ApprovalBlocker>,
+        Option<crate::head_approval::HoldEvidence>,
+    ),
+    String,
+> {
+    let mut approval_policy = read_approval_policy(actions, observation)?;
+    if inspect_optional_review && !approval_policy.required {
+        approval_policy.required = true;
+        approval_policy.any_reviewer_but_author = true;
+        approval_policy.inspect_optional_review = true;
+    }
     let queue = read_pr_queue_state(actions, observation, pr.fact.number)?;
     let run_gh = |argv: &[String]| actions.run_gh(argv).map_err(|error| error.to_string());
     let (gate, blocker, hold) =
@@ -516,13 +571,22 @@ fn enqueue_pull_request_with_recovery(
         admission,
         super::base_poison::Admission::FastTrack { jump: true }
     );
-    let (mutation, error) = enqueue_admitted_pull_request(
-        context,
-        pr,
-        policy,
-        ledger,
-        recover_hosted_setup_eviction_priority,
-        fast_track_jump,
+    let cache = match replay_cache(context) {
+        Ok(cache) => cache,
+        Err(error) => return (None, Some(error)),
+    };
+    let (mutation, error) = cache.ask_with_repair(
+        || {
+            enqueue_admitted_pull_request(
+                context,
+                pr,
+                policy,
+                ledger,
+                recover_hosted_setup_eviction_priority,
+                fast_track_jump,
+            )
+        },
+        |(_, error)| error.as_mut(),
     );
     // The solo pull request: read the queue again now that it is in, and
     // take its own entry back out when anything landed ahead of it.
@@ -561,6 +625,16 @@ fn enqueue_pull_request_with_recovery(
         ),
         None => (mutation, error),
     }
+}
+
+fn replay_cache(
+    context: &MutationApplyContext<'_>,
+) -> Result<super::replay_cache::ReplayCache, String> {
+    super::replay_cache::ReplayCache::new(
+        &context.mutation_control.state_dir,
+        &context.observation.repo,
+        context.pass_deadline,
+    )
 }
 
 /// Whether the exact-head gate lets this head be enqueued. An adopted bot's
@@ -914,12 +988,15 @@ fn enqueue_unstacked_pull_request(
             }
         }
     }
-    let base_check = super::base_mergeability::read(
-        context.actions,
-        &context.observation.repo,
-        &context.observation.base,
-        &pr,
-    );
+    let base_check = replay_cache(context).and_then(|cache| {
+        super::base_mergeability::read(
+            context.actions,
+            Some(&cache),
+            &context.observation.repo,
+            &context.observation.base,
+            &pr,
+        )
+    });
     match base_check {
         Ok(check) => {
             if let Some(outcome) = check.deferral() {

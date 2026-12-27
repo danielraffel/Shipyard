@@ -167,6 +167,22 @@ stdout with the same transport-safe value rules, and then uses the normal
 delivery path. A failed resolver or an unset setting records the error and
 does not send to the role address.
 
+### Agent stall sentinel
+
+`shipyard agent register --surface <id> --goal <text> --host <host>` records a
+surface with its fleet host. `CMUX_SOCKET_PATH` or `CMUX_SOCKET` records the
+socket when a host runs more than one cmux instance. The relay reads registered
+and configured-host cmux trees over bounded SSH calls on every pass. A tree row
+whose screen says `Goal stalled` or `goal is blocked` is adopted automatically.
+An unreachable host produces one durable alert and is never treated as an empty
+tree.
+
+When a stalled response names `OWNER/REPO#NUMBER`, the relay re-reads that pull
+request at its current head. Terminal green checks, approval, or merge produce
+one notice that checks finished and the steward admits it. Checks still running
+create one typed actionable wait for that host and surface. Shadow mode keeps
+the same classification and fingerprinting while suppressing delivery.
+
 ### Never a verdict
 
 A message, or a fallback comment, that contains `verdict: APPROVE|HOLD`,
@@ -182,6 +198,58 @@ after it (`push`, `comment`, `merged`, `closed`, or `none` after 24 hours),
 when the relay saw it, and the pull request's state then. Shadow mode writes
 `shadow-state.json` and `shadow-deliveries.jsonl` instead, so a shadow day
 never marks anything delivered.
+
+## Waits: held until something happens
+
+`shipyard wait-for` records a dependency in this host's `wait-registry-v2.json` and
+names the session to wake. The Shipyard daemon on the same host checks every open
+wait each 2 minutes, with no relay needed: one GraphQL query per repository that
+has an open wait, one REST read per workflow run waited for, and none when there is
+no wait. The relay checks the waits of the repositories it reads as well, and the
+two never send the same wait together.
+
+- `--state left-queue` says whether the pull request merged, closed or was
+  ejected, with GitHub's reason.
+- `--checks` ends when no check on that head is running, on two reads at least a
+  minute apart, and names the failed ones. A pending review gate
+  (`relay.review_gates`) does not hold it.
+- `--run` ends when the run completes and gives its conclusion.
+- `--state actionable` on an open pull request needs the relay, which reads the
+  steward's verdict. The daemon ends it only once the pull request merges or
+  closes.
+- **When GitHub refuses.** After a rate limit, a server error or any other failed
+  read, the daemon leaves that repository alone for 2, 4, 8, 16 and then 30
+  minutes. A number GitHub does not know on two checks ends its wait as impossible,
+  and does not hold the others.
+
+What keeps a wake from being lost or repeated:
+
+- **It is stored first.** The result is stored before anything is sent. A daemon
+  restart, a crash or a failed send leaves it, and it is tried again after 2, 4,
+  8, 16 and then every 30 minutes. A crash between a send and its record can
+  repeat the message once. A send that times out after cmux took the message looks
+  refused, so that message can arrive up to three times.
+- **A broken registry is reported.** When `wait-registry-v2.json` cannot be read or
+  written, nothing is sent. The daemon prints the error to its stderr when that
+  begins, and puts it in `<state_dir>/wait-watch.json` if that can still be written.
+  After 10 minutes every lead configured on the host is told once. One that breaks
+  again is told again, but not within an hour of the last alarm.
+- **An older relay stops the waits.** A relay from before `wait-registry-v2.json` that
+  still runs can send for waits it read earlier, and it no longer sees the registered
+  agents. The daemon sends nothing until it is stopped. `wait-for` and
+  `wait-watch.json` name its pid, and the leads are told after 10 minutes.
+- **A dead session goes to the lead at once,** and only cmux's own "Surface not
+  found" from every socket means dead. A session that refuses three messages goes
+  to the lead too. When the surface cannot be looked up (ssh is down, cmux is
+  restarting, a socket is never there), the wait is tried for half an hour first.
+  In both cases the lead is told that the session may still be running.
+- With no lead an undelivered wait stays open.
+- **A deadline ends a wait.** After `--budget-hours` (24) the session is told to
+  recheck the condition and report to the lead.
+- **A wait nobody checks is refused.** `wait-for` fails when no daemon on this
+  host has checked waits in the last 10 minutes (`<state_dir>/wait-watch.json`).
+- **Mode.** A registered wait asks for its message, so the daemon sends it in
+  shadow mode too. `relay.enabled = false` turns it off.
 
 ## `shipyard who --contact`
 

@@ -1,0 +1,4 @@
+# Protected-base policy for exact-tree CI receipts.
+producer_app = "shipyard-ci"
+expiry_seconds = 86400
+env_allowlist = ["CI_PLATFORM", "CMAKE_BUILD_TYPE", "RUSTFLAGS"]

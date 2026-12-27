@@ -206,6 +206,7 @@ impl Fixture {
             .args(["-c", &format!("set -Eeuo pipefail\n{script}")])
             .env_clear()
             .env("HOME", self.root.path())
+            .env("TMPDIR", self.root.path())
             .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
             .env("SHIPYARD_GHAPP_GH_BINARY", self.root.path().join("fake-gh"))
             .status()
@@ -217,6 +218,7 @@ impl Fixture {
             .args(["-c", &format!("set -Eeuo pipefail\n{script}")])
             .env_clear()
             .env("HOME", self.root.path())
+            .env("TMPDIR", self.root.path())
             .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
             .env("SHIPYARD_GHAPP_GH_BINARY", self.root.path().join("fake-gh"))
             .output()
@@ -228,6 +230,7 @@ impl Fixture {
             .args(["-c", &format!("set -Eeuox pipefail\n{script}")])
             .env_clear()
             .env("HOME", self.root.path())
+            .env("TMPDIR", self.root.path())
             .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
             .env("SHIPYARD_GHAPP_GH_BINARY", self.root.path().join("fake-gh"))
             .output()
@@ -252,6 +255,18 @@ impl Fixture {
         .collect::<String>();
         digest(cohort.as_bytes())
     }
+}
+
+#[test]
+fn journal_fixture_subprocesses_use_private_tmpdir() {
+    let fixture = Fixture::new();
+    let check = format!(
+        "test \"${{TMPDIR:-}}\" = {}",
+        shlex_quote(&fixture.root.path().display().to_string())
+    );
+    assert!(fixture.run(&check).success());
+    assert!(fixture.run_output(&check).status.success());
+    assert!(fixture.run_traced(&check).status.success());
 }
 
 #[test]
@@ -465,6 +480,7 @@ fn legacy_resolver_remediates_selected_generation_alias() {
         ])
         .env_clear()
         .env("HOME", fixture.root.path())
+        .env("TMPDIR", fixture.root.path())
         .output()
         .unwrap();
     assert!(

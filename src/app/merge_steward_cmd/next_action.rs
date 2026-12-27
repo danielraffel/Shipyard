@@ -104,6 +104,13 @@ impl NextAction {
         }
     }
 
+    /// The author has handed the pull request to automatic review and
+    /// admission. This stable action lets goal runners continue without
+    /// polling reviewer or queue state.
+    pub(crate) fn none_for_author() -> Self {
+        Self::new(Actor::Steward, "none_for_author".to_owned())
+    }
+
     /// A merged pull request.
     #[must_use]
     pub fn merged(head_branch: &str, base: &str, merged_at: Option<&str>) -> Self {
@@ -231,18 +238,68 @@ pub(super) enum RepairCommentRead {
     HeadChanged,
 }
 
-/// Attribute a red head in the single-PR snapshot, outside the scheduled pass.
-pub(super) fn red_after_repair(
+/// Whether a pending repair can supply the next action for this blocker.
+pub(super) fn pending_repair_blocker(stall: &Stall) -> bool {
+    let token = stall.blocked_on.as_str();
+    token.starts_with("required_failed:")
+        || token.eq_ignore_ascii_case("merge_state:DIRTY")
+        || token == "handoff_missing"
+        || token == "held"
+        || token.starts_with("held:")
+}
+
+pub(super) fn pending_repair_action(
+    pending: &crate::work_claim::PendingHead,
+    now: DateTime<Utc>,
+) -> NextAction {
+    if pending.live {
+        NextAction::new(Actor::Operator, pending.waiting(now))
+    } else {
+        NextAction::new(Actor::Repair, pending.recovery())
+    }
+}
+
+/// Read repair ownership at the current head for the single-PR snapshot.
+pub(super) fn repair_advice(
     actions: &GitHubActions,
     observation: &RepoObservation,
     report: &PrReport,
 ) -> Result<Option<NextAction>, RepairCommentRead> {
-    if !report.blocked.blocked_on.starts_with("required_failed:") {
+    if !pending_repair_blocker(&report.blocked) {
         return Ok(None);
     }
     let Some(pr) = observation.prs.first().map(|observed| &observed.fact) else {
         return Ok(None);
     };
+    let comments = read_repair_comments(actions, &observation.repo, pr.number, &pr.head_sha)?;
+    let timestamps: Vec<_> = comments
+        .iter()
+        .map(|comment| {
+            comment
+                .created_at
+                .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+        })
+        .collect();
+    let trusted: Vec<_> = comments
+        .iter()
+        .zip(&timestamps)
+        .filter(|(comment, _)| comment.trusted_claim_author())
+        .map(|(comment, at)| crate::work_claim::ClaimComment {
+            id: comment.full_database_id.parse().unwrap_or_default(),
+            at,
+            body: &comment.body,
+            edited: !comment.unedited(),
+            fleet_bot: false,
+        })
+        .collect();
+    let now = Utc::now();
+    let claims = crate::work_claim::held_claims(&trusted);
+    if let Some(pending) = crate::work_claim::pending_head(&claims, &pr.head_sha, now) {
+        return Ok(Some(pending_repair_action(&pending, now)));
+    }
+    if !report.blocked.blocked_on.starts_with("required_failed:") {
+        return Ok(None);
+    }
     let failed: std::collections::BTreeSet<_> = observation
         .required_checks
         .iter()
@@ -259,7 +316,6 @@ pub(super) fn red_after_repair(
     if failed.is_empty() {
         return Ok(None);
     }
-    let comments = read_repair_comments(actions, &observation.repo, pr.number, &pr.head_sha)?;
     Ok(latest_repair_owner(&comments, &pr.head_sha).map(|owner| {
         let checks = failed.into_iter().collect::<Vec<_>>().join(", ");
         NextAction::new(
@@ -519,6 +575,7 @@ pub(super) fn for_row(context: &RowContext<'_>, stall: &Stall) -> NextAction {
     };
     let mut next = callers_move(kind, &facts, stall)
         .or_else(|| code_owners_move(kind, &facts))
+        .or_else(|| conflict_move(kind, &facts))
         .or_else(|| someone_elses_move(kind, &facts))
         .unwrap_or_else(|| {
             NextAction::new(
@@ -713,6 +770,39 @@ fn code_owners_move(kind: &str, facts: &Facts<'_>) -> Option<NextAction> {
     })
 }
 
+/// The move for a head that conflicts with a queued pull request or with the
+/// live base.
+fn conflict_move(kind: &str, facts: &Facts<'_>) -> Option<NextAction> {
+    let Facts {
+        arg,
+        base,
+        detail_suffix,
+        ..
+    } = facts;
+    Some(match kind {
+        "deferred_queued_conflict" => NextAction::new(
+            Actor::Steward,
+            format!(
+                "This head conflicts with {arg}, which is in the merge queue{}. \
+                 Nothing to do while {arg} is queued: do not push or merge {base} for this. When \
+                 {arg} leaves the queue the steward tries this head again; if {arg} merged and \
+                 the conflict remains, merge {base} once then.",
+                facts
+                    .detail
+                    .map_or_else(String::new, |detail| format!(" ({detail})"))
+            ),
+        ),
+        "deferred_base_conflict" => NextAction::new(
+            Actor::Repair,
+            format!(
+                "This head conflicts with the live {base}{detail_suffix}: merge {base}, resolve \
+                 the conflict and push once."
+            ),
+        ),
+        _ => return None,
+    })
+}
+
 /// The tokens someone else moves: the caller waits.
 fn someone_elses_move(kind: &str, facts: &Facts<'_>) -> Option<NextAction> {
     let Facts {
@@ -770,6 +860,7 @@ fn someone_elses_move(kind: &str, facts: &Facts<'_>) -> Option<NextAction> {
                  push."
             ),
         ),
+        "deliberate_cancel" => cancelled_on_purpose(detail),
         "transient_rerun" => NextAction::new(
             Actor::Steward,
             format!(
@@ -807,6 +898,17 @@ fn someone_elses_move(kind: &str, facts: &Facts<'_>) -> Option<NextAction> {
         ),
         _ => return reviewers_move(kind, facts).or_else(|| operators_move(kind, facts)),
     })
+}
+
+/// A required check whose run was cancelled on purpose (`crate::deliberate_cancel`).
+fn cancelled_on_purpose(detail: &str) -> NextAction {
+    NextAction::new(
+        Actor::Steward,
+        format!(
+            "Required check(s) were cancelled on purpose ({detail}). Nothing to do on this pass. \
+             An operator with fleet App access can run `shipyard cancel-runs OWNER/REPO#N --lift`."
+        ),
+    )
 }
 
 /// The review-wait tokens: the standing reviewer moves.
@@ -891,11 +993,13 @@ fn awaiting_reviewer_action() -> NextAction {
     )
 }
 
-/// The tokens only the fleet operator or the next pass resolves.
+/// The tokens the operator, repair lane, or next pass resolves.
 fn operators_move(kind: &str, facts: &Facts<'_>) -> Option<NextAction> {
     let Facts {
         token,
         detail_suffix,
+        arg,
+        base,
         error,
         ..
     } = facts;
@@ -928,6 +1032,16 @@ fn operators_move(kind: &str, facts: &Facts<'_>) -> Option<NextAction> {
         "required_policy_unknown" => NextAction::new(
             Actor::Operator,
             "The required-check policy could not be read. Nothing to do; next pass.".to_owned(),
+        ),
+        "merge_invariant_failed" => NextAction::new(
+            Actor::Repair,
+            format!(
+                "Merge {base} into the branch, fix invariant {arg}, and push the repaired head."
+            ),
+        ),
+        "merge_invariant_unreadable" => NextAction::new(
+            Actor::Steward,
+            "Read the merge invariant error and retry once the input is available.".to_owned(),
         ),
         "unclassified" => NextAction::unclassified(),
         _ => return None,
@@ -1454,6 +1568,7 @@ mod tests {
             "ready",
             "admitted",
             "transient_rerun",
+            "deliberate_cancel",
             "revalidating",
         ] {
             let next = next(token, Some("position 1"), true, "CLEAN");

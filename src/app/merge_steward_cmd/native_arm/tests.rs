@@ -1567,6 +1567,7 @@ fn run_backstop_on_8678_under(
     let observation = observation(pr_row(&serde_json::json!({"headRefOid": head})), true);
     let (status, _) = super::apply_native_arm_backstop_under(
         actions,
+        None,
         &observation,
         &report(StewardDecision::Unmanaged),
         "shipyard:no-auto-merge",

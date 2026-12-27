@@ -108,7 +108,11 @@ case "$1 $2" in
         esac ;;
     'api repos/o/r/compare/'*) cat "$HOME/compare.json" ;;
     'pr list')
-        if test "${SHIPYARD_FIXTURE_FAIL_LOOKUP:-}" = 1; then
+        # The size preflight looks up an existing PR before pushing.  Arm the
+        # simulated post-push lookup failure only after that push has reached
+        # the synthetic remote.
+        if test "${SHIPYARD_FIXTURE_FAIL_LOOKUP:-}" = 1 \
+            && git --git-dir="$SHIPYARD_FIXTURE_REMOTE" show-ref --verify --quiet refs/heads/feature/test; then
             touch "$HOME/fail-lookup"
         fi
         echo '[]' ;;

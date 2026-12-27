@@ -164,7 +164,7 @@ fn verdict(kind: &str, head: &str) -> (String, String) {
 }
 
 fn digest(pr: &Pr) -> PrDigest {
-    summarize(Some(&pr.node()), "main", &gates())
+    summarize(Some(&pr.node()), "main", &gates(), Utc::now())
 }
 
 // ---------------------------------------------------------------- digest
@@ -232,7 +232,10 @@ fn the_digest_reads_claims_merges_and_stacking() {
     pr.state = "CLOSED";
     pr.merged = true;
     assert_eq!(digest(&pr).state, "MERGED");
-    assert_eq!(summarize(None, "main", &gates()).state, "MISSING");
+    assert_eq!(
+        summarize(None, "main", &gates(), Utc::now()).state,
+        "MISSING"
+    );
 }
 
 // ---------------------------------------------------------------- events
@@ -766,6 +769,64 @@ fn the_transport_falls_back_from_nightly_to_the_default_socket_and_remembers() {
     );
 }
 
+/// Answers each probe by socket; nothing has the surface.
+struct ProbeAnswers(&'static [(&'static str, &'static str)]);
+
+impl CmuxRunner for ProbeAnswers {
+    fn run(
+        &self,
+        _route: &HostRoute,
+        args: &[String],
+        _stdin: Option<&str>,
+        _deadline: Option<std::time::Instant>,
+    ) -> CmuxResult {
+        let socket = if args[0] == "--socket" { &args[1] } else { "" };
+        let output = self.0.iter().find(|(name, _)| *name == socket);
+        CmuxResult {
+            deadline_before_launch: false,
+            failed_before_launch: false,
+            ok: false,
+            output: output.expect("socket").1.to_owned(),
+        }
+    }
+}
+
+/// A host that is down or a cmux that is restarting says nothing about the
+/// session, so the error must not claim it closed.
+#[test]
+fn only_cmux_saying_so_from_every_socket_means_the_surface_is_gone() {
+    const GONE: &str = "Error: not_found: Surface not found for the given surface_id";
+    let nightly = "/tmp/cmux-nightly.sock";
+    let error = |answers: &'static [(&'static str, &'static str)]| {
+        let mut config = relay_config();
+        config.sockets = vec![nightly.to_owned(), String::new()];
+        transport::send(
+            &ProbeAnswers(answers),
+            &config,
+            "m3",
+            &address("m3", "S1"),
+            "hi",
+            &mut transport::Routes::new(),
+        )
+        .expect_err("not sent")
+    };
+    let gone = error(&[("/tmp/cmux-nightly.sock", GONE), ("", GONE)]);
+    assert!(gone.contains(transport::NO_SOCKET), "{gone}");
+    for why in [
+        "Error: Socket not found at /tmp/cmux-nightly.sock",
+        "ssh: connect to host m3 port 22: Operation timed out",
+        "cmux on m3 timed out after 40s",
+        "",
+    ] {
+        let answers: &'static [_] =
+            Box::leak(Box::new([("/tmp/cmux-nightly.sock", why), ("", GONE)]));
+        let unknown = error(answers);
+        assert!(!unknown.contains(transport::NO_SOCKET), "{unknown}");
+        assert!(unknown.contains("may still be running"), "{unknown}");
+        assert!(unknown.contains(why), "{unknown}");
+    }
+}
+
 #[test]
 fn a_surface_no_socket_knows_is_unreachable_and_verdict_text_never_leaves() {
     let cmux = FakeCmux::with(&[("m3", "/tmp/cmux-nightly.sock", "S1")]);
@@ -958,6 +1019,14 @@ impl FakeGitHub {
             }
             repository.insert(format!("pr{number}"), node);
         }
+        for (&number, pr) in &*self.prs.borrow() {
+            let alias = format!("waitItem{number}");
+            if query.contains(&format!("{alias}:")) {
+                let mut node = pr.node();
+                node["__typename"] = json!("PullRequest");
+                repository.insert(alias, node);
+            }
+        }
         if query.contains("open: pullRequests") {
             let nodes: Vec<Value> = self
                 .open_bodies
@@ -1030,7 +1099,11 @@ impl Harness {
     fn pass(&mut self, minute: i64, mode: Mode) -> super::pass::PassReport {
         let repos = vec![REPO.to_owned()];
         let gh = |args: &[String]| self.gh.run(args);
-        let steward_map = self.steward.clone();
+        let steward_map: BTreeMap<_, _> = self
+            .steward
+            .iter()
+            .map(|(&n, (head, text))| (n, (head.clone(), text.clone(), true)))
+            .collect();
         let steward = move |_: &str| steward_map.clone();
         let overdue_map = self.overdue.clone();
         let report = self.steward_report.clone();
@@ -1705,7 +1778,7 @@ fn an_outsiders_verdict_or_claim_is_not_relayed() {
         {"body": "repair-claim: lane until 2026-11-09T14:00Z", "createdAt": "2026-11-09T12:01:00Z",
          "authorAssociation": "NONE", "author": {"__typename": "User", "login": "x"}},
     ]);
-    let d = summarize(Some(&node), "main", &gates());
+    let d = summarize(Some(&node), "main", &gates(), Utc::now());
     assert_eq!(d.verdict, None);
     assert_eq!(d.claim, None);
     assert_eq!(
@@ -1717,12 +1790,17 @@ fn an_outsiders_verdict_or_claim_is_not_relayed() {
     // `github-actions` with its GITHUB_TOKEN.
     node["comments"]["nodes"][0]["author"] =
         json!({"__typename": "Bot", "login": "github-actions"});
-    assert_eq!(summarize(Some(&node), "main", &gates()).verdict, None);
+    assert_eq!(
+        summarize(Some(&node), "main", &gates(), Utc::now()).verdict,
+        None
+    );
     // The fleet App (the fleet's reviewer) is trusted.
     node["comments"]["nodes"][0]["author"] =
         json!({"__typename": "Bot", "login": "shipyard-local"});
     assert_eq!(
-        summarize(Some(&node), "main", &gates()).verdict.as_deref(),
+        summarize(Some(&node), "main", &gates(), Utc::now())
+            .verdict
+            .as_deref(),
         Some("APPROVE")
     );
 }
@@ -1742,7 +1820,7 @@ fn more_contexts_than_one_page_is_never_green() {
     node["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"] =
         json!({"totalCount": 140, "nodes": green()});
     assert_eq!(
-        summarize(Some(&node), "main", &gates()).checks,
+        summarize(Some(&node), "main", &gates(), Utc::now()).checks,
         Checks::Pending
     );
 }
@@ -2360,14 +2438,17 @@ fn a_null_alias_under_partial_errors_is_not_a_missing_pull_request() {
         "data": {"repository": {"defaultBranchRef": {"name": "main"}, "pr1": null}}})
     .to_string();
     let run = |_: &[String]| -> Result<String, String> { Ok(answer.clone()) };
-    let read = fetch(&run, REPO, &[1], false).expect("partial answer");
+    let read = fetch(&run, REPO, &[1], false, "").expect("partial answer");
     assert!(!read.prs.contains_key(&1));
     let clean =
         json!({"data": {"repository": {"defaultBranchRef": {"name": "main"}, "pr1": null}}})
             .to_string();
     let run = |_: &[String]| -> Result<String, String> { Ok(clean.clone()) };
     assert_eq!(
-        fetch(&run, REPO, &[1], false).expect("clean").prs.get(&1),
+        fetch(&run, REPO, &[1], false, "")
+            .expect("clean")
+            .prs
+            .get(&1),
         Some(&None)
     );
 }
@@ -2386,7 +2467,7 @@ fn a_truncated_chunk_is_retried_without_discarding_the_pass() {
         })
         .to_string())
     };
-    let read = fetch(&run, REPO, &[1], false).expect("retry succeeds");
+    let read = fetch(&run, REPO, &[1], false, "").expect("retry succeeds");
     assert_eq!(calls.get(), 2);
     assert_eq!(read.default_branch, "main");
     assert_eq!(read.prs.get(&1), Some(&None));
@@ -2465,20 +2546,22 @@ fn the_steward_report_reduces_to_next_actions_by_pull_request() {
     ]}]});
     let actions = steward_next_actions(&report);
     assert_eq!(actions.len(), 1);
-    assert_eq!(actions[&11808], (HEAD_A.to_owned(), "fix macos".to_owned()));
+    assert_eq!(actions[&11808].0, HEAD_A);
+    assert_eq!(actions[&11808].1, "fix macos");
+    assert!(actions[&11808].2);
 }
 
 #[test]
 fn the_batched_query_reads_every_owned_pull_request_in_one_call() {
-    let query = repo_query(&[1, 2, 3], true);
+    let query = repo_query(&[1, 2, 3], true, "");
     assert_eq!(query.matches(": pullRequest(number:").count(), 3);
     assert!(query.contains("open: pullRequests(states:OPEN"));
     assert!(query.contains("isRequired(pullRequestNumber:2)"));
-    assert!(!repo_query(&[1], false).contains("open:"));
+    assert!(!repo_query(&[1], false, "").contains("open:"));
     let gh = FakeGitHub::new(&[]);
     let numbers: Vec<u64> = (1..=(MAX_PRS_PER_QUERY as u64 + 1)).collect();
     let run = |args: &[String]| gh.run(args);
-    let read = fetch(&run, REPO, &numbers, true).expect("fetch");
+    let read = fetch(&run, REPO, &numbers, true, "").expect("fetch");
     assert_eq!(*gh.queries.borrow(), 2, "chunked past MAX_PRS_PER_QUERY");
     assert_eq!(read.prs.len(), numbers.len());
     assert!(
@@ -2957,6 +3040,48 @@ fn checks_going_green_after_the_approval_run_the_admission() {
 }
 
 #[test]
+fn pending_head_owns_a_red_pr_until_expiry_or_push() {
+    let mut pr = Pr::open(1);
+    pr.checks = red();
+    pr.comments.push((
+        format!(
+            "pending-head: lane-a {HEAD_B} until 2026-12-21T01:00Z reason=needs-host gate=macos"
+        ),
+        "2026-12-21T00:00:00Z".to_owned(),
+    ));
+    let before = "2026-12-21T00:30:00Z".parse().unwrap();
+    let deadline = "2026-12-21T01:00:00Z".parse().unwrap();
+    let live = summarize(Some(&pr.node()), "main", &gates(), before);
+    assert_eq!(live.claim.as_ref().unwrap().by, "lane-a");
+    assert!(actionable_now(&live).is_empty());
+    let message = render_message(REPO, 1, &live, &[], Some("Repair the red head."));
+    assert!(
+        message.contains("Waiting for capacity. lane-a owns pending head"),
+        "{message}"
+    );
+    assert!(message.contains(HEAD_B), "{message}");
+    assert!(
+        live.pending_head
+            .as_ref()
+            .unwrap()
+            .waiting(before)
+            .contains("age 30m")
+    );
+
+    let expired = summarize(Some(&pr.node()), "main", &gates(), deadline);
+    assert!(expired.claim.is_none());
+    let actions = actionable_now(&expired);
+    assert_eq!(actions.len(), 1);
+    assert!(needs_an_owner(&actions[0], &expired));
+    assert!(next_step(&expired, 1).contains(HEAD_B));
+
+    pr.head = HEAD_B;
+    let pushed = summarize(Some(&pr.node()), "main", &gates(), before);
+    assert!(pushed.claim.is_none());
+    assert!(!next_step(&pushed, 1).contains("pending head"));
+}
+
+#[test]
 fn the_digest_reads_a_claim_with_a_note_and_a_minute_time() {
     // Generous-Corp/vellum#462, verbatim: the note and the minute time are
     // how people write claims, and the relay ignored this one.
@@ -3054,18 +3179,28 @@ fn an_edited_approve_is_not_relayed_and_an_edited_hold_is() {
     };
     node["comments"]["nodes"] = json!([comment("APPROVE", None)]);
     assert_eq!(
-        summarize(Some(&node), "main", &gates()).verdict.as_deref(),
+        summarize(Some(&node), "main", &gates(), Utc::now())
+            .verdict
+            .as_deref(),
         Some("APPROVE"),
         "control: unedited, it is relayed"
     );
     node["comments"]["nodes"] = json!([comment("APPROVE", Some("2026-11-09T12:05:00Z"))]);
-    assert_eq!(summarize(Some(&node), "main", &gates()).verdict, None);
+    assert_eq!(
+        summarize(Some(&node), "main", &gates(), Utc::now()).verdict,
+        None
+    );
     // The verdict pattern is case-blind, so the edit rule must be too.
     node["comments"]["nodes"] = json!([comment("approve", Some("2026-11-09T12:05:00Z"))]);
-    assert_eq!(summarize(Some(&node), "main", &gates()).verdict, None);
+    assert_eq!(
+        summarize(Some(&node), "main", &gates(), Utc::now()).verdict,
+        None
+    );
     node["comments"]["nodes"] = json!([comment("HOLD", Some("2026-11-09T12:05:00Z"))]);
     assert_eq!(
-        summarize(Some(&node), "main", &gates()).verdict.as_deref(),
+        summarize(Some(&node), "main", &gates(), Utc::now())
+            .verdict
+            .as_deref(),
         Some("HOLD")
     );
 }
@@ -3090,4 +3225,775 @@ fn a_stamped_relay_fallback_leaves_owner_activity_unchanged() {
     assert!(!super::is_relay_message(
         "a human wrote shipyard-relay: later"
     ));
+}
+
+#[test]
+fn waits_resolve_once_after_restart_and_page_overdue_dependencies() {
+    use super::waits::{self, PrState, Wait};
+    let pr = Pr::open(7);
+    let mut h = Harness::new(
+        std::slice::from_ref(&pr),
+        FakeCmux::with(&[("m3", "", "surface:1"), ("m3", "", "surface:2")]),
+    );
+    h.config.repo.entry(REPO.to_owned()).or_default().lead = Some(address("m3", "surface:2"));
+    let dir = h.temp.path().to_owned();
+    for number in [7, 8] {
+        let mut wait = Wait::new(
+            &format!("{REPO}#{number}"),
+            "pr",
+            Some(PrState::Merged),
+            "surface:1".into(),
+            "Publish the release".into(),
+            1,
+        )
+        .unwrap();
+        wait.created = at(0);
+        waits::register(&dir, wait).unwrap();
+    }
+    h.pass(0, Mode::Send);
+    assert!(h.cmux.sends().is_empty());
+    h.gh.set(Pr {
+        state: "MERGED",
+        merged: true,
+        ..pr
+    });
+    h.pass(60, Mode::Shadow);
+    assert!(h.cmux.sends().is_empty());
+    h.pass(60, Mode::Send);
+    h.state = RelayState::default();
+    h.pass(61, Mode::Send);
+    assert_eq!(*h.gh.queries.borrow(), 4);
+    let open = waits::list(&dir, Some("surface:1"), at(61)).unwrap();
+    assert!(open.is_empty(), "both were sent");
+    let messages: Vec<_> = h
+        .cmux
+        .sends()
+        .into_iter()
+        .map(|(_, _, msg)| msg.unwrap())
+        .collect();
+    assert_eq!(messages.len(), 2);
+    assert!(messages[0].contains("Resume: Publish the release"));
+    assert!(messages[1].contains("reached its deadline"));
+}
+
+/// A wait registry with one wait on `REPO#7` merging, and a way to run the
+/// daemon's check over it.
+struct WaitHost {
+    temp: tempfile::TempDir,
+    config: RelayConfig,
+    gh: FakeGitHub,
+    cmux: FakeCmux,
+}
+
+impl WaitHost {
+    fn new(cmux: FakeCmux) -> Self {
+        let host = Self {
+            temp: tempfile::tempdir().expect("temp"),
+            config: relay_config(),
+            gh: FakeGitHub::new(&[Pr::open(7)]),
+            cmux,
+        };
+        host.wait(7, super::waits::PrState::Merged);
+        host
+    }
+
+    fn wait(&self, number: u64, state: super::waits::PrState) {
+        let mut wait = super::waits::Wait::new(
+            &format!("{REPO}#{number}"),
+            "pr",
+            Some(state),
+            "surface:1".into(),
+            "Restart the WebAssembly lane".into(),
+            4,
+        )
+        .expect("wait");
+        wait.created = at(0);
+        self.register(wait);
+    }
+
+    fn register(&self, wait: super::waits::Wait) {
+        super::waits::register(self.temp.path(), wait).expect("registered");
+    }
+
+    /// Make `surface:2` the lead.
+    fn with_lead(mut self) -> Self {
+        self.config.repo.entry(REPO.to_owned()).or_default().lead =
+            Some(address("m3", "surface:2"));
+        self
+    }
+
+    fn merge(&self) {
+        self.gh.set(Pr {
+            state: "MERGED",
+            merged: true,
+            ..Pr::open(7)
+        });
+    }
+
+    fn pass(&self, minute: i64) -> super::waits::WatchReport {
+        self.pass_with(minute, &self.cmux)
+    }
+
+    fn pass_with(&self, minute: i64, runner: &dyn CmuxRunner) -> super::waits::WatchReport {
+        let gh = |_: &str, args: &[String]| self.gh.run(args);
+        super::waits::watch_pass(&super::waits::WatchInput {
+            dir: self.temp.path(),
+            config: &self.config,
+            local_host: "m3",
+            runner,
+            now: at(minute),
+            gh: &gh,
+            elapsed: &|| std::time::Duration::ZERO,
+        })
+    }
+
+    fn texts(&self) -> Vec<(String, String)> {
+        self.cmux
+            .sends()
+            .into_iter()
+            .map(|(_, args, text)| {
+                let surface = args.iter().skip_while(|a| *a != "message").nth(1);
+                (
+                    surface.cloned().unwrap_or_default(),
+                    text.unwrap_or_default(),
+                )
+            })
+            .collect()
+    }
+
+    fn open(&self) -> Vec<super::waits::OpenWait> {
+        super::waits::list(self.temp.path(), None, at(0)).expect("list")
+    }
+}
+
+/// The vellum#1378 case: held until a pull request merges, with no relay
+/// running. The daemon restarts the lane once, in shadow mode too.
+#[test]
+fn the_daemon_restarts_work_when_its_blocker_merges() {
+    let mut host = WaitHost::new(FakeCmux::with(&[("m3", "", "surface:1")]));
+    host.config.mode = Mode::Shadow;
+    assert_eq!(host.pass(0).open, 1);
+    assert!(host.cmux.sends().is_empty());
+    host.merge();
+    let sent = host.pass(2);
+    assert_eq!((sent.open, sent.log.len()), (0, 1));
+    let texts = host.texts();
+    assert_eq!(texts.len(), 1);
+    assert_eq!(texts[0].0, "surface:1");
+    assert!(texts[0].1.contains("Resume: Restart the WebAssembly lane"));
+    let reads = host.gh.queries.borrow().to_owned();
+    // Sent: no second message and no more reads.
+    host.pass(4);
+    assert_eq!(host.texts().len(), 1);
+    assert_eq!(*host.gh.queries.borrow(), reads);
+}
+
+#[test]
+fn a_blocker_that_merged_before_the_wait_was_registered_fires_at_once() {
+    let host = WaitHost::new(FakeCmux::with(&[("m3", "", "surface:1")]));
+    host.merge();
+    host.pass(0);
+    assert_eq!(host.texts().len(), 1);
+}
+
+#[test]
+fn a_blocker_closed_without_merging_asks_for_a_new_plan() {
+    let host = WaitHost::new(FakeCmux::with(&[("m3", "", "surface:1")]));
+    host.gh.set(Pr {
+        state: "CLOSED",
+        ..Pr::open(7)
+    });
+    host.pass(0);
+    assert!(host.texts()[0].1.contains("impossible"));
+}
+
+/// The condition is met and the sender dies before anything is sent: the
+/// next daemon still sends it, without asking GitHub again.
+#[test]
+fn a_ready_wait_survives_a_failed_send_and_is_delivered_later() {
+    let mut host = WaitHost::new(FakeCmux::with(&[("m3", "", "surface:1")]));
+    host.cmux.refuse_send = true;
+    host.merge();
+    let report = host.pass(0);
+    assert_eq!(report.undelivered, ["wait-1"]);
+    let open = host.open();
+    assert!(open[0].result.is_some() && open[0].attempts == 1);
+    assert!(open[0].last_error.is_some());
+    let reads = *host.gh.queries.borrow();
+    host.cmux.refuse_send = false;
+    let tried = host.cmux.sends().len();
+    // Backing off.
+    host.pass(1);
+    assert_eq!(host.cmux.sends().len(), tried);
+    host.pass(3);
+    assert_eq!(host.cmux.sends().len(), tried + 1);
+    assert!(host.open().is_empty());
+    assert_eq!(*host.gh.queries.borrow(), reads);
+}
+
+/// A sender that died while sending holds the wait for two minutes, then
+/// another one takes over.
+#[test]
+fn a_wait_another_reader_is_sending_is_left_alone_until_its_lease_ends() {
+    let host = WaitHost::new(FakeCmux::with(&[("m3", "", "surface:1")]));
+    host.merge();
+    let path = host.temp.path().join(super::waits::registry_file::FILE);
+    let mut registry: Value =
+        serde_json::from_slice(&std::fs::read(&path).expect("read")).expect("json");
+    registry["waits"]["1"]["result"] = json!("met");
+    registry["waits"]["1"]["not_before"] = json!(at(2).to_rfc3339());
+    std::fs::write(&path, registry.to_string()).expect("write");
+    host.pass(1);
+    assert!(host.cmux.sends().is_empty());
+    host.pass(2);
+    assert_eq!(host.texts().len(), 1);
+}
+
+#[test]
+fn a_dead_session_goes_to_the_lead_once() {
+    let mut host = WaitHost::new(FakeCmux::with(&[("m3", "", "surface:2")]));
+    host.config.repo.entry(REPO.to_owned()).or_default().lead = Some(address("m3", "surface:2"));
+    host.merge();
+    for minute in [0, 10, 60] {
+        host.pass(minute);
+    }
+    let texts = host.texts();
+    assert_eq!(texts.len(), 1, "{texts:?}");
+    assert_eq!(texts[0].0, "surface:2");
+    assert!(texts[0].1.contains("Restart the WebAssembly lane"));
+    assert!(
+        texts[0]
+            .1
+            .contains("waits of m3/surface:1: Its session is gone: restart that work.")
+    );
+}
+
+/// The session's surface exists and refuses every message: after three tries
+/// the lead gets it, once.
+#[test]
+fn a_session_that_keeps_refusing_goes_to_the_lead() {
+    let mut host = WaitHost::new(FakeCmux::with(&[
+        ("m3", "", "surface:1"),
+        ("m3", "", "surface:2"),
+    ]));
+    host.config.repo.entry(REPO.to_owned()).or_default().lead = Some(address("m3", "surface:2"));
+    host.cmux.reject_surface = Some("surface:1".to_owned());
+    host.merge();
+    for minute in [0, 2, 6, 60] {
+        host.pass(minute);
+    }
+    let to_lead: Vec<_> = host
+        .texts()
+        .into_iter()
+        .filter(|(surface, _)| surface == "surface:2")
+        .collect();
+    assert_eq!(to_lead.len(), 1, "{to_lead:?}");
+    assert!(to_lead[0].1.contains("may still be running"), "{to_lead:?}");
+    assert_eq!(host.texts().len(), 4, "three refusals, then the lead");
+    assert!(host.open().is_empty());
+}
+
+/// A cmux that cannot answer, as when ssh is down or cmux restarts.
+struct NoAnswer;
+
+impl CmuxRunner for NoAnswer {
+    fn run(
+        &self,
+        _route: &HostRoute,
+        _args: &[String],
+        _stdin: Option<&str>,
+        _deadline: Option<std::time::Instant>,
+    ) -> CmuxResult {
+        CmuxResult {
+            ok: false,
+            deadline_before_launch: false,
+            failed_before_launch: false,
+            output: "ssh: connect to host m5 port 22: Operation timed out".to_owned(),
+        }
+    }
+}
+
+/// `surface:1` cannot be looked up; every other surface is `cmux`'s.
+struct Unanswered<'a>(&'a FakeCmux);
+
+impl CmuxRunner for Unanswered<'_> {
+    fn run(
+        &self,
+        route: &HostRoute,
+        args: &[String],
+        stdin: Option<&str>,
+        deadline: Option<std::time::Instant>,
+    ) -> CmuxResult {
+        if args.contains(&"surface:1".to_owned()) {
+            NoAnswer.run(route, args, stdin, deadline)
+        } else {
+            self.0.run(route, args, stdin, deadline)
+        }
+    }
+}
+
+/// A host that is down says nothing about the session on it: it is tried
+/// again, and told once the host is back.
+#[test]
+fn a_session_that_cannot_be_looked_up_is_not_taken_for_dead() {
+    let host = WaitHost::new(FakeCmux::with(&[
+        ("m3", "", "surface:1"),
+        ("m3", "", "surface:2"),
+    ]))
+    .with_lead();
+    host.merge();
+    for minute in [0, 2, 6, 14] {
+        host.pass_with(minute, &Unanswered(&host.cmux));
+    }
+    assert!(host.texts().is_empty(), "{:?}", host.texts());
+    assert_eq!(host.open()[0].attempts, 4);
+    host.pass(30);
+    assert_eq!(host.to("surface:1").len(), 1);
+    assert!(host.to("surface:2").is_empty());
+}
+
+/// A socket that is never there does not keep a wait open for ever: the lead
+/// hears of it once, half an hour later, and is not told to redo the work.
+#[test]
+fn a_session_that_stays_out_of_reach_goes_to_the_lead_once() {
+    let host = WaitHost::new(FakeCmux::with(&[("m3", "", "surface:2")])).with_lead();
+    host.merge();
+    for minute in (0..240).step_by(2) {
+        host.pass_with(minute, &Unanswered(&host.cmux));
+        assert_eq!(host.texts().len(), usize::from(minute >= 30), "{minute}");
+    }
+    let told = host.to("surface:2");
+    assert!(told[0].contains("may still be running"), "{told:?}");
+    assert!(!told[0].contains("restart that work. "), "{told:?}");
+    assert!(host.open().is_empty());
+}
+
+/// A full disk or a damaged file: nothing can be stored, so nothing is sent,
+/// and the lead hears of it once.
+#[cfg(unix)]
+#[test]
+fn a_registry_that_stays_broken_is_reported_without_writing_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let host = WaitHost::new(FakeCmux::with(&[
+        ("m3", "", "surface:1"),
+        ("m3", "", "surface:2"),
+    ]))
+    .with_lead();
+    host.pass(0);
+    host.merge();
+    let dir = host.temp.path().to_owned();
+    let registry = dir.join(super::waits::registry_file::FILE);
+    let good = std::fs::read(&registry).expect("read");
+    let mode = |mode| {
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).expect("mode");
+    };
+    let broken = |minute: i64| {
+        let report = host.pass(minute);
+        let named = report.errors.iter().any(|e| e.contains("wait registry: "));
+        assert!(named, "{:?}", report.errors);
+    };
+    mode(0o555);
+    for minute in [2, 8, 12] {
+        broken(minute);
+        assert!(host.texts().is_empty(), "{:?}", host.texts());
+    }
+    for minute in [14, 16, 60] {
+        broken(minute);
+    }
+    mode(0o755);
+    assert!(host.to("surface:1").is_empty());
+    let told = host.to("surface:2");
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(
+        told[0].contains("cannot use the wait registry on m3"),
+        "{told:?}"
+    );
+    // It works again: the wake goes out.
+    assert!(host.pass(62).errors.is_empty());
+    assert_eq!(host.to("surface:1").len(), 1);
+    // Damaged this time: another episode.
+    std::fs::write(&registry, &good[..good.len() / 2]).expect("write");
+    for minute in [64, 70, 76, 78] {
+        broken(minute);
+    }
+    assert_eq!(host.to("surface:2").len(), 2);
+}
+
+/// A lead whose cmux takes the message and times out: it may have arrived.
+#[test]
+fn a_lead_that_refuses_the_registry_alarm_gets_it_three_times() {
+    let mut host = WaitHost::new(FakeCmux::with(&[("m3", "", "surface:2")])).with_lead();
+    host.cmux.refuse_send = true;
+    std::fs::write(
+        host.temp.path().join(super::waits::registry_file::FILE),
+        "{",
+    )
+    .expect("write");
+    let mut sent = Vec::new();
+    for minute in (0..120).step_by(2) {
+        let before = host.texts().len();
+        host.pass(minute);
+        if host.texts().len() > before {
+            sent.push(minute);
+        }
+    }
+    assert_eq!(sent, [12, 14, 18]);
+    // One that cannot be looked up got nothing, so it is told in the end.
+    std::fs::write(
+        host.temp.path().join(super::waits::registry_file::FILE),
+        good_registry(),
+    )
+    .expect("write");
+    host.pass(120);
+    std::fs::write(
+        host.temp.path().join(super::waits::registry_file::FILE),
+        "{",
+    )
+    .expect("write");
+    for minute in (122..240).step_by(2) {
+        host.pass_with(minute, &NoAnswer);
+    }
+    host.cmux.refuse_send = false;
+    for minute in (240..300).step_by(2) {
+        host.pass(minute);
+    }
+    assert_eq!(host.texts().len(), 4);
+}
+
+/// Broken for 18 minutes and working for 2, over and over.
+#[test]
+fn a_registry_that_breaks_again_and_again_alarms_once_an_hour() {
+    for refuse in [false, true] {
+        let mut host = WaitHost::new(FakeCmux::with(&[("m3", "", "surface:2")])).with_lead();
+        host.cmux.refuse_send = refuse;
+        for minute in (0..240).step_by(2) {
+            let state = if minute % 20 < 18 {
+                "{".to_owned()
+            } else {
+                good_registry()
+            };
+            std::fs::write(
+                host.temp.path().join(super::waits::registry_file::FILE),
+                state,
+            )
+            .expect("write");
+            host.pass(minute);
+        }
+        let sent = host.texts().len();
+        assert_eq!(sent, if refuse { 9 } else { 4 });
+    }
+}
+
+/// Two versions at once: the relay in memory is from before the update.
+#[cfg(unix)]
+#[test]
+fn nothing_is_sent_while_an_older_relay_runs() {
+    let host = WaitHost::new(FakeCmux::with(&[
+        ("m3", "", "surface:1"),
+        ("m3", "", "surface:2"),
+    ]))
+    .with_lead();
+    host.merge();
+    let dir = host.temp.path();
+    std::fs::create_dir(dir.join("relay")).expect("dir");
+    let lock = std::fs::File::create(dir.join("relay/relay.lock")).expect("lock");
+    fs2::FileExt::try_lock_exclusive(&lock).expect("held");
+    let relay = crate::file_lock::LockedFile::new(lock);
+    let pid = format!("pid {}", std::process::id());
+    for minute in (0..30).step_by(2) {
+        let why = host.pass(minute).old_relay.expect("noticed");
+        assert!(why.contains(&pid), "{why}");
+        assert_eq!(super::waits::unwatched(dir, at(minute)), Some(why));
+    }
+    assert!(host.to("surface:1").is_empty());
+    let told = host.to("surface:2");
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].contains(&pid), "{told:?}");
+    drop(relay);
+    host.pass(30);
+    assert_eq!(host.to("surface:1").len(), 1);
+}
+
+fn good_registry() -> String {
+    json!({"next": 1, "waits": {}, "agents": {}}).to_string()
+}
+
+#[test]
+fn with_no_lead_a_dead_sessions_wait_stays_listed() {
+    let host = WaitHost::new(FakeCmux::default());
+    host.merge();
+    let report = host.pass(0);
+    assert_eq!(report.undelivered, ["wait-1"]);
+    assert!(host.open()[0].last_error.is_some());
+}
+
+/// GitHub fails a whole query that names a number that does not exist.
+#[test]
+fn a_mistyped_wait_does_not_hold_the_others() {
+    let host = WaitHost::new(FakeCmux::with(&[("m3", "", "surface:1")]));
+    host.wait(999, super::waits::PrState::Merged);
+    host.wait(7, super::waits::PrState::Closed);
+    host.merge();
+    let reads = RefCell::new(Vec::new());
+    let gh = |_: &str, args: &[String]| {
+        if args.iter().any(|arg| arg.contains("number:999")) {
+            reads.borrow_mut().push("mistyped");
+            Err(
+                "gh: Could not resolve to an issue or pull request with the number of 999.\n"
+                    .to_owned(),
+            )
+        } else {
+            reads.borrow_mut().push("good");
+            host.gh.run(args)
+        }
+    };
+    let pass = |minute: i64| {
+        super::waits::watch_pass(&super::waits::WatchInput {
+            dir: host.temp.path(),
+            config: &host.config,
+            local_host: "m3",
+            runner: &host.cmux,
+            now: at(minute),
+            gh: &gh,
+            elapsed: &|| std::time::Duration::ZERO,
+        })
+    };
+    assert_eq!(pass(0).errors, Vec::<String>::new());
+    assert_eq!(host.texts().len(), 2);
+    assert!(host.texts().iter().all(|(_, text)| text.contains("is met")));
+    assert_eq!(
+        *reads.borrow(),
+        ["mistyped", "good"],
+        "not one read per wait"
+    );
+    // Still unknown to GitHub a pass later: that settles into a result.
+    pass(2);
+    pass(4);
+    let texts = host.texts();
+    assert_eq!(texts.len(), 3, "{texts:?}");
+    assert!(texts[2].1.contains("wait-2 is impossible: "), "{texts:?}");
+    assert!(texts[2].1.contains("#999 does not exist"), "{texts:?}");
+    assert_eq!(reads.borrow().len(), 3, "and is not asked about again");
+}
+
+/// An exhausted quota or a failing GitHub is asked less often, never more.
+#[test]
+fn a_refused_read_is_asked_once_and_then_backs_off() {
+    let host = WaitHost::new(FakeCmux::with(&[("m3", "", "surface:1")]));
+    host.wait(8, super::waits::PrState::Merged);
+    host.merge();
+    let asked = RefCell::new(0);
+    let answer = RefCell::new(Err("gh: API rate limit exceeded (HTTP 403)".to_owned()));
+    let pass = |minute: i64| {
+        let gh = |_: &str, args: &[String]| {
+            *asked.borrow_mut() += 1;
+            answer.borrow().clone().and_then(|()| host.gh.run(args))
+        };
+        super::waits::watch_pass(&super::waits::WatchInput {
+            dir: host.temp.path(),
+            config: &host.config,
+            local_host: "m3",
+            runner: &host.cmux,
+            now: at(minute),
+            gh: &gh,
+            elapsed: &|| std::time::Duration::ZERO,
+        })
+    };
+    // Refused at 0, 2, 6, 14 and 30 minutes, then every 30.
+    for minute in (0..60).step_by(2) {
+        assert_eq!(pass(minute).errors.len(), 1, "{minute}");
+    }
+    assert_eq!(*asked.borrow(), 5);
+    *answer.borrow_mut() = Err("HTTP 502".to_owned());
+    pass(60);
+    assert_eq!(*asked.borrow(), 6);
+    *answer.borrow_mut() = Ok(());
+    assert!(pass(88).errors[0].contains("asked again at"));
+    let report = pass(90);
+    assert!(report.errors.is_empty() && report.paused.is_empty());
+    assert_eq!(host.texts().len(), 1);
+}
+
+#[test]
+fn the_heartbeat_says_whether_anything_checks_this_hosts_waits() {
+    let mut host = WaitHost::new(FakeCmux::default());
+    let dir = host.temp.path().to_owned();
+    assert!(super::waits::unwatched(&dir, at(0)).is_some());
+    host.pass(0);
+    assert_eq!(super::waits::unwatched(&dir, at(10)), None);
+    assert!(super::waits::unwatched(&dir, at(11)).is_some());
+    host.config.enabled = false;
+    host.pass(12);
+    assert!(
+        super::waits::unwatched(&dir, at(12))
+            .expect("off")
+            .contains("enabled = false")
+    );
+}
+
+#[test]
+fn a_registry_written_before_the_delivery_fields_loads() {
+    let temp = tempfile::tempdir().expect("temp");
+    std::fs::write(
+        temp.path().join(super::waits::registry_file::OLD_FILE),
+        json!({"next": 1, "agents": {}, "waits": {"1": {"repo": "o/r",
+            "target": {"pr": [7, "merged"]}, "surface": "surface:1", "resume": "go",
+            "budget_hours": 24, "created": at(0), "alerted": false, "closed": false}}})
+        .to_string(),
+    )
+    .expect("write");
+    let open = super::waits::list(temp.path(), None, at(1)).expect("loads");
+    assert_eq!(open.len(), 1);
+    assert!(open[0].result.is_none());
+    assert_eq!(open[0].deadline, at(24 * 60));
+}
+
+/// Dies like a killed daemon: at the first cmux call, or once the message is
+/// out and nothing has recorded it.
+struct DyingCmux<'a> {
+    cmux: &'a FakeCmux,
+    after_message: bool,
+}
+
+impl CmuxRunner for DyingCmux<'_> {
+    fn run(
+        &self,
+        route: &HostRoute,
+        args: &[String],
+        stdin: Option<&str>,
+        deadline: Option<std::time::Instant>,
+    ) -> CmuxResult {
+        assert!(self.after_message, "daemon killed");
+        let result = self.cmux.run(route, args, stdin, deadline);
+        assert!(!args.contains(&"message".to_owned()), "daemon killed");
+        result
+    }
+
+    fn run_role_resolver(
+        &self,
+        route: &HostRoute,
+        command: &str,
+        role: &str,
+        deadline: Option<std::time::Instant>,
+    ) -> CmuxResult {
+        self.cmux.run_role_resolver(route, command, role, deadline)
+    }
+}
+
+impl WaitHost {
+    /// A pass whose daemon is killed before or after the message goes out.
+    fn killed_pass(&self, minute: i64, after_message: bool) {
+        let gh = |_: &str, args: &[String]| self.gh.run(args);
+        let runner = DyingCmux {
+            cmux: &self.cmux,
+            after_message,
+        };
+        let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            super::waits::watch_pass(&super::waits::WatchInput {
+                dir: self.temp.path(),
+                config: &self.config,
+                local_host: "m3",
+                runner: &runner,
+                now: at(minute),
+                gh: &gh,
+                elapsed: &|| std::time::Duration::ZERO,
+            })
+        }));
+        assert!(died.is_err(), "the pass was killed");
+    }
+
+    fn to(&self, surface: &str) -> Vec<String> {
+        self.texts()
+            .into_iter()
+            .filter(|(to, _)| to == surface)
+            .map(|(_, text)| text)
+            .collect()
+    }
+}
+
+#[test]
+fn a_daemon_killed_between_the_condition_and_the_wake_delivers_after_restart() {
+    let host = WaitHost::new(FakeCmux::with(&[("m3", "", "surface:1")])).with_lead();
+    host.merge();
+    host.killed_pass(0, false);
+    assert!(host.texts().is_empty());
+    assert!(host.open()[0].result.is_some(), "stored before sending");
+    let reads = *host.gh.queries.borrow();
+    host.pass(2);
+    assert_eq!(host.to("surface:1").len(), 1);
+    assert_eq!(*host.gh.queries.borrow(), reads, "not asked again");
+}
+
+#[test]
+fn a_deadline_sends_the_fallback_once_and_a_later_merge_changes_nothing() {
+    let host = WaitHost::new(FakeCmux::with(&[("m3", "", "surface:1")]));
+    host.pass(239);
+    assert!(host.texts().is_empty());
+    host.pass(240);
+    host.merge();
+    host.pass(242);
+    let texts = host.to("surface:1");
+    assert_eq!(texts.len(), 1, "{texts:?}");
+    assert!(texts[0].contains("reached its deadline"));
+}
+
+#[test]
+fn a_condition_met_at_its_deadline_is_met() {
+    let host = WaitHost::new(FakeCmux::with(&[("m3", "", "surface:1")]));
+    host.merge();
+    host.pass(240);
+    assert!(host.texts()[0].1.contains("is met"));
+}
+
+/// Checks need two reads a minute apart; a run is one REST read.
+#[test]
+fn checks_and_runs_fire_from_the_daemon() {
+    let host = WaitHost::new(FakeCmux::with(&[("m3", "", "surface:1")]));
+    let head = "a".repeat(40);
+    for (reference, kind) in [
+        (format!("{REPO}#7@{head}"), "checks"),
+        (format!("{REPO}@55"), "run"),
+    ] {
+        let wait = super::waits::Wait::new(
+            &reference,
+            kind,
+            None,
+            "surface:1".into(),
+            "Read the results".into(),
+            4,
+        )
+        .expect("wait");
+        host.register(wait);
+    }
+    let gh = |_: &str, args: &[String]| {
+        if args[1].ends_with("/actions/runs/55") {
+            return Ok(json!({"id":55,"status":"completed","conclusion":"failure"}).to_string());
+        }
+        Ok(json!({"data":{"repository":{
+            "waitItem7":{"__typename":"PullRequest","number":7,"state":"OPEN","merged":false,
+                         "headRefOid":head,"isDraft":false},
+            "waitChecks2":{"oid":head,"statusCheckRollup":{"contexts":{
+                "checkRunCountsByState":[{"state":"SUCCESS","count":3}],
+                "statusContextCountsByState":[],"nodes":[]}}}}}})
+        .to_string())
+    };
+    let pass = |minute: i64| {
+        super::waits::watch_pass(&super::waits::WatchInput {
+            dir: host.temp.path(),
+            config: &host.config,
+            local_host: "m3",
+            runner: &host.cmux,
+            now: at(minute),
+            gh: &gh,
+            elapsed: &|| std::time::Duration::ZERO,
+        })
+    };
+    pass(0);
+    let texts = host.to("surface:1");
+    assert_eq!(texts.len(), 1, "{texts:?}");
+    assert!(texts[0].contains("finished: failure"));
+    pass(2);
+    let texts = host.to("surface:1");
+    assert_eq!(texts.len(), 2, "{texts:?}");
+    assert!(texts[1].contains("every check passed"));
 }

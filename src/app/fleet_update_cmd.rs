@@ -356,7 +356,7 @@ where
         Ok((_, body)) => body,
         Err(error) => {
             notes.push(format!("QUARANTINE NOT RECORDED: {error}"));
-            fleet_state::rollback_failure_body(&tag, host_class, &reason)
+            fleet_state::rollback_failure_body(&tag, host_class)
         }
     };
     if let Err(error) = alert(&fleet_state::alert_title(&tag), &body) {

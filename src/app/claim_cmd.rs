@@ -14,18 +14,47 @@ use chrono::Utc;
 use super::CliFailure;
 use super::cli::ClaimCommand;
 use crate::claim_fence::{
-    ClaimRecord, DONE_ENV, Fence, FenceEnv, FenceIo, RECORD_KEY_PATTERN, already_checked,
-    check_push, parse_until, post, pushed_branches, release, take,
+    ClaimRecord, Fence, FenceEnv, FenceIo, RECORD_KEY_PATTERN, check_push, parse_until, post,
+    pushed_branches, release, take,
 };
+
+mod kept;
 
 /// `ghread`'s answer for a repository it does not serve (`danielraffel/*`).
 const GHREAD_NOT_SERVED: i32 = 75;
 /// A write (the take) may not hang longer than this.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// Record a pending head: the committed repair and the gate it still needs.
+#[allow(clippy::too_many_arguments)]
+fn pending_command<W: Write>(
+    cwd: &Path,
+    stdout: &mut W,
+    pr: u64,
+    repo: Option<String>,
+    head: &str,
+    reason: &str,
+    gate: &str,
+    until: &str,
+) -> Result<ExitCode, CliFailure> {
+    let repo = repo_or_origin(cwd, repo)?;
+    let owner = std::env::var("SHIPYARD_CLAIM_OWNER")
+        .map_err(|_| CliFailure::new(2, "pending claim requires SHIPYARD_CLAIM_OWNER"))?;
+    let write = |repo: &str, args: &[String]| {
+        run_tool("ghapp", repo, args, true, WRITE_TIMEOUT).map_err(|error| error.text)
+    };
+    let line = pending_line(&owner, head, reason, gate, until, Utc::now())?;
+    let (.., url) = crate::claim_fence::post_line(&write, &repo, pr, &line)
+        .map_err(|error| CliFailure::new(1, format!("pending claim refused: {}", error.0)))?;
+    writeln!(stdout, "{line}\nposted: {url}")
+        .map_err(|error| CliFailure::new(1, error.to_string()))?;
+    Ok(ExitCode::SUCCESS)
+}
+
 pub(super) fn claim_command<W: Write>(
     command: ClaimCommand,
     cwd: &Path,
+    state_dir: &Path,
     stdout: &mut W,
 ) -> Result<ExitCode, CliFailure> {
     match command {
@@ -42,9 +71,6 @@ pub(super) fn claim_command<W: Write>(
                     .map_err(|error| {
                         CliFailure::new(2, format!("cannot read the hook's stdin: {error}"))
                     })?;
-                if already_checked(&stdin, std::env::var(DONE_ENV).ok().as_deref()) {
-                    return Ok(ExitCode::SUCCESS);
-                }
                 pushed_branches(&stdin)
             } else {
                 branches
@@ -57,6 +83,41 @@ pub(super) fn claim_command<W: Write>(
             owner,
             until,
         } => post_command(cwd, stdout, pr, repo, &owner, &until),
+        ClaimCommand::Pending {
+            pr,
+            repo,
+            head,
+            reason,
+            gate,
+            until,
+        } => pending_command(cwd, stdout, pr, repo, &head, &reason, &gate, &until),
+        ClaimCommand::Keep {
+            pr,
+            repo,
+            base_head,
+            blocker,
+            gate,
+        } => {
+            let args = kept::KeepArgs {
+                pr,
+                repo,
+                base_head,
+                blocker,
+                gate,
+            };
+            kept::keep_command(args, cwd, state_dir, stdout)
+        }
+        ClaimCommand::Kept { pr, repo } => {
+            let github: (crate::claim_fence::Read<'_>, crate::claim_fence::Write<'_>) =
+                (&kept::read_github, &kept::write_comment);
+            kept::kept_command(pr, repo.as_deref(), state_dir, github, stdout)
+        }
+        ClaimCommand::Retry => kept::retry_command(state_dir, stdout),
+        ClaimCommand::Drop { pr, repo } => {
+            let repo = repo_or_origin(cwd, repo)?;
+            kept::drop_command(pr, &repo, state_dir, &kept::write_comment, stdout)
+        }
+        ClaimCommand::Resume { pr, repo } => kept::resume_command(pr, repo, cwd, state_dir, stdout),
         ClaimCommand::Release { pr, repo } => release_command(cwd, stdout, pr, repo),
         ClaimCommand::Take {
             from,
@@ -140,6 +201,35 @@ fn post_command<W: Write>(
     Ok(ExitCode::SUCCESS)
 }
 
+fn pending_line(
+    owner: &str,
+    head: &str,
+    reason: &str,
+    gate: &str,
+    until: &str,
+    now: chrono::DateTime<Utc>,
+) -> Result<String, CliFailure> {
+    if head.len() != 40 || !head.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(CliFailure::new(2, "pending head must be a 40-hex SHA"));
+    }
+    if gate.trim().is_empty() || gate.contains(['\n', '\r']) {
+        return Err(CliFailure::new(2, "--gate must be a non-empty single line"));
+    }
+    if !crate::claim_fence::claim_owner_ok(owner) {
+        return Err(CliFailure::new(
+            2,
+            "SHIPYARD_CLAIM_OWNER is not a valid claim owner",
+        ));
+    }
+    let until = parse_until(until, now)
+        .map_err(|error| CliFailure::new(2, format!("pending claim refused: {error}")))?;
+    Ok(format!(
+        "pending-head: {owner} {head} until {} reason={reason} gate={}",
+        crate::claim_fence::claim_time(until),
+        gate.trim()
+    ))
+}
+
 /// `shipyard claim release`: release the claim this worktree recorded.
 fn release_command<W: Write>(
     cwd: &Path,
@@ -184,8 +274,8 @@ fn release_command<W: Write>(
 /// The fence before `shipyard pr`/ship pushes `branch`: a refusal is a
 /// failure; anything else is reported on stderr and the push goes ahead.
 /// `gh_override` is the command's own `--gh-command`, when given. Returns the
-/// environment to hand the push, so the repository's pre-push hook skips the
-/// head this already checked.
+/// environment to hand the push. The hook always reads claims again: the local
+/// commit cannot prove that remote ownership stayed unchanged.
 pub(super) fn fence_before_push(
     cwd: &Path,
     branch: &str,
@@ -275,9 +365,7 @@ fn fence_before_push_with(
             if let Some(message) = other.message() {
                 eprintln!("{message}");
             }
-            Ok(head_sha(cwd)
-                .map(|sha| vec![(OsString::from(DONE_ENV), OsString::from(sha))])
-                .unwrap_or_default())
+            Ok(Vec::new())
         }
     }
 }
@@ -297,16 +385,6 @@ fn fence_env() -> FenceEnv {
         ..env
     };
     env
-}
-
-fn head_sha(cwd: &Path) -> Option<String> {
-    let output = crate::supervised::git_supervised()
-        .args(["rev-parse", "HEAD"])
-        .current_dir(cwd)
-        .output()
-        .ok()?;
-    let sha = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    (output.status.success() && (sha.len() == 40 || sha.len() == 64)).then_some(sha)
 }
 
 fn run_fence(

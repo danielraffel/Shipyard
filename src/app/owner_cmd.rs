@@ -187,12 +187,19 @@ pub(super) fn register_after_push(
 ) -> String {
     let relay = match machine_relay_config(runtime_paths) {
         Ok(relay) => relay,
-        Err(error) => return format!("⚠︎ Owner not registered: {}", error.message),
+        Err(error) => {
+            return save_local_owner_without_relay(runtime_paths, repo, number, &error.message);
+        }
     };
-    // Opt-in per host: a machine without `[relay]` writes no hostnames or
-    // session ids into pull-request bodies.
+    // A machine without [relay] cannot publish a body marker, but it still
+    // records managed ownership locally for claim fencing and recovery.
     if !relay.configured || !relay.enabled {
-        return format!("▸ Owner of {repo}#{number} not registered (no [relay] on this host)");
+        return save_local_owner_without_relay(
+            runtime_paths,
+            repo,
+            number,
+            "no [relay] on this host",
+        );
     }
     let identity = this_session(&relay);
     let actions = gh_for(cwd, config, repo);
@@ -213,6 +220,24 @@ pub(super) fn register_after_push(
             owner_registry::register(&gh, &runtime_paths.state_dir, &pr, record).line()
         }
         Err(error) => format!("⚠︎ Owner of {repo}#{number} not registered: {error}"),
+    }
+}
+
+fn save_local_owner_without_relay(
+    runtime_paths: &RuntimePaths,
+    repo: &str,
+    number: u64,
+    reason: &str,
+) -> String {
+    let host = owner_registry::resolve_host_name(None, &|name| std::env::var(name).ok());
+    let identity = SessionIdentity::from_env(host, &|name| std::env::var(name).ok());
+    let record = identity.record(repo, number, Source::Ship, Utc::now());
+    match owner_registry::save(&runtime_paths.state_dir, &record) {
+        Ok(path) => format!(
+            "▸ Owner of {repo}#{number} stored locally at {} ({reason}; no body marker)",
+            path.display()
+        ),
+        Err(error) => format!("⚠︎ Owner not registered: {reason}; local store failed: {error}"),
     }
 }
 
@@ -763,8 +788,27 @@ pub(super) fn who_contact_command<W: Write>(
 mod tests {
     use chrono::TimeZone;
     use serde_json::json;
+    use tempfile::TempDir;
 
     use super::*;
+
+    fn test_runtime_paths(temp: &TempDir) -> RuntimePaths {
+        RuntimePaths::current_with_overrides(
+            RuntimeMode::Shipyard,
+            Some(temp.path().join("global")),
+            Some(temp.path().join("state")),
+        )
+    }
+
+    fn test_config(temp: &TempDir) -> LoadedConfig {
+        LoadedConfig::load(
+            Some(temp.path().join("unused-global")),
+            None,
+            None,
+            crate::config::LocalOverlaySource::None,
+        )
+        .expect("test config")
+    }
 
     fn record(session: Option<&str>, surface: Option<&str>) -> OwnerRecord {
         OwnerRecord {
@@ -888,6 +932,66 @@ mod tests {
         assert!(!registration_enabled(
             &|name| (name == REGISTER_ENV).then(|| "0".to_owned())
         ));
+    }
+
+    #[test]
+    fn register_after_push_saves_a_local_owner_without_relay() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let paths = test_runtime_paths(&temp);
+        let line = register_after_push(
+            temp.path(),
+            &test_config(&temp),
+            &paths,
+            "danielraffel/Shipyard",
+            2501,
+        );
+
+        assert!(line.contains("stored locally"), "{line}");
+        assert!(line.contains("no [relay] on this host"), "{line}");
+        let record = owner_registry::load(&paths.state_dir, "danielraffel/Shipyard", 2501)
+            .expect("local owner record");
+        assert_eq!(record.source, Source::Ship);
+        assert_eq!(record.repo, "danielraffel/Shipyard");
+        assert_eq!(record.pr, 2501);
+    }
+
+    #[test]
+    fn register_after_push_saves_a_local_owner_when_relay_config_is_unreadable() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let paths = test_runtime_paths(&temp);
+        std::fs::create_dir_all(&paths.global_dir).expect("global dir");
+        std::fs::write(paths.global_dir.join("config.toml"), "[relay\n").expect("malformed config");
+
+        let line = register_after_push(
+            temp.path(),
+            &test_config(&temp),
+            &paths,
+            "danielraffel/Shipyard",
+            2501,
+        );
+
+        assert!(line.contains("stored locally"), "{line}");
+        assert!(line.contains("config error:"), "{line}");
+        assert!(owner_registry::load(&paths.state_dir, "danielraffel/Shipyard", 2501).is_some());
+    }
+
+    #[test]
+    fn register_after_push_reports_a_local_store_failure() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let paths = test_runtime_paths(&temp);
+        std::fs::write(&paths.state_dir, "state is a file").expect("state file");
+        let line = register_after_push(
+            temp.path(),
+            &test_config(&temp),
+            &paths,
+            "danielraffel/Shipyard",
+            2501,
+        );
+
+        assert!(line.contains("local store failed"), "{line}");
+        assert!(line.contains("no [relay] on this host"), "{line}");
+        assert!(paths.state_dir.is_file());
+        assert!(owner_registry::load(&paths.state_dir, "danielraffel/Shipyard", 2501).is_none());
     }
 
     #[test]

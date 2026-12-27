@@ -774,7 +774,12 @@ fn write_queue_human<W: Write>(
                 priority_name(job.priority),
                 job.scheduler_defer_reason
                     .as_deref()
-                    .map_or_else(String::new, |reason| format!(" ({reason})"))
+                    .map_or_else(String::new, |reason| {
+                        let next = job.scheduler_defer_until.map_or_else(String::new, |until| {
+                            format!("; next try at {}", until.format("%Y-%m-%dT%H:%M:%SZ"))
+                        });
+                        format!(" ({reason}{next})")
+                    })
             )
             .map_err(|error| CliFailure::new(1, error.to_string()))?;
         }

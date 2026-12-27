@@ -80,6 +80,8 @@ pub mod deferred_tier;
 /// Durable identity for native auto-merge ships whose validation is delegated
 /// to the repository's required checks.
 pub mod delegated_validation;
+/// The per-run commit-status marker of a cancel made on purpose.
+pub mod deliberate_cancel;
 /// Typed dependency-channel policy and immutable consumer locks.
 pub mod dependency;
 /// Bounded CI failure diagnosis (`shipyard diagnose`): failing step, tests,
@@ -108,6 +110,8 @@ pub mod fleet_epoch;
 pub mod fleet_service;
 /// Typed slot assertions: is a free macOS VM slot being withheld, and why?
 pub mod fleet_slot;
+/// Durable PR flow monitor driven by steward reports.
+pub(crate) mod flow_monitor;
 /// Read-only gate-minutes-per-merged-PR, batch fullness and receipt reuse.
 pub mod gate_cost;
 /// Repo-local gate script resolution for `shipyard pr`.
@@ -153,6 +157,8 @@ pub mod inspect;
 pub mod job;
 /// Bounded, cached reads of GitHub Actions job logs.
 pub mod job_logs;
+/// Committed repairs that wait on this host for a push.
+pub(crate) mod kept_repair;
 pub mod landability;
 /// Reporting how work actually merges in a repository.
 pub mod landing;
@@ -275,6 +281,8 @@ pub mod release_canary;
 /// The Developer ID identity every Shipyard release binary carries on macOS.
 pub mod release_identity;
 pub(crate) mod repair_check;
+/// Per-repository policy profiles loaded from `.shipyard/config.toml`.
+pub mod repo_profile;
 /// Canonical identity of a watched repository after a rename or transfer.
 pub mod repo_slug;
 /// Read and write one GitHub Actions repository variable.
@@ -348,8 +356,12 @@ pub mod warm_pool;
 pub mod watch;
 /// GitHub webhook signature validation and event decoding.
 pub mod webhook;
+/// What a signed webhook delivery is allowed to do.
+#[cfg(unix)]
+pub(crate) mod webhook_intake;
 /// Lease decision core for PR work claims and final push preconditions.
 pub(crate) mod work_claim;
+pub(crate) mod work_item_supervisor;
 
 pub mod webhook_prune;
 pub mod webhook_reconcile;

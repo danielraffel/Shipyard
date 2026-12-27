@@ -92,6 +92,42 @@ class Stamp(unittest.TestCase):
         self.assertRegex(lines[0], r"^<!-- session: [^/\s]+/sess-A -->$")
         self.assertEqual(lines[-1], "repair-claim-taken: lane-b from lane-a reason=idle")
 
+    def test_a_claim_nobody_can_read_is_refused(self) -> None:
+        for line in (
+            "repair-claim: 60 min for findings 1 and 2",
+            "repair-claim: lane-a",
+            "repair-claim: lane-a until soon",
+            "repair-claim: lane-a until 60m",
+            "repair-claim: lane-a until 2026-13-24T18:00Z",
+            "repair-claim: lane-a until 2026-12-24T18:00+99:99",
+            "Repair-Claim: lane-a until 2026-12-24T18:00Z",
+            "**repair-claim:** lane-a until 2026-12-24T18:00Z",
+        ):
+            with self.subTest(line=line):
+                with self.assertRaisesRegex(ValueError, "nobody can read this claim"):
+                    stamp.rewrite(["pr", "comment", "5", "--body", f"Taking it.\n{line}\n"])
+                with self.assertRaisesRegex(ValueError, "nobody can read this claim"):
+                    stamp.rewrite(["api", "repos/o/r/issues/5/comments", "-f", f"body={line}"])
+
+    def test_a_claim_the_fence_reads_is_posted(self) -> None:
+        for line in (
+            "repair-claim: lane-a until 2026-12-24T18:00Z",
+            "  repair-claim: lane-a/tag (two findings) until 2026-12-24 18:00:30 UTC.",
+            "repair-claim: lane-a until 2026-12-24T18:00:00.5+02:00 for findings 1 and 2",
+            "I will post repair-claim: later",
+            "`repair-claim: 60 min` was not read.",
+            "```\nrepair-claim: 60 min\n```",
+            "repair-claim-released: lane-a",
+        ):
+            with self.subTest(line=line):
+                out = stamp.rewrite(["pr", "comment", "5", "--body", line])
+                self.assertIn(line, out[-1])
+
+    def test_the_claim_grammar_is_the_fences(self) -> None:
+        source = (SCRIPT.parent.parent / "src/work_claim.rs").read_text(encoding="utf-8")
+        fence = "".join(re.findall(r'^ +r"(.*)",$', source.split("fn claim_acts")[1], re.M)[1:3])
+        self.assertEqual(stamp._CLAIM.pattern, r"^[ \t]*" + fence)
+
     def test_a_take_mention_inside_a_line_is_not_stamped(self) -> None:
         self.assertIsNone(stamp.stamped("I will post repair-claim-taken: later"))
 

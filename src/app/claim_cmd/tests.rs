@@ -53,7 +53,7 @@ fn ghapp_reads_what_ghread_does_not_serve() {
 
 #[test]
 #[cfg(unix)]
-fn shipyard_pr_hands_its_push_the_head_it_checked() {
+fn shipyard_pr_never_caches_claim_checks_for_the_push_hook() {
     let temp = tempfile::tempdir().expect("tempdir");
     let repo = temp.path().join("repo");
     std::fs::create_dir_all(&repo).expect("repo");
@@ -79,16 +79,10 @@ fn shipyard_pr_hands_its_push_the_head_it_checked() {
     TEST_FENCE_ON.with(|on| on.set(true));
     let env = fence_before_push(&repo, "main", Some(&gh)).expect("allowed");
     TEST_FENCE_ON.with(|on| on.set(false));
-    let head = head_sha(&repo).expect("head");
-    assert_eq!(
-        env,
-        vec![(OsString::from(DONE_ENV), OsString::from(head.clone()))]
+    assert!(
+        env.is_empty(),
+        "a local head cannot prove remote claims stayed unchanged"
     );
-    let stdin = format!(
-        "refs/heads/main {head} refs/heads/main {}\n",
-        "0".repeat(40)
-    );
-    assert!(already_checked(&stdin, Some(&head)));
     assert!(
         fence_before_push(&repo, "main", Some(&gh))
             .expect("off")

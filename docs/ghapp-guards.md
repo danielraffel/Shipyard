@@ -71,6 +71,10 @@ A diverged PR may still close when a merged PR on the same base names it on a
 `Supersedes` or `Replaces` line of its body, its merge commit is reachable from
 the live base, and at every path the PR head changes its tree has the same blob as the PR head (absent where the head deleted it), and a refusal names the first path that differs; any gap in
 that proof, or an unreadable response, refuses.
+A pull request labelled `superseded` may also close into an open, same-repository
+successor that a `superseded by #N` comment names, holds its head and is
+approved at its own exact head
+([superseded-close.md](superseded-close.md#closing-into-an-approved-open-successor-shipped-guard-only)).
 
 ## Install the plain `gh` wrapper
 
@@ -1458,6 +1462,7 @@ Per-host switches, all in the guards directory:
 | signer rule for App approvals | off | a `reviewer-signers.json` file | remove the file |
 | session allowlist for App approvals | off (warns) | a `sessions` list in `reviewer-signers.json` (with a `session_hosts` map, or nothing is admitted) | remove the key |
 | rebase carry | off | a `rebase-carry` file, or `SHIPYARD_REBASE_CARRY=1` | remove the file; `SHIPYARD_REBASE_CARRY=0` forces it off |
+| merge carry | on by default | `[auto_merge] merge_carry = true` on the protected base branch | set `[auto_merge] merge_carry = false` |
 | HOLD dequeues or disarms | off | a `hold-disarms` file, or `SHIPYARD_HOLD_DISARMS=1` | remove the file; `SHIPYARD_HOLD_DISARMS=0` forces it off |
 
 Turn the off-by-default switches on one host at a time.

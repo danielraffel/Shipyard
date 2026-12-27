@@ -223,6 +223,19 @@ pub(super) enum Command {
         #[command(subcommand)]
         command: ReleaseBotCommand,
     },
+    /// Supervise durable agent work items.
+    #[command(name = "supervise")]
+    WorkSupervise {
+        /// Supervision subcommand.
+        #[command(subcommand)]
+        command: WorkSuperviseCommand,
+    },
+    /// Capture and update owner-request work items.
+    Work {
+        /// Work-item subcommand.
+        #[command(subcommand)]
+        command: WorkCommand,
+    },
     /// Show queue, active runs, and recent results.
     Status,
     /// Show last-good-SHA evidence per target.
@@ -372,6 +385,11 @@ pub(super) enum Command {
         /// Reuse subcommand.
         #[command(subcommand)]
         command: Box<ReuseCommand>,
+    },
+    /// Check whether the exact merge-group tree already has a valid CI receipt.
+    Receipt {
+        #[command(subcommand)]
+        command: ReceiptCommand,
     },
     /// Explain a shadow test action key.
     #[command(name = "test")]
@@ -731,6 +749,18 @@ pub(super) enum Command {
         #[command(subcommand)]
         command: OwnerCommand,
     },
+    /// Register a dependency and return its wait ID.
+    WaitFor(WaitForArgs),
+    /// List open dependency waits and their age.
+    Waits {
+        #[arg(long)]
+        surface: Option<String>,
+    },
+    /// Register an agent goal for stall detection.
+    Agent {
+        #[command(subcommand)]
+        command: AgentCommand,
+    },
     /// Deliver pull-request events (merged, closed, ejected, verdict,
     /// required red/green, conflicts after the base moved, repair claims,
     /// stacked base merged) to the session that owns each pull request.
@@ -817,10 +847,49 @@ pub(super) enum Command {
         #[arg(long)]
         push: bool,
     },
-    /// Place a structured hold that the merge steward lifts by itself.
+    /// Cancel workflow runs of a pull request's head on purpose.
     ///
-    /// Adds the `shipyard:hold` label (unless it is already on) and posts one
-    /// marker comment:
+    /// Nothing re-runs them, counts them red or repairs the pull request for
+    /// them until `--lift` ends it or the head changes.
+    /// Without `--run` it takes every run of the head that waits for a runner.
+    /// A run with a job in progress is refused. See docs/deliberate-cancel.md.
+    #[command(name = "cancel-runs")]
+    CancelRuns {
+        /// The pull request, as OWNER/REPO#NUMBER.
+        #[arg(value_name = "OWNER/REPO#N")]
+        target: String,
+        /// A workflow run of the current head; repeat for several.
+        #[arg(long = "run", value_name = "RUN_ID")]
+        runs: Vec<u64>,
+        /// Why (no `"` or line breaks). About 40 characters are kept.
+        #[arg(long, required_unless_present = "lift", conflicts_with = "lift")]
+        reason: Option<String>,
+        /// Who cancels: up to 40 letters, digits or `._-/@`. Defaults to
+        /// `$SHIPYARD_CLAIM_OWNER`, else `<user>@<host>`.
+        #[arg(long, value_name = "ID", conflicts_with = "lift")]
+        owner: Option<String>,
+        /// Hours to record in the marker, at most 72. Use `--lift` to end the cancel.
+        #[arg(long = "for", value_name = "HOURS", default_value_t = crate::deliberate_cancel::DEFAULT_HOURS)]
+        hours: u32,
+        /// Allow a named run with a job in progress.
+        #[arg(long, requires = "runs", conflicts_with = "lift")]
+        allow_started: bool,
+        /// Lift the marker and rerun a matching cancelled attempt.
+        #[arg(long)]
+        lift: bool,
+        /// Print what would be done; write nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Stop a pull request landing, with a hold the merge steward lifts.
+    ///
+    /// Adds the `shipyard:hold` label (unless it is already on), turns off
+    /// auto-merge, removes the pull request from the merge queue and confirms
+    /// it: GitHub must show a new queue removal that is not a merge, with the
+    /// pull request open and out of the queue. Exits nonzero with "NOT
+    /// stopped" when it cannot confirm that. Converting a queued pull request
+    /// to a draft does not remove it from the queue; this does. Then posts
+    /// one marker comment:
     ///
     ///   shipyard-hold: until=<cond> reason="<text>" placer=<id>
     ///
@@ -828,9 +897,11 @@ pub(super) enum Command {
     /// request merges into its default branch; `superseded-by:<owner/repo>#<n>`
     /// reports this pull request superseded once that one merges (report
     /// only: closing waits on the superseded-close policy);
+    /// `closed:<owner/repo>#<n>` lifts it once that issue is closed, for work
+    /// that has no pull request yet;
     /// `head-changed[:<sha>]` lifts it once the head is no longer <sha> (the
     /// live head when no SHA is given; a SHA that is not the live head is
-    /// refused). A closed target never counts, only a merged one.
+    /// refused). A pull request closed without merging never counts.
     ///
     /// The steward reads the marker on every pass. Under `[auto_merge]
     /// structured_holds = "shadow"` (the default) it only reports
@@ -843,7 +914,8 @@ pub(super) enum Command {
         #[arg(value_name = "OWNER/REPO#N")]
         target: String,
         /// What lifts the hold: `merged:<owner/repo>#<n>`,
-        /// `superseded-by:<owner/repo>#<n>` or `head-changed[:<sha>]`.
+        /// `superseded-by:<owner/repo>#<n>`, `closed:<owner/repo>#<n>` (an
+        /// issue) or `head-changed[:<sha>]`.
         #[arg(long, value_name = "COND")]
         until: String,
         /// Why the hold is placed (no `"` or line breaks, at most 300
@@ -1220,6 +1292,12 @@ pub(super) enum Command {
         /// are skipped) onto the current branch. Repeatable; all-or-nothing.
         #[arg(long = "fold", value_name = "BRANCH")]
         fold: Vec<String>,
+        /// Open the pull request with this body instead of one composed from
+        /// the branch's commits. `@path` reads it from a file. Only the
+        /// provenance block is still added. A pull request that is already
+        /// open keeps its body.
+        #[arg(long = "body", value_name = "TEXT|@FILE")]
+        body: Option<String>,
         /// Add this text to the pull request body once, after the
         /// attribution line and before the provenance block. `@path` reads
         /// the text from a file. Re-running with the same text changes nothing.
@@ -1394,6 +1472,44 @@ pub(super) enum Command {
 }
 
 #[derive(Debug, Subcommand)]
+pub(super) enum ReceiptCommand {
+    /// Look up a completed, unexpired receipt. Exit 0 to skip the suite,
+    /// exit 1 to run it, and exit 2 on lookup or policy errors.
+    Check(ReceiptCheckArgs),
+}
+
+#[derive(Debug, Args)]
+pub(super) struct ReceiptCheckArgs {
+    /// Exact tree SHA of the merge-group commit.
+    #[arg(long)]
+    pub(super) tree: String,
+    /// Required check name to reuse.
+    #[arg(long)]
+    pub(super) check: String,
+    /// Protected base branch whose policy is authoritative.
+    #[arg(long, default_value = "main")]
+    pub(super) base: String,
+    /// Base-owned receipt policy path.
+    #[arg(long, default_value = ".shipyard/receipt-policy.toml")]
+    pub(super) policy: String,
+    /// Repository slug. Defaults to the checkout's configured repository.
+    #[arg(long)]
+    pub(super) repo: Option<String>,
+    /// SHA-256 of the suite definition selected by the base policy.
+    #[arg(long)]
+    pub(super) suite_definition_sha256: String,
+    /// Digest of the runner image and compiler/toolchain closure.
+    #[arg(long)]
+    pub(super) toolchain_digest: String,
+    /// Runner architecture, such as `arm64`.
+    #[arg(long)]
+    pub(super) arch: String,
+    /// Allowlisted environment input, repeated as NAME=VALUE.
+    #[arg(long = "env")]
+    pub(super) env: Vec<String>,
+}
+
+#[derive(Debug, Subcommand)]
 pub(super) enum HostSignalsCommand {
     /// Install the launchd watcher for macOS diagnostic reports.
     Install,
@@ -1410,6 +1526,8 @@ pub(super) enum HostSignalsCommand {
 
 #[derive(Debug, Subcommand)]
 pub(super) enum FlowCommand {
+    /// Show the durable PR flow monitor table.
+    Status,
     /// Report ownerless, reopened, and regressed alerts.
     Owners {
         /// Append-only alert JSONL log.
@@ -1939,6 +2057,29 @@ pub(crate) enum GateCommand {
         #[arg(long, default_value = "origin/main")]
         base: String,
     },
+    /// Add a committed head to the durable gate queue.
+    Submit {
+        #[arg(long)]
+        repo: String,
+        #[arg(long)]
+        gate: String,
+        #[arg(long, value_enum, default_value_t = super::gate_queue::Priority::New)]
+        priority: super::gate_queue::Priority,
+        #[arg(long)]
+        notify: Option<String>,
+        #[arg(long)]
+        result_file: Option<PathBuf>,
+    },
+    /// Show one ticket.
+    Status { ticket: String },
+    /// Wait for a ticket result.
+    Wait {
+        ticket: String,
+        #[arg(long, default_value_t = 1800)]
+        timeout: u64,
+    },
+    /// Cancel a queued ticket.
+    Cancel { ticket: String },
 }
 
 #[derive(Debug, Subcommand)]
@@ -2863,6 +3004,68 @@ pub(crate) struct PrWatchDigestArgs {
 }
 
 #[derive(Debug, Subcommand)]
+pub(crate) enum WorkSuperviseCommand {
+    /// Read-only list of durable work items and their next actions.
+    Status,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum WorkCommand {
+    /// Retain a committed lane result for host gates and publication.
+    SubmitLane {
+        /// Directory containing lane-result.json and its repo clone.
+        #[arg(long)]
+        lane: PathBuf,
+    },
+    /// Add an owner request to the durable supervisor store.
+    Add {
+        /// Stable work-item identifier.
+        id: String,
+        /// Owner who made the request.
+        #[arg(long)]
+        requester: String,
+        /// Repository associated with the request.
+        #[arg(long)]
+        repo: String,
+        /// Acceptance condition for completion.
+        #[arg(long)]
+        acceptance: String,
+        /// Next action for the live owner.
+        #[arg(long)]
+        next_action: String,
+        /// RFC3339 deadline.
+        #[arg(long, value_parser = parse_work_deadline)]
+        deadline: chrono::DateTime<chrono::Utc>,
+    },
+    /// List all durable owner requests.
+    List,
+    /// Claim an owner request for a live lane or agent.
+    Claim {
+        /// Stable work-item identifier.
+        id: String,
+        /// Live owner identity.
+        #[arg(long)]
+        owner: String,
+    },
+    /// Mark an owned request complete.
+    Done {
+        /// Stable work-item identifier.
+        id: String,
+        /// Live owner identity.
+        #[arg(long)]
+        owner: String,
+    },
+    /// Flag open requests that have been ownerless for thirty minutes.
+    Check,
+}
+
+fn parse_work_deadline(value: &str) -> Result<chrono::DateTime<chrono::Utc>, String> {
+    chrono::DateTime::parse_from_rfc3339(value)
+        .map(|value| value.with_timezone(&chrono::Utc))
+        .map_err(|error| format!("invalid RFC3339 deadline: {error}"))
+}
+
+#[derive(Debug, Subcommand)]
 pub(crate) enum MetricsImportCommand {
     /// Import tartci runtime export JSON/JSONL.
     Tartci(MetricsImportTartciArgs),
@@ -3519,6 +3722,32 @@ pub(super) enum RunnerCommand {
         #[arg(long)]
         repo: Vec<String>,
     },
+    GateAdmit {
+        #[arg(long)]
+        repo: String,
+        #[arg(long)]
+        lane: String,
+        #[arg(long)]
+        owner_pid: Option<u32>,
+        #[arg(long)]
+        avoid: Vec<String>,
+        #[arg(long)]
+        touches_compiled: bool,
+    },
+    GateRelease {
+        #[arg(long)]
+        slot: String,
+    },
+    GateClassify {
+        #[arg(long)]
+        log: PathBuf,
+        #[arg(long)]
+        host: String,
+        #[arg(long)]
+        host_load: Option<f64>,
+        #[arg(long)]
+        max_load: Option<f64>,
+    },
     /// Report VM-slot-aware free macOS capacity across `[host_class.*]` hosts
     /// (`Σ max(0, cap − running macOS Tart VMs)`). Exit 1 if any host is unreadable.
     Capacity,
@@ -4073,6 +4302,45 @@ pub(super) enum DaemonLauncherCommand {
     Uninstall,
 }
 
+#[derive(Debug, clap::Args)]
+#[command(group(clap::ArgGroup::new("wait-target").required(true)))]
+pub(super) struct WaitForArgs {
+    #[arg(long, group = "wait-target", value_name = "OWNER/REPO#NUMBER")]
+    pub pr: Option<String>,
+    #[arg(long, group = "wait-target", value_name = "OWNER/REPO#NUMBER")]
+    pub issue: Option<String>,
+    #[arg(long, group = "wait-target", value_name = "OWNER/REPO@TAG")]
+    pub release: Option<String>,
+    /// Every check on this full head SHA of the pull request finished.
+    #[arg(long, group = "wait-target", value_name = "OWNER/REPO#NUMBER@SHA")]
+    pub checks: Option<String>,
+    /// This workflow run finished, whatever its conclusion.
+    #[arg(long, group = "wait-target", value_name = "OWNER/REPO@RUN_ID")]
+    pub run: Option<String>,
+    #[arg(long, value_enum)]
+    pub state: Option<crate::relay::waits::PrState>,
+    #[arg(long, value_name = "TEXT")]
+    pub resume: String,
+    #[arg(long, value_name = "SURFACE")]
+    pub notify: String,
+    #[arg(long, default_value_t = 24, value_parser = clap::value_parser!(u32).range(1..))]
+    pub budget_hours: u32,
+}
+
+#[derive(Debug, clap::Subcommand)]
+pub(super) enum AgentCommand {
+    /// Watch this cmux surface for an unresolved blocker.
+    Register {
+        #[arg(long)]
+        surface: String,
+        #[arg(long)]
+        goal: String,
+        /// Fleet host that owns the surface. Defaults to the local relay host.
+        #[arg(long)]
+        host: Option<String>,
+    },
+}
+
 #[derive(Debug, Subcommand)]
 pub(super) enum OwnerCommand {
     /// Register this session as the owner of a pull request (default: the
@@ -4146,6 +4414,84 @@ pub(super) enum ClaimCommand {
         /// from now (`90m`, `2h`, `1h30m`), at most 24h.
         #[arg(long)]
         until: String,
+    },
+    /// Publish a committed repair head as owned work while it waits for a gate.
+    Pending {
+        /// The pull request.
+        #[arg(long)]
+        pr: u64,
+        /// Exact OWNER/REPO. Defaults to the `origin` remote.
+        #[arg(long, value_name = "OWNER/REPO")]
+        repo: Option<String>,
+        /// The committed repair head.
+        #[arg(long, value_name = "SHA")]
+        head: String,
+        /// Why the head cannot be pushed yet.
+        #[arg(long, value_parser = ["needs-host", "needs-receipt"])]
+        reason: String,
+        /// Gate or capacity still required.
+        #[arg(long)]
+        gate: String,
+        /// When the pending ownership ends.
+        #[arg(long)]
+        until: String,
+    },
+    /// Keep this worktree's committed repair on this host when it cannot be
+    /// pushed: store the commit durably, then announce it on the pull request.
+    /// `shipyard claim retry` pushes it once every check can be read, or a
+    /// repair lane picks it up with `shipyard claim resume`.
+    Keep {
+        /// The pull request.
+        #[arg(long)]
+        pr: u64,
+        /// Exact OWNER/REPO. Defaults to the `origin` remote.
+        #[arg(long, value_name = "OWNER/REPO")]
+        repo: Option<String>,
+        /// The pull request head the repair started from.
+        #[arg(long, value_name = "SHA")]
+        base_head: String,
+        /// What stopped the push. `push-check` says every gate and the review
+        /// receipt passed at this commit and only a check before the push
+        /// could not be read; only such a commit is pushed by `retry`.
+        #[arg(long, value_parser = ["push-check", "needs-receipt", "needs-host"])]
+        blocker: String,
+        /// The gate still missing, or for `push-check` the evidence that all
+        /// passed.
+        #[arg(long)]
+        gate: String,
+    },
+    /// List kept repairs as JSON. Exits 0 when one is kept, 1 when none is and
+    /// 2 when a record cannot be read, so escalation can check it first. Ends
+    /// the record of a commit the pull request already contains.
+    Kept {
+        /// Only this pull request.
+        #[arg(long)]
+        pr: Option<u64>,
+        /// Only this repository.
+        #[arg(long, value_name = "OWNER/REPO")]
+        repo: Option<String>,
+    },
+    /// Bring the commit kept for a pull request into this worktree.
+    Resume {
+        /// The pull request.
+        #[arg(long)]
+        pr: u64,
+        /// Exact OWNER/REPO. Defaults to the `origin` remote.
+        #[arg(long, value_name = "OWNER/REPO")]
+        repo: Option<String>,
+    },
+    /// Try every kept repair that is due. Pushes only a tested commit, as a
+    /// plain fast-forward of the head it was made from, and keeps the rest.
+    Retry,
+    /// Stop keeping a pull request's commits: post the release of
+    /// `repair-lane/kept` and delete the bundles.
+    Drop {
+        /// The pull request.
+        #[arg(long)]
+        pr: u64,
+        /// Exact OWNER/REPO. Defaults to the `origin` remote.
+        #[arg(long, value_name = "OWNER/REPO")]
+        repo: Option<String>,
     },
     /// Release the claim this worktree posted: post `repair-claim-released:
     /// <owner>` and remove the worktree's record.
@@ -4408,8 +4754,7 @@ pub(super) enum BranchCommand {
 
 #[derive(Debug, Subcommand)]
 pub(super) enum GovernanceCommand {
-    /// Print the read-only Design A onboarding plan for one repository.
-    /// `--apply` is not implemented yet and refuses.
+    /// Plan governance onboarding for one repository.
     Onboard {
         /// Repository to onboard.
         #[arg(long = "repo", value_name = "OWNER/NAME")]
@@ -4437,7 +4782,7 @@ pub(super) enum GovernanceCommand {
         /// gh-compatible CLI used for the reads (for example ghapp or ghread).
         #[arg(long = "gh-binary", value_name = "PATH")]
         gh_binary: Option<PathBuf>,
-        /// Not implemented yet: refuses before any read or write.
+        /// Apply through an explicitly named step, up to merged.
         #[arg(long)]
         apply: bool,
     },
@@ -5140,6 +5485,31 @@ mod tests {
     };
 
     #[test]
+    fn work_submit_lane_accepts_an_explicit_directory() {
+        assert!(
+            Cli::try_parse_from([
+                "shipyard",
+                "work",
+                "submit-lane",
+                "--lane",
+                "/tmp/example-lane",
+            ])
+            .is_ok()
+        );
+        assert!(Cli::try_parse_from(["shipyard", "work", "submit-lane"]).is_err());
+    }
+
+    #[test]
+    fn gate_admission_cli_parses_named_options() {
+        for args in [
+            "shipyard runner gate-admit --repo o/r --lane repair --owner-pid 42 --avoid m1 --touches-compiled",
+            "shipyard runner gate-classify --log gate.log --host m3 --host-load 8 --max-load 4",
+        ] {
+            Cli::try_parse_from(args.split_ascii_whitespace()).expect(args);
+        }
+    }
+
+    #[test]
     fn parse_from_fits_a_default_test_worker_stack() {
         // An explicit 2 MiB thread is what a test worker gets when
         // RUST_MIN_STACK is unset, whatever this process's environment says.
@@ -5161,6 +5531,28 @@ mod tests {
         };
         assert_eq!((pr, push, repo.as_deref()), (12, false, Some("o/r")));
         assert!(Cli::try_parse_from(["shipyard", "apply-derived"]).is_err());
+    }
+
+    #[test]
+    fn cancel_runs_takes_a_reason_or_a_lift() {
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from([&["shipyard", "cancel-runs", "o/r#7"], args].concat())
+        };
+        let Command::CancelRuns { runs, hours, .. } =
+            parse(&["--run", "1", "--run", "2", "--reason", "x"])
+                .expect("cancel parses")
+                .command
+        else {
+            panic!("not cancel-runs");
+        };
+        assert_eq!((runs, hours), (vec![1, 2], 6));
+        assert!(parse(&["--lift", "--run", "1"]).is_ok());
+        assert!(parse(&[]).is_err());
+        assert!(parse(&["--lift", "--reason", "x"]).is_err());
+        assert!(parse(&["--lift", "--allow-started"]).is_err());
+        assert!(parse(&["--reason", "x", "--allow-started"]).is_err());
+        let help = parse(&["--help"]).expect_err("display help").to_string();
+        assert!(help.contains("Hours to record in the marker"), "{help}");
     }
 
     #[test]
@@ -5802,6 +6194,24 @@ mod tests {
         assert!(!help.contains("never holds other pull requests"), "{help}");
         assert!(help.contains("repair-lane marker only"), "{help}");
         assert!(help.contains("like any other open pull request"), "{help}");
+    }
+
+    #[test]
+    fn body_is_accepted_by_pr_next_to_body_append() {
+        let pr = Cli::try_parse_from([
+            "shipyard",
+            "pr",
+            "--body",
+            "@PR-BODY.md",
+            "--body-append",
+            "Proxy: 3 of 9",
+        ])
+        .expect("pr parses");
+        assert!(matches!(
+            pr.command,
+            Command::Pr { body: Some(ref body), body_append: Some(ref text), .. }
+                if body == "@PR-BODY.md" && text == "Proxy: 3 of 9"
+        ));
     }
 
     #[test]

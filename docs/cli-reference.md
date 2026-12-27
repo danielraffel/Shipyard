@@ -94,8 +94,14 @@ shipyard apply-derived --pr 123              # dry run in a clean checkout at th
 shipyard apply-derived --pr 123 --push       # write, commit "chore: apply CI's expected derived files from run <id>", push
                                              # config: base branch [derived_files] paths / artifacts / drift_tests / carry_trailers
 
+# Cancel a head's workflow runs on purpose, so that nothing re-runs them (see docs/deliberate-cancel.md)
+shipyard cancel-runs OWNER/REPO#N --reason "the release needs a Mac"   # every run that waits for a runner; --run ID for one
+shipyard cancel-runs OWNER/REPO#N --run ID --for 12 --reason "..."     # record a 12-hour deadline instead of 6
+shipyard cancel-runs OWNER/REPO#N --lift     # lift the markers and rerun matching cancelled attempts
+shipyard cancel-runs OWNER/REPO#N --lift --dry-run   # preview marker lifts and reruns
+
 # Hold a pull request until a condition, and let the steward lift it (see docs/structured-holds.md)
-shipyard hold OWNER/REPO#N --until merged:OWNER/REPO#M --reason "needs the base fix"   # label + marker comment
+shipyard hold OWNER/REPO#N --until merged:OWNER/REPO#M --reason "needs the base fix"   # label, disarm, dequeue and confirm, then a marker comment
 shipyard hold OWNER/REPO#N --until superseded-by:OWNER/REPO#M --reason "..."          # closed as superseded once #M merges
 shipyard hold OWNER/REPO#N --until head-changed --reason "wait for a new push"         # the current head is filled in
 shipyard hold ... --dry-run                  # read the pull request, print what would be done, write nothing
@@ -149,6 +155,16 @@ shipyard owner register [--pr 123 | --all] [--repo OWNER/REPO]
                                              #   as the PR's owner: state dir + PR-body marker; shipyard pr/ship do it
 shipyard owner release --pr 123 [--repo OWNER/REPO]
                                              # hand the PR to the repo's repair lane
+shipyard wait-for --pr OWNER/REPO#NUMBER --state merged|actionable|closed|left-queue --resume TEXT --notify SURFACE [--budget-hours 24]
+shipyard wait-for --issue OWNER/REPO#NUMBER --state closed --resume TEXT --notify SURFACE [--budget-hours 24]
+shipyard wait-for --release OWNER/REPO@TAG --resume TEXT --notify SURFACE [--budget-hours 24]
+shipyard wait-for --checks OWNER/REPO#NUMBER@SHA --resume TEXT --notify SURFACE [--budget-hours 24]
+shipyard wait-for --run OWNER/REPO@RUN_ID --resume TEXT --notify SURFACE [--budget-hours 24]
+                                             # the daemon on this host checks every 2 minutes and sends TEXT to SURFACE
+shipyard waits [--surface SURFACE]           # list this host's open waits and their age
+shipyard agent register --surface SURFACE --goal TEXT [--host FLEET_HOST]
+                                             # register a stall sentinel target; --host selects a remote
+                                             #   fleet host and CMUX_SOCKET_PATH selects its cmux socket
 shipyard relay [--follow] [--interval SECS] [--repo OWNER/REPO]... [--send|--shadow]
                                              # deliver merged/closed/ejected/verdict/required red-green/dirty-after-base-move/
                                              #   claim/stacked-base-merged to each PR's owner over cmux; one GraphQL query per
@@ -315,6 +331,9 @@ shipyard pr --arm                                   # arm when the head's review
                                                     #   there is no override for an unapproved head
                                                     # title/body come from origin/<base>..HEAD non-merge commits (never empty);
                                                     #   [pr.body] attribution = "..." closes every composed body once
+shipyard pr --body @PR-BODY.md                      # open the PR with this body, not one composed from the commits (only the
+                                                    #   whence block is still added); an open PR keeps its body; an empty body
+                                                    #   is refused
 shipyard pr --body-append "Proxy: ..."              # add text to the PR body once, after the attribution line and before the
 shipyard ship --pr 123 --body-append @notes.md      #   whence block; @path reads a file; repeating the same text changes nothing
                                                     # `shipyard pr` first prints a fold suggestion (advisory) when open PRs from the
@@ -964,3 +983,10 @@ coverage counts and are never treated as zero. It never infers cost from
 numeric-looking IDs or changes queue authority. In JSON, `joined_durations` and
 `unknown_durations` count distinct superseded jobs, while `observations` and
 `shadow_rows` preserve raw shadow-row coverage.
+
+### Flow monitor
+
+`shipyard flow status` prints the durable PR-level flow table maintained by the
+steward tick. Add `--json` for the ledger object, including state entry times and
+last alert times. State meanings, defaults, configuration overrides, and the
+follow-up lane scope are documented in [the flow monitor guide](flow-monitor.md).

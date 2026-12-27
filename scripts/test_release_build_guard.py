@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import hashlib
 import importlib
 import os
 import shutil
@@ -366,26 +367,70 @@ class BoundedBuildTests(unittest.TestCase):
         self.assertEqual(kwargs["diagnostics_dir"], Path("/tmp/diag-x"))
         self.assertEqual(kwargs["env"]["GIT_TERMINAL_PROMPT"], "0")
 
+    def test_macos_build_disables_objcopy_strip_and_strips_binaries(self) -> None:
+        target = package_release.TARGETS["macos-arm64"]
+        with mock.patch.object(package_release.release_build_guard, "run_bounded") as bounded:
+            with tempfile.TemporaryDirectory() as temp:
+                diagnostics = Path(temp)
+                (diagnostics / "cargo-build.log").write_text("build ok\n", encoding="utf-8")
+                with mock.patch.dict(os.environ, {guard.DIAGNOSTICS_ENV: str(diagnostics)}):
+                    package_release.build_release(None, target)
+            env = bounded.call_args.kwargs["env"]
+        self.assertEqual(env["CARGO_PROFILE_RELEASE_STRIP"], "false")
+        self.assertEqual(env["CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP"], "false")
+
+    def test_macos_strip_records_before_and_after_sizes(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            binaries = [Path(temp) / "shipyard", Path(temp) / "shipyard-workstream-provider"]
+            for binary in binaries:
+                binary.write_bytes(b"debug-info-placeholder")
+            with mock.patch.object(package_release, "run") as run:
+                package_release.strip_macos_binaries(binaries)
+        self.assertEqual(run.call_args_list[0].args[0][:2], ["/usr/bin/strip", "-S"])
+        self.assertEqual(run.call_args_list[1].args[0][:2], ["/usr/bin/strip", "-S"])
+
+    def test_objcopy_failure_in_build_log_fails_and_clean_log_is_negative_control(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            log = Path(temp) / "cargo-build.log"
+            log.write_text("build ok\n", encoding="utf-8")
+            with mock.patch.object(package_release.release_build_guard, "run_bounded"):
+                with mock.patch.dict(os.environ, {guard.DIAGNOSTICS_ENV: temp}):
+                    package_release.build_release(None)
+            log.write_text("warning: stripping debug info with `rust-objcopy` failed\n", encoding="utf-8")
+            with mock.patch.object(package_release.release_build_guard, "run_bounded"):
+                with mock.patch.dict(os.environ, {guard.DIAGNOSTICS_ENV: temp}):
+                    with self.assertRaisesRegex(SystemExit, "rust-objcopy"):
+                        package_release.build_release(None)
+
     def test_build_only_builds_records_hashes_and_packages_nothing(self) -> None:
         args = package_release.parse_args(["--target", "macos-arm64", "--build-only"])
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             manifest = root / "m.sha256"
+            names = (package_release.BIN_NAME, package_release.COMPANION_BIN_NAME)
 
             def fake_path(target, cargo_target, name=package_release.BIN_NAME):
                 path = root / name
-                path.write_bytes(name.encode())
+                path.write_bytes(b"debug info\n" + name.encode())
                 return path
+
+            def fake_strip(command):
+                path = Path(command[2])
+                path.write_bytes(path.read_bytes().removeprefix(b"debug info\n"))
 
             with mock.patch.object(package_release, "build_release") as build, \
                     mock.patch.object(package_release, "default_binary_path", side_effect=fake_path), \
+                    mock.patch.object(package_release, "run", side_effect=fake_strip) as run, \
                     mock.patch.dict(os.environ, {package_release.BUILD_MANIFEST_ENV: str(manifest)}), \
                     redirect_stdout(StringIO()):
                 self.assertEqual(package_release.package(args), [])
-            build.assert_called_once_with(None)
-            recorded = manifest.read_text(encoding="utf-8")
-        self.assertIn("  shipyard\n", recorded)
-        self.assertIn("  shipyard-workstream-provider\n", recorded)
+            build.assert_called_once_with(None, package_release.TARGETS["macos-arm64"])
+            self.assertEqual(run.call_args_list, [
+                mock.call(["/usr/bin/strip", "-S", str(root / name)]) for name in names
+            ])
+            self.assertEqual(manifest.read_text(encoding="utf-8").splitlines(), [
+                f"{hashlib.sha256(name.encode()).hexdigest()}  {name}" for name in names
+            ])
         bad = package_release.parse_args(["--target", "macos-arm64", "--build-only", "--skip-build"])
         with self.assertRaises(SystemExit):
             package_release.package(bad)

@@ -17,8 +17,6 @@ import release_notify as rn  # noqa: E402
 
 LEAD = {"host": "m5s", "target": "A90D2C0A-A0E4-4045-9242-42F522E78E95",
         "socket": "/tmp/cmux-nightly.sock"}
-ORCH_M3 = {"host": "local", "target": "654D7FD3-5762-47E1-9E06-3E6ED569FB76",
-           "socket": "/tmp/cmux-nightly.sock"}
 ORCH = {"host": "local", "target": "workspace:3", "socket": ""}
 
 
@@ -53,13 +51,13 @@ class TargetTests(unittest.TestCase):
             "shipyard-release-watch", "--", "-"])
         self.assertEqual(rn.command(ORCH)[:4], ["cmux", "agent", "message", "workspace:3"])
 
-    def test_shipped_default_names_both_leads_by_stable_id(self) -> None:
+    def test_shipped_default_names_its_sessions_by_stable_id(self) -> None:
         text = (Path(rn.HERE) / "release-notify-targets.txt").read_text()
         targets, refused = rn.parse_targets(text)
-        self.assertEqual(targets, [ORCH_M3, LEAD])
+        self.assertTrue(targets, "nobody would hear of a blocked release")
         self.assertEqual(refused, [])
         for t in targets:  # surface:N refs change after a reboot
-            self.assertNotRegex(t["target"], r"^(surface|workspace):\d+$")
+            self.assertRegex(t["target"], r"^[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}$")
 
 
 class PlanTests(unittest.TestCase):
@@ -288,6 +286,70 @@ class SourceParseTests(unittest.TestCase):
         self.assertEqual(seen[0][:6], ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"])
         self.assertIn("serving-truth-episodes.json", seen[0][-1])
         self.assertNotIn("events.jsonl", " ".join(seen[0]))
+
+
+REFUSED = ("{at} fleet-deploy INCIDENT unit=pass-runner refused rev={rev} reason=timeout "
+           "detail=pass-runner command timed out after 900s: ['bash', 'scripts/install-pass-runner.sh']\n")
+INSTALLED = "{at} fleet-deploy unit=pass-runner installed rev={rev} from=605db48b10b7\n"
+
+
+class DeployRefusedTests(unittest.TestCase):
+    """The lines m3 wrote on 2026-12-25, when it ran old code and nobody was told."""
+
+    def passes(self, *logs: str) -> list[str]:
+        """What run_alerts posts, one pass per log, with the real gather."""
+        posts: list[str] = []
+        with tempfile.TemporaryDirectory() as d:
+            a = argparse.Namespace(state=f"{d}/state.json", summary=f"{d}/summary.log", repo="o/r", ghapp="ghapp",
+                                   alerts=True, dry_run=False, alerts_config=f"{d}/none.json", drain_state=f"{d}/none")
+            state: dict = {}
+            with mock.patch.object(rn, "comment", lambda g, r, n, body: (posts.append(body) or True, "")), \
+                    mock.patch.object(rn, "thread_comments", lambda *x: []), \
+                    mock.patch.object(rn, "read_episode_file", lambda *x: {"episodes": {}}), \
+                    mock.patch.dict(os.environ, {"SHIPYARD_FLEET_ALERTS": ""}):
+                for text in logs:
+                    Path(a.summary).write_text(text)
+                    os.utime(a.summary, (NOW, NOW))
+                    rn.run_alerts(a, state, NOW, STAMP)
+        return posts
+
+    def test_one_alert_per_revision_and_one_when_it_is_installed(self) -> None:
+        one = REFUSED.format(at="20261225T090344Z", rev="c9156cae41cd")
+        again = one + REFUSED.format(at="20261225T093052Z", rev="c9156cae41cd") * 2
+        posts = self.passes(one, again, again, again + INSTALLED.format(at="20261225T094725Z", rev="c9156cae41cd"))
+        self.assertEqual([("event=open" in p, "event=close" in p) for p in posts], [(True, False), (False, True)])
+        self.assertIn("deploy_refused:pass-runner:c9156cae41cd", posts[0])
+        self.assertIn("cause: timeout; details are in this host's summary.log", posts[0])
+
+    def test_nothing_of_the_log_line_but_a_fixed_cause_is_posted(self) -> None:
+        # The other lines fleet-deploy writes for a refused install; the thread is public.
+        log = "log=/Users/someone/.local/share/shipyard-steward/deploy/pass-runner-install-x.log"
+        for tail, cause in ((f"rc=1 installed=605db48b10b7 {log}", "rc=1"),
+                            (f"reason=assembled pass-runner self-test failed reason=refusing: secret-test.py failed, {log}", "other"),
+                            (f"reason=timeout detail=pass-runner command timed out after 900s: ['bash', '/Users/someone/x'] {log}", "timeout"),
+                            ("reason=[Errno 2] No such file: '/Users/someone/repo'", "other"),
+                            ("reason=timeouts-of-/Users/someone", "other")):
+            for mark in ("INCIDENT ", ""):
+                with self.subTest(tail + mark):
+                    post, = self.passes(f"20261225T090344Z fleet-deploy {mark}unit=pass-runner refused rev=c9156cae41cd {tail}\n")
+                    self.assertIn(f"cause: {cause};", post)
+                    for word in ("/Users", "someone", "log=", "detail=", "secret-test", "605db48b10b7", "bash"):
+                        self.assertNotIn(word, post)
+
+    def test_a_newer_refused_revision_is_a_new_alert(self) -> None:
+        one = REFUSED.format(at="20261225T090344Z", rev="c9156cae41cd")
+        posts = self.passes(one, one + REFUSED.format(at="20261225T093052Z", rev="aaaabbbbcccc"))
+        self.assertEqual(sum("event=open" in p for p in posts), 2)
+        self.assertEqual(sum("event=close" in p for p in posts), 1)
+
+    def test_an_installed_revision_and_other_units_are_no_alert(self) -> None:
+        self.assertEqual(self.passes(REFUSED.format(at="20261225T090344Z", rev="c9156cae41cd")
+                                     + INSTALLED.format(at="20261225T094725Z", rev="c9156cae41cd")
+                                     + "20261225T100000Z fleet-deploy unit=tick refused reason=fetch_failed\n"), [])
+
+    def test_a_log_without_a_word_about_installs_clears_nothing(self) -> None:
+        posts = self.passes(REFUSED.format(at="20261225T090344Z", rev="c9156cae41cd"), "20261225T100000Z other line\n")
+        self.assertEqual(len(posts), 1)
 
 
 def vellum_issues() -> list[dict]:

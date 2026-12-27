@@ -4,6 +4,7 @@ use super::*;
 use crate::app::merge_steward_cmd::cancellation::apply_pr_plans;
 
 const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const BASE: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const MOVED: &str = "cccccccccccccccccccccccccccccccccccccccc";
 const ACTIONS_APP: u64 = 15368;
 
@@ -206,6 +207,7 @@ impl Fixture<'_> {
 # CONFIG_ERROR: this fixture serves its own policy file
 printf '%s\n' "$*" >> '{log}'
 case "$*" in
+  "api repos/owner/repo/git/ref/heads/main") printf '%s' '{{"ref":"refs/heads/main","object":{{"type":"commit","sha":"{BASE}"}}}}' ;;
   *"contents/.shipyard/config.toml"*) {policy} ;;
   *"enablePullRequestAutoMerge"*) echo "a server-enforced base must never arm" >&2; exit 92 ;;
   *"mergePullRequest("*) printf '%s' '{{"data":{{"mergePullRequest":{{"pullRequest":{{"number":42,"merged":true}}}}}}}}' ;;
@@ -1839,6 +1841,7 @@ mod bot_adoption {
 # CONFIG_ERROR: this fixture serves its own policy file
 printf '%s\n' "$*" >> '{log}'
 case "$*" in
+  "api repos/owner/repo/git/ref/heads/main") printf '%s' '{{"ref":"refs/heads/main","object":{{"type":"commit","sha":"{BASE}"}}}}' ;;
   *"contents/.shipyard/config.toml"*) {config} ;;
   *"enablePullRequestAutoMerge"*) echo "a server-enforced base must never arm" >&2; exit 92 ;;
   *"mergePullRequest("*) printf '%s' '{{"data":{{"mergePullRequest":{{"pullRequest":{{"number":42,"merged":true}}}}}}}}' ;;
@@ -2200,3 +2203,6 @@ esac
         assert!(unhealthy);
     }
 }
+
+#[cfg(unix)]
+mod merge_invariants;

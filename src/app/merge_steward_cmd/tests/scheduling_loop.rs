@@ -70,6 +70,7 @@ fn every_blocked_on_token_maps_to_exactly_one_state_or_is_outside_the_loop() {
         ("some_future_token", Some(LoopState::Tooling)),
         ("draft", None),
         ("unmanaged", None),
+        ("deliberate_cancel", None),
         ("owner_decision", None),
         ("excluded_label:superseded", None),
         ("provenance_blocked:needs-provenance", None),

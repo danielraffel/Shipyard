@@ -62,6 +62,8 @@ pub enum DwellState {
     StaleVerdictCheck,
     /// GitHub reports a merge conflict.
     Dirty,
+    /// A managed PR has no handoff at its current head.
+    HandoffMissing,
     /// A counting reviewer holds the head.
     Held,
     /// A required check never started on the head.
@@ -86,7 +88,7 @@ pub enum DwellState {
 
 impl DwellState {
     /// Every state, in report order.
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::NeedsReview,
         Self::ReviewQuarantined,
         Self::RequiredPending,
@@ -94,6 +96,7 @@ impl DwellState {
         Self::RequiredFailed,
         Self::StaleVerdictCheck,
         Self::Dirty,
+        Self::HandoffMissing,
         Self::Held,
         Self::RequiredNeverRan,
         Self::ApprovedGreenNotQueued,
@@ -116,6 +119,7 @@ impl DwellState {
             Self::StaleVerdictCheck => "stale_verdict_check",
             Self::Dirty => "dirty",
             Self::Held => "held",
+            Self::HandoffMissing => "handoff_missing",
             Self::RequiredNeverRan => "required_never_ran",
             Self::ApprovedGreenNotQueued => "approved_green_not_queued",
             Self::CarriesUnapproved => "carries_unapproved",
@@ -143,6 +147,7 @@ impl DwellState {
             Self::RequiredFailed => 45,
             Self::Dirty | Self::Held | Self::RequiredNeverRan => 30,
             Self::ApprovedGreenNotQueued => 5,
+            Self::HandoffMissing => 1,
         }
     }
 
@@ -165,6 +170,7 @@ impl DwellState {
             | Self::RequiredFailed
             | Self::Dirty
             | Self::Held
+            | Self::HandoffMissing
             | Self::CarriesUnapproved
             | Self::ApprovedStuck
             | Self::BaseStalled => None,
@@ -185,6 +191,7 @@ impl DwellState {
             | Self::ReviewQuarantined
             | Self::Dirty
             | Self::Held
+            | Self::HandoffMissing
             | Self::StackedBaseMerged
             | Self::ApprovedStuck
             | Self::BaseStalled => "author",
@@ -419,6 +426,7 @@ pub fn state_for_token(token: &str, approval_context: &str) -> Option<DwellState
         }
         "merge_state" if arg.eq_ignore_ascii_case("DIRTY") => Some(DwellState::Dirty),
         "held" => Some(DwellState::Held),
+        "handoff_missing" => Some(DwellState::HandoffMissing),
         "review_quarantined" => Some(DwellState::ReviewQuarantined),
         "required_never_ran" => Some(DwellState::RequiredNeverRan),
         "ready" | "admission_pending" => Some(DwellState::ApprovedGreenNotQueued),
@@ -578,6 +586,14 @@ fn legacy_page_time() -> DateTime<Utc> {
 
 impl PendingLeadPage {
     pub(crate) fn delivery_key(&self, repo: &str) -> String {
+        if self.state == DwellState::HandoffMissing {
+            return format!(
+                "{}#{}:handoff_missing:{}",
+                repo.to_ascii_lowercase(),
+                self.number,
+                self.head.to_ascii_lowercase()
+            );
+        }
         format!(
             "{}#{}:overdue:{}:{}:{}:{}:{}",
             repo.to_ascii_lowercase(),
@@ -1177,7 +1193,7 @@ pub fn track(
             }
         } else {
             let entered = entry_start(state, sighting, dwell, now);
-            let escalated_level = if first_pass {
+            let escalated_level = if first_pass && dwell != DwellState::HandoffMissing {
                 policy.limit(dwell).map_or(0, |limit| {
                     level((now - entered).num_minutes(), limit, policy.max_level)
                 })
@@ -1284,7 +1300,12 @@ pub fn overdue(state: &DwellRepoState, policy: &DwellPolicy, now: DateTime<Utc>)
         .filter_map(|(number, entry)| {
             let limit = policy.limit(entry.state)?;
             let age = (now - entry.entered_at).num_minutes().max(0);
-            let level = level(age, limit, policy.max_level);
+            let max_level = if entry.state == DwellState::HandoffMissing {
+                1
+            } else {
+                policy.max_level
+            };
+            let level = level(age, limit, max_level);
             (level > 0).then(|| Overdue {
                 number: *number,
                 state: entry.state,

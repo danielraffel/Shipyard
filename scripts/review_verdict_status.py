@@ -502,6 +502,57 @@ def base_refusal(guard: ModuleType, repo: str, number: int) -> str | None:
     return None
 
 
+TRIGGER_PROOF_QUERY = """
+query ReviewTriggerProof($owner:String!, $name:String!, $number:Int!, $head:GitObjectID!) {
+  repository(owner:$owner, name:$name) {
+    defaultBranchRef { name }
+    pullRequest(number:$number) { number state headRefOid baseRefName }
+    object(oid:$head) {
+      ... on Commit {
+        oid
+        file(path:".github/workflows/review-verdict-trigger.yml") { mode oid type }
+      }
+    }
+  }
+}
+"""
+
+
+def trigger_refusal(guard: ModuleType, repo: str, number: int, head: str) -> str | None:
+    """Bind the permissionless review event trigger to the head being approved.
+
+    A trigger edited out of existence cannot report its own removal. The trusted
+    verdict job can pin its Git blob and check it before allowing that head on
+    *any* event, including an approval posted as an issue comment.
+    """
+    pin = os.environ.get("REVIEW_VERDICT_TRIGGER_BLOB")
+    if pin is None:
+        return None
+    if not is_sha40(pin):
+        return "invalid review trigger pin"
+    owner, name = guard.split_repo(repo)
+    try:
+        response = guard.graphql(TRIGGER_PROOF_QUERY, {
+            "owner": owner, "name": name, "number": str(number), "head": head})
+        if not isinstance(response, dict) or response.get("errors"):
+            return "review trigger proof is unreadable"
+        repository = response["data"]["repository"]
+        branch = repository["defaultBranchRef"]["name"]
+        pull = repository["pullRequest"]
+        commit = repository["object"]
+        # The earlier pull read can be cached. Bind the final proof to a fresh
+        # open PR on the default branch and the exact immutable object.
+        if (not is_text(branch) or pull["number"] != number or pull["state"] != "OPEN"
+                or pull["baseRefName"] != branch or pull["headRefOid"] != head
+                or commit["oid"] != head):
+            return "review trigger proof is stale for this pull request"
+        if commit["file"] != {"type": "blob", "mode": 0o100644, "oid": pin}:
+            return "missing or changed review trigger on this head"
+    except (guard.GuardError, KeyError, TypeError):
+        return "review trigger proof is unreadable"
+    return None
+
+
 def decide(guard: ModuleType, repo: str, number: int, head: str) -> Decision:
     """The guard's review-before-arm decision for ``head``, bound to it."""
     refused_base = base_refusal(guard, repo, number)
@@ -511,6 +562,10 @@ def decide(guard: ModuleType, repo: str, number: int, head: str) -> Decision:
         "repo": repo, "pr": number, "head": head, "bound_head": head}
     # A status is read-only: it judges a carry but never logs one.
     allowed, message, fix = guard.review_gate(classification, repo, dry_run=True)
+    if allowed:
+        refusal = trigger_refusal(guard, repo, number, head)
+        if refusal:
+            return Decision(False, f"PR #{number}: {refusal}", "review_trigger", ())
     cause = fix.get("cause") if isinstance(fix, dict) else None
     excluded = [exclusion_code(entry.split(" (", 1)[1] if " (" in entry else entry)
                 for entry in classification.get("excluded_approvals") or []]

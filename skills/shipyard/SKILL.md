@@ -5,6 +5,37 @@ description: Shipyard operations guardrails. Use when working in /Users/danielra
 
 # Shipyard
 
+## Durable gate queue
+
+When a committed head cannot run locally, submit it and continue other work.
+`shipyard gate submit --repo OWNER/REPO --gate NAME` returns a durable
+ticket, publishes a pending ref, and leaves placement to the queue. Read it
+with `shipyard gate status TICKET`, wait with `shipyard gate wait TICKET`, or
+cancel it with `shipyard gate cancel TICKET`. A queued ticket
+is owned work and must not be abandoned because hosts are busy.
+If publication fails, repeat submit: it republishes the saved head before
+queuing the durable `publishing` ticket.
+
+## Relay stall sentinels are host-qualified
+
+Register a relay sentinel with its fleet host and cmux socket when the agent is
+remote. Discovery reads that host's cmux tree over a bounded SSH call. A host
+that cannot be reached emits one durable alert and is not treated as an empty
+surface list. When a stalled goal names a pull request, re-read that exact head
+before deciding whether to notify or record a typed wait for pending checks.
+
+## Gate host admission
+
+Use `shipyard runner gate-admit --repo R --lane L --owner-pid "$$" --json`
+from a shell that stays alive until the gate finishes. When admission is enabled
+and a slot is granted, run the returned release command from a cleanup trap.
+
+## CI tree receipt lookup
+
+`shipyard receipt check` exits 0 on a matching completed pass. Keep the suite
+as the default path in the consumer workflow. Exit 1 means a miss, and exit 2
+means the lookup or policy failed. Both cases must run the suite.
+
 ## macOS crash reports
 
 `shipyard host-signals install` installs a launchd watcher for
@@ -34,6 +65,22 @@ The read-only `shipyard flow owners --alerts PATH --owners PATH` report folds
 the alert log by id and checks the `state_since` owner-ledger contract. It
 returns exit 1 for ownerless, reopened, or regressed alerts and exit 2 for
 unreadable or instrument-blind input. Use `--json` for scoreboard consumers.
+
+Use `shipyard flow status --json` to read the latest PR flow ledger on the
+steward host. The command reads local state and makes zero GitHub requests.
+See [Flow monitor](../../docs/flow-monitor.md) for budget configuration. An
+approved head that is not admitted is reported by the dwell limits instead
+(`approved_green_not_queued`, `approved_stuck`).
+The same ledger holds the landing alarms, each sent to the repository's lead
+once: a PR left the queue without merging (seen on two passes), a draft is still
+queued, or nothing merged for 90 minutes with work queued. An ejection
+alarm clears when a later pass shows that the removal was intended. `flow status`
+shows each one's owner and whether the lead was told. `[flow_monitor] landing_alarms =
+false` turns them off, globally or per repository.
+An alarm also closes when no pass has observed its base for 24 hours while its
+repository was read under another base. The alarms of a repository taken out of
+the steward stay open. `flow-monitor-alerts.jsonl` has a line for every repeat of
+a repeating alert, so `flow owners` sees that it continues.
 
 `SHIPYARD_OBSERVATIONS=off` (trimmed, case-insensitive) stops automatic queue
 shadow/timing, command metric copies, route-shadow receipts, daemon GitHub
@@ -177,7 +224,8 @@ exits non-zero and prints nothing, the error reads `gh pr create failed: process
 exited with status N and produced no diagnostic` instead of an empty message
 after the colon. A GraphQL rate-limit failure that does print text still takes
 the REST fallback. After such an error, check for the pushed branch and open the
-PR from it; do not push again.
+PR from it; do not push again. A rerun of
+`shipyard pr` at the same head skips the push and the `pre-push` hook by itself.
 
 Before opening, `shipyard pr` warns about any changed text file GitHub gives
 no per-file patch for. The fleet reviewer reconciles each file's patch, so an
@@ -232,13 +280,18 @@ for delivery and retry details.
 Before arming or enqueuing, the steward reads the live merge queue and
 replays its heads in queue order with `git merge-tree`. The result is checked
 against a fresh queue read before admission. A conflict reports the blocking
-PR and paths, and the next steward pass reevaluates the candidate. The replay
-uses a temporary bare repository. An empty queue uses GitHub's proposed merge
+PR and paths, and the next steward pass reevaluates the candidate. A
+`deferred_queued_conflict:#N` row says to wait: do not push or merge the base
+while #N is queued. `deferred_base_conflict` says to merge the base once. The replay
+uses one bare clone per repository, `<state dir>/merge-replay/<owner>/<repo>.git`.
+A damaged clone replaces itself. An empty queue uses GitHub's proposed merge
 commit when its parents match the current base and candidate head. GitHub can
 leave that commit on an older base for hours after the base moves; the
 steward then replays the candidate against the live base itself. A replay
 that cannot run keeps the PR at `waiting_base_mergeability`, never admitted on
-the stale answer.
+the stale answer. Its error, `merge replay gave no answer:`, names for each
+attempt the git step, its time and git's own words. A timeout at `Receiving
+objects` points to the network, one at `Resolving deltas` to a host short of CPU.
 
 The steward checks the native-arm backstop before probing lead routes. It
 handles at most five pending pages per repository per pass, giving pages
@@ -250,16 +303,24 @@ A restart can retry an unreserved page. A lost acknowledgement keeps the
 attempt reserved. The relay rebuilds legacy queued notices from a current
 steward row and sends dwell notices separately from ordinary events. A
 definitive lead route failure lets an author notice use the relay fallback
-chain. The steward appends one row per new escalation and updates its route
+chain. An owner record sends a notice to the relay only while one runs on the
+steward's host; otherwise the lead is paged. The steward appends one row per new escalation and updates its route
 in place if an owner takes it.
 
 A relay address of the form `<host>/role:<name>` (name `[a-z0-9_-]+`) is resolved at send time when `relay.role_resolver` names an external command that maps a role to a current delivery target. Shipyard runs `<command> <name>` through the host's route, takes trimmed stdout (stderr is ignored on success, and a target starting with `-` or `role:` is refused), and hands it to the normal delivery path. It never caches the target across passes. A non-zero exit, an unset resolver or an unsafe target is a `page_undelivered` with the reason; there is no fallback to an older address.
+
+A relay error that says "no cmux socket on HOST knows this surface" means every cmux socket there answered `Surface not found`: the session is over. "could not check this surface" means one did not answer (ssh down, cmux restarting, a timeout), so the session may still be running. Check it before you redo its work.
 
 The overdue feed (`dwell/overdue.jsonl`) is append-only, so a crash between the feed write and the ledger save replays the same escalation on the next pass. `append_feed` reads the feed first and skips a row whose repo, PR, state, head, `entered_at` and level already appear (`entered_at` is compared as RFC 3339 so the `Z` and `+00:00` spellings match); a new level, head or dwell episode is a new line.
 
 The off switch is a host clamp, on the steward host: `shipyard autonomy off --repo OWNER/REPO --reason "..."` (or `--all`, which also writes the fleet clamp `_all` so repositories added later start clamped) writes `<state>/autonomy/<owner>__<repo>.clamp.json` and a row in `switch.jsonl`, with no GitHub read. From each repository's next steward pass, every group C act is forced to shadow, report, dry-run or off, explicit base keys included (`flake_requeue = "apply"` reads as shadow, `environment_requeue` as off, `--infra-rerun` as shadow); groups A, B and D are untouched, so the sweep, the disarm, holds, landing and signals keep running. The steward re-reads the clamp before each dwell act and each removal, cancel and re-enqueue write (including the `--arm-unqueued` re-arm of an ejected head); infra and transient re-runs keep the pass-start read, and reads that settle an unknown outcome always run. `off` and `resume` run only on the host `[merge_queue] mutation_machine` names and exit 1 elsewhere. Deleting the file does not lift it (the steward binds it at the highest base epoch it has read, never on a pass that read no epoch, and reports `autonomy_clamp_missing`); `shipyard autonomy resume --repo OWNER/REPO --reason "..."` (`--all --yes`; alias `clear`) lifts every manual clamp in that scope, and a higher base `[autonomy] epoch` lifts any. `off` and `resume` hold an exclusive `switch.lock` in that directory, so they never interleave: an `off` sent during a `resume` waits for it and stays in force. A malformed clamp means off. For a repository whose base mode is not off, an open issue labelled `autonomy:off` clamps the pass too. Never use `fleet-repos.txt`, `merge-queue hold` or booting out the tick as an off switch: they stop the sweep and the reviewer. Release workflows and tartci host agents are outside the clamp.
 
 ## Overdue pull requests and what lands next: `shipyard overdue`, `shipyard next`
+
+On a base without a required `review-verdict` check, a green head can still
+read `held:review-verdict`. Follow the HOLD link in `next_action`.
+`no_verdict` means the head is waiting for a reviewer.
+`approval_unread` means the wait will retry the verdict read.
 
 `shipyard wait pr --state actionable` shows a one-hour repair deadline when its
 next action names a dated review HOLD on the current head. After the deadline,
@@ -371,19 +432,44 @@ Closing a superseded PR needs no owner override when a merged PR names it:
 live base, and its tree holds every path the PR head changes. Put that line in
 the successor's body before closing; a label or title alone proves nothing.
 
+An approved P refused as `carries_unapproved_commits:#Q` because it replaces Q
+is cleared by closing Q. Label Q `superseded`, comment `superseded by #P` on it,
+then `ghapp pr close Q`. The guard allows it only while Q's head is in P's
+history (compare API), P is open in the same repository with its own head
+branch, and `queue-arm-guard` finds an APPROVE naming P's exact head; a carried
+approval does not count.
+
 An issue endpoint also aliases pull requests. A PATCH to
 `repos/<owner>/<repo>/issues/<number>` with `--input -` is therefore checked
 against the pull request endpoint first: plain issues are allowed, while a
 pull request alias remains guarded. A PATCH to `pulls/<number>` with stdin is
 still refused because its body cannot be inspected before `gh` receives it.
 
+## Cancel a run and keep it cancelled
+
+`shipyard cancel-runs OWNER/REPO#N --reason "<text>" [--run ID]` records
+the cancellation on the current head. Omit `--run` to select eligible waiting
+runs. The steward leaves marked required checks in `deliberate_cancel`.
+Run `shipyard cancel-runs OWNER/REPO#N --lift` to lift the marker and rerun a
+matching cancelled attempt. Use the fleet App for these commands. See
+`docs/deliberate-cancel.md`.
+
 ## Structured holds lift themselves: `shipyard hold`
 
 Do not place a `shipyard:hold` by hand when you know what ends it. `shipyard
 hold OWNER/REPO#N --until <cond> --reason "<text>" [--placer ID] [--dry-run]`
-adds the label and posts one marker comment, `shipyard-hold: until=<cond>
-reason="<text>" placer=<id>`, through the steward's GitHub client. Conditions:
+adds the label, turns off auto-merge, removes the PR from the merge queue,
+confirms it, and posts one marker comment, `shipyard-hold: until=<cond>
+reason="<text>" placer=<id>`, through the steward's GitHub client. Use it to
+stop a queued PR: converting to draft does not dequeue. It succeeds only after
+a new non-merge queue removal with the PR still open; exit 1 with `NOT
+stopped` means it may still merge, or did. `--until head-changed` fits a plain
+stop. A `manual` queue removal while `shipyard:hold` was on is not counted as an
+ejection. Hold label events are read in a window of their own, the PR's last
+100 label events; a removal with no hold label in that window still counts.
+Conditions:
 `merged:OWNER/REPO#M` (lift once #M merges into its default branch),
+`closed:OWNER/REPO#I` (lift once issue #I closes, for work with no PR yet),
 `head-changed[:SHA]` (lift once the head moves; no SHA means the live head,
 and a SHA that is not the live head is refused) and
 `superseded-by:OWNER/REPO#M` (report-only: `would_close`, nothing is
@@ -464,6 +550,9 @@ capability, compare idempotency keys on replay, and reject checkpoints after
 lease expiry. These are local safety guards; authenticated cross-host identity
 and takeover still require a separate reviewed boundary and failure canary.
 
+A work-item record in `running` confirms a store transition. Check the
+execution supervisor's live worker receipt before counting it as dispatched.
+
 Metrics imports preserve exact-head safety when GitHub omits a workflow run's
 pull-request list: `pull_request` and `pull_request_target` runs may use the
 commit-to-pull-requests API, but zero or multiple matches remain unknown.
@@ -514,6 +603,15 @@ time. The queue's locked mutation helpers save the file only when the serialized
 job list changes. An empty pending cancellation request skips the queue read.
 A nonempty request can still save the file if it trims terminal jobs, even when
 no pending job matches.
+
+## Local commands that cannot start are deferred
+
+The local executor treats exit 75 (`EX_TEMPFAIL`) as a start deferral, because
+the command did not run. The queue retries it after the configured delay and
+records the first deferral time. Once `ship.did_not_run_limit_secs` elapses,
+the target fails as `INFRA` with the command, deferral count, and elapsed wait.
+Any command result clears that limit, while host-pool lease deferrals retain
+their existing behavior.
 
 ## Webhook repository identity
 
@@ -787,6 +885,13 @@ daemon.log reaches 64 MiB (it rotates at the next start). The webhook secret is
 written to a fresh 0600 file and renamed into place; `daemon.sock` is 0600, and
 a connection that has not subscribed is closed after 10s without a request.
 
+A signed delivery only wakes work; it never decides anything
+(`src/webhook_intake.rs`). It is dropped when it names a repository the daemon
+does not watch (HTTP 202 `repository not watched`, logged like a refusal; an
+empty watch list drops everything) or when its delivery ID or its exact body
+was seen before. GitHub does not sign the ID, so never dedupe on the ID alone.
+Keep new webhook consumers wake-only: read GitHub before changing state.
+
 ## A config PATCH replaces; it does not merge
 
 `PATCH /repos/{owner}/{repo}/hooks/{id}` replaces the whole `config` object.
@@ -830,6 +935,21 @@ executable digests, freshness, and replay) before an atomic/idempotent write.
 Legacy v1 receipts stay readable but are excluded from
 `authenticated_safe_merge_summary`; this telemetry boundary grants no queue or
 merge authority.
+
+## Repository profiles
+
+Shipyard's Rust approval and steward code reads built-in compatibility profiles
+for exact-head review defaults, capacity preemption and stale PR workflow
+cleanup. The Pulp and Vellum profiles still require exact-head review by
+default. Pulp retains its advisory preemption preset and macOS `Build and Test`
+cleanup. Unlisted repositories use the generic profile, with exact-head
+admission, no built-in review requirement and no stale workflow cleanup.
+
+`RepoProfile::from_config` can parse `[repo_profiles."OWNER/REPO"]` overrides
+for an explicit caller. The current approval, preemption and stale-workflow
+paths use the built-in profiles above and do not apply those overrides
+automatically. See [Repository profile schema](../../docs/onboarding-a-repo.md)
+for the fields and the current adoption boundary.
 
 ## `inspect --profile`: what checks apply to comes from the repo
 
@@ -1117,11 +1237,35 @@ To claim a pull request for this session, run `shipyard claim post --pr <n>
 --owner <id> --until 2h` (posts `repair-claim: <id> until <T>` and records that
 comment in this worktree's own git config); the fence then counts that one
 claim as yours in this worktree, and `shipyard claim release --pr <n>` ends it.
+`ghapp` refuses a comment whose `repair-claim:` line has no owner or time.
 A record for another comment, pull request or worktree, or for an expired,
 released or taken claim, counts for nothing. The fleet runner's
 `SHIPYARD_CLAIM_OWNER` still names its own claims. On a refusal, take the claim:
 `shipyard claim take --from <owner> --reason "..."`, with the owner exactly as
 written; it posts `repair-claim-taken: <you> from <owner> reason=...`.
+When a committed repair waits for a host or receipt, set `SHIPYARD_CLAIM_OWNER`
+to the repair claim owner and run `shipyard claim pending --pr <n> --head <sha>
+--reason needs-host --gate <gate> --until 3h`. Use `needs-receipt` for a missing
+receipt. Run the command again to renew the deadline. The steward reports the
+pending commit after expiry so the next repairer can recover it.
+
+Before the lane's worktree goes away, keep the commit itself: `shipyard claim
+keep --pr <n> --base-head <PR head it started from> --blocker <push-check|
+needs-receipt|needs-host> --gate "<what passed or is missing>"`. Use
+`push-check` only when every gate and the receipt passed at that commit.
+Check `shipyard claim kept --pr
+<n> --repo <r>` before you start a repair or ask an owner: exit 0 means a commit
+is kept, and `shipyard claim resume --pr <n>` brings it into your worktree.
+`shipyard claim retry` pushes a `push-check` commit itself if the PR head has not
+moved and the repository has no pre-push hook. It does not push when a claim, hold
+or check cannot be read. It pushes over an approved head only when another required
+check is red; that push voids the approval. It tries four pushes at most, at least
+5, 15 and 45 minutes apart; its last comment says that this host has stopped, and
+then a repair lane has to `resume` the commit.
+It is announced on the PR as `repair-lane/kept`, and released once the PR contains
+it; `shipyard claim drop --pr <n>` ends and releases it by hand. See
+`docs/claim-fence.md`, "Keeping a repair that cannot be pushed".
+
 `repair-claim-released: <owner>` ends a claim (a bare one ends all). An
 unreadable time ends 4h after its comment, with a warning. The whole check has
 a 15s deadline, then lets the push go and says why. With no hook, check first:
@@ -1501,8 +1645,12 @@ to 10 pages; numeric `total_count` required on every page; a changed count or
 repeated id between pages, a check run without a numeric id, more rows than
 the count, or an event run without `check_suite_id`, is an error), counts a GitHub
 Actions check run only inside the event's check suites, keeps runs with no
-suite or app apart as `unattributed` and other events' as `foreign`, and `newest(context, app)` returns the largest check-run id
-(`cmp_id_then_time`). Any unreadable or incomplete page is an `Err`. Callers
+suite or app apart as `unattributed` and other events' as `foreign`, and
+`src/check_selector.rs::newest(context, app)` is an event-scoped reader: it
+requires numeric check-run IDs and returns the largest one (`cmp_id_then_time`).
+It is not the steward's required-check selector, which
+uses the grouped fail-closed policy in `latest_observation`. Any unreadable or
+incomplete page is an `Err`. Callers
 decide what an empty suite set or an unattributed row means:
 `base_health::merge_group` treats no suite as unread and an unattributed row
 as no verdict; `merge_group_stall` treats an unattributed row named for a required context
@@ -1715,6 +1863,10 @@ App installation, one REST budget) never overlap, so each reads the budget after
 the previous pass of that owner has spent it. A worker that exits nonzero logs
 `<repo> worker exited rc=<n>`.
 
+Install the tick's launchd agent with `scripts/install_steward_tick_agent.py`,
+never by hand: without `ProcessType` `Interactive` launchd runs the steward below
+the priority of the builds on its host, and its git steps time out.
+
 The steward ledger (`merge-steward.json`) can be saved by a three-way merge
 of what a pass loaded, what it holds and what is on disk, so passes for
 different repositories keep each other's entries. No command enables it yet,
@@ -1747,7 +1899,8 @@ and expect a non-empty plan.
 ## Stale ship-state records: `discard --repo` and `prune`
 
 The daemon archives a record when its PR's `pull_request.closed` webhook
-arrives, but only on a host whose daemon receives webhooks for that
+arrives and a fresh GitHub read confirms the PR is merged or closed (an open or
+unreadable PR, or a record whose head changed meanwhile, is kept), but only on a host whose daemon receives webhooks for that
 repository, so other hosts accumulate merged records. `shipyard ship-state
 prune` (dry run; `--apply` to archive) asks GitHub about every active record,
 follows a renamed repository (danielraffel/pulp is Generous-Corp/pulp now),
@@ -2434,6 +2587,11 @@ first failure. The release's install.sh installs the controller-staged asset
 through a curl shim that also serves a `checksums.sha256` with the SHA-256 the
 controller pinned, so an install.sh that refuses releases without a checksums
 manifest still installs over fleet-update.
+
+On macOS, the update runs with the system's per-user temporary directory so
+ghapp's private parent stays outside shared `/tmp`. When the command fails, the
+`host_result.error` receipt includes bounded, redacted stderr and stdout tails.
+The remote command reports which step failed even when a check prints nothing.
 
 Set `[fleet_update] rollout_order = ["canary", "next", ...]` in machine-global
 config to choose the canary; unset keeps host-class declaration order. A name
@@ -3312,6 +3470,11 @@ Reading that failure correctly:
 - **A cheap pre-filter beats a cheaper census.** Every consumer of a pull
   request's checks is gated behind the managed label, so the expensive per-head
   work belongs behind that label rather than spread across every open PR.
+- **Admission never reads a merge state.** It compares heads, labels and the
+  handoff of labelled heads, so its list leaves out `mergeStateStatus`
+  (`ADMISSION_PR_LIST_FIELDS`), and its REST fallback makes no `GET pulls/{n}`
+  per open PR. Every row it sees is `UNKNOWN`; a steward decision needs
+  `PrCensus::Steward`.
 - **A nested connection on the list is refused outright, not slowly.** `gh pr
   list --json commits` expands to `commits` times each commit's `authors`, so a
   100-PR page requests over 1,000,000 possible nodes and GitHub answers
@@ -3593,6 +3756,10 @@ title, and a branch that had merged its base at the tip as "Merge
 remote-tracking branch …". When the base ref is unreachable the tip walk is the
 fallback, and it skips `Merge ` subjects. `pr.body.attribution` appends a
 closing line once (not if a commit body already carries it).
+`shipyard pr --body` reaches `create_pr` as `PrBody::Given`, which is sent as it
+is. Only `PrBody::Composed` gets the size note. Keep new automatic lines on the
+composed side: a caller that passes `--body` counts on its text being exact.
+
 `--body-append` (on `pr` and `ship`) reads the live body after the provenance
 hook and writes it back once with the text inserted before `<!-- whence `,
 through `pr_text::apply_body_append`; an `@file` is read at dispatch, before
@@ -4476,9 +4643,11 @@ There the steward merges an owned head with `mergePullRequest`
 (`expectedHeadOid` = that head, `MERGE`) through the ordinary `gh`/`ghapp` path,
 only when every required check (from the live ruleset) is green at that head,
 the exact-head approval gate returns `Approved` (`NotRequired` is refused), and
-GitHub reports it `CLEAN`, or `UNSTABLE` under an advisory list. `UNSTABLE`
-means every required rule is met and some other check is red or pending (an
-unmet required rule is `BLOCKED`). The steward merges such a head only when
+GitHub reports it `CLEAN`, or `UNSTABLE` under an advisory list. The steward
+runs any [configured merged-tree invariants](references/merge-steward.md#merged-tree-invariants)
+before admitting the approved head.
+`UNSTABLE` means every required rule is met and some other check is red or
+pending (an unmet required rule is `BLOCKED`). The steward merges such a head only when
 the base's `.shipyard/config.toml` sets `[auto_merge] unstable_advisory_checks
 = ["zizmor (report only)"]` and that list names (exact, case-sensitive
 name) every check on the head that no required rule selects and that is red
@@ -4766,6 +4935,14 @@ take the same immutable work item with `--transfer-agent-owner` plus explicit
 `--agent-provider` and `--agent-session-id`. The transfer cannot change the
 head, workstream, context, or disposition and increments the durable ownership
 generation; ordinary invocations never adopt another session implicitly.
+
+On a managed PR, the apply-mode steward carries forward an existing receipt
+when GitHub confirms that the current head descends from the recorded head on
+the same PR branch. It preserves the workstream, repair route, and origin.
+If it cannot establish that lineage, `handoff_missing` stays in effect and the
+relay pages the owner or lead once for that head. Review and CI still apply
+to the current head.
+
 The apply-mode steward inventories all other open PRs as `unmanaged`, adds the
 explanatory `shipyard:unmanaged` label, but never enqueues, reruns, cancels, or
 signals recovery for them.
@@ -5281,7 +5458,8 @@ alone is not infra; a cancelled check is placed by comparison.
 (`[auto_merge] infra_only_same_head_retry`, default on with a merge queue): only
 infra clears a check (a runner conclusion or `cancelled`, a lost-runner
 annotation, a network/interruption signature, or a step-timeout / HTTP 5xx /
-rate-limit / runner-shutdown line at the failing step,
+rate-limit / CMake failed-download diagnostic with an exact 500, 502, 503 or
+504 status in the same diagnostic / runner-shutdown line at the failing step,
 `INFRA_STEP_SIGNATURES`; the widened readings and `cancelled` also need the same
 check passed on the head); "passed on the head" alone and "fails on the base"
 no longer do (except a listed `[auto_merge] known_flaky_tests` name, when the
@@ -7363,6 +7541,12 @@ Shipyard telemetry.
 
 ## Pull request size norm
 
+`shipyard ship` checks size before target preparation and claim fencing. It uses
+the existing PR's actual base, fetches missing refs and pins all reads to commits.
+Unavailable comparisons or identity drift refuse as `unverified-size`. JSON
+`needs-split` (exit 2) reports `changed_lines` and either `refusal_threshold` or
+`changed_files` plus `file_limit`; the line result wins when both limits trip.
+
 `shipyard pr` counts substantive changed lines against the base, excluding generated files, lockfiles, vendored paths, fixtures, and version files, plus any `[pr.size] exclude_globs` in `.shipyard/config.toml` (configured globs add to the built-in exclusions and never replace them). Over 400 counted lines it warns with the measured first-review HOLD rates and suggests a stack. Over 1,000 counted lines, or over the reviewer packet's 150 changed files, it refuses to open the pull request (exit 2) unless the repository is listed in `[pr.size] exempt_repositories`; a stack slice opened with `--stacked-on` names its parent's head branch as `--base`, so only the slice's own lines count against the same limit. Thresholds come from `[pr.size] warn_threshold` and `refuse_threshold` only; no flag or environment variable bypasses the refusal. The policy comes from the machine-global config and `.shipyard/config.toml` at `origin/<base>`; the branch's own copy and the local overlay are ignored (a differing `[pr.size]` prints a warning). `shipyard pr-size [--base <b>] [--stack-base <pr>]` runs the same check alone. A refusal after `--fold` puts the branch back at its pre-fold commit, and a diff that cannot be counted refuses rather than opening the pull request. The count and the active thresholds are printed in the pull request body. The guard also reports the lines it excludes under base-declared `[review] generated_paths`, which name one exact `path` or a whole `dir`; an index listed in `[review] generated_index_inputs` may gain new JSON entries without voiding them. See [Generated paths](../../docs/generated-paths.md) for the schema and voiding rules.
 
 The `Verify generated changelog` step of `Test macOS ARM64` checks a changed
@@ -7407,7 +7591,7 @@ In JSON, `baseline.exit` is the existing report-completeness field and
 
 ## Duplicate check recency
 
-When a required context has several observations (reruns), the steward, queue observer, reconcile and landing verdict pick the newest by monotonic id (check-run id, i.e. the Actions job id, or status id), never by timestamp alone: a clock change such as the repeated DST hour can stamp an older attempt later. Ids decide only when both sides have one; otherwise the timestamp does (`cmp_id_then_time`).
+When a required context has several observations (reruns), same-surface selectors order identified terminal observations by monotonic ID and order ID-less observations by timestamp. For a cancellation paired with a success, the steward uses the observation timestamp so a later successful rerun can replace an interrupted one; a terminal failure always outranks cancellation. The steward keeps identified and ID-less groups separate so an ID-less pending or failure cannot let a lower-ID success hide a higher-ID failure. Cross-surface winners fail closed: any non-green evidence outranks green evidence. Other selectors must document any different interruption policy at their own seam.
 
 ## Transient check observation failures
 
@@ -7438,6 +7622,14 @@ while the later PR's listed head is approved with no HOLD, or once the shared
 commits are on the base. A later PR whose head merely contains the earlier
 head gets no shortcut: ancestry cannot say which PR introduced a shared commit.
 
+## Work-item status
+
+`shipyard supervise status` reads the local work-item store and lists each
+item's repository, owner, state, age since registration, and next action.
+Use `shipyard supervise status --json` for the stored records, including the
+committed head and lease timestamps. Both forms leave work items and leases
+untouched.
+
 ## Release-readiness canary
 
 `[release.canary]` in a repo's `.shipyard/config.toml` opts it into a daily,
@@ -7455,6 +7647,36 @@ New repositories may use SHA-256 object IDs (64 hex characters); existing ones s
 
 Changes to Shipyard steward behavior must carry this note or a reviewed skill-sync exception so the version-and-skill gate records the operational impact.
 
+Landing alarms persist their alert receipts before relay delivery and record successful delivery in the flow-monitor ledger. The evaluator requires the `landing` section so queue ejections, queued drafts, and unmoved bases remain visible across passes.
+
+Kept-repair tests build a real repository and store through one helper before
+calling repair logic, so each test exercises the same persistence and remote
+setup.
+
+Solo-entry holds keep a queued merge-group entry while required checks are
+pending or successful. The steward may dequeue it at the hold limit only after
+a required check is red, and it stops re-enqueueing after the configured
+attempt cap.
+
+The pre-gate PR size command reports `needs-split` for an over-limit diff and
+returns a refusal exit code. Relay sentinel classification keeps approved PRs
+with failed, cancelled, timed-out, or action-required checks in the repair
+queue so a stale approval cannot hide a red check.
+
+The durable owner-request work queue is exposed through `shipyard work add`,
+`list`, `claim`, and `done`. Keep its records in the supervisor's durable
+store, require requester, repository, acceptance, owner, next action, and
+deadline fields, and retain the no-owner-after-30-minutes check when changing
+the intake surface.
+
+The relay stall sentinel identifies candidate surfaces from `cmux tree`, then
+reads each candidate's current `cmux read-screen` output before classifying a
+stall. Keep per-host read budgets bounded so a slow SSH route cannot starve
+other configured hosts, and resolve a bare `PR N` only when the surface has one
+configured repository.
+
+The steward's duplicate selector uses ID order for identified same-surface rows, timestamp groups for ID-less rows, and fail-closed cross-surface outcomes.
+
 The opt-in target tests in `src/app/ship_cmd/opt_in_target_tests.rs` assert the
 CI stack size supplied by `.cargo/config.toml`. Keep the assertion and the
 `RUST_MIN_STACK` value aligned when changing either file; `force = true` keeps
@@ -7468,17 +7690,43 @@ explicit paths mapped to another skill, such as the external-contributor
 review documents, remain governed by that mapping. `scripts/skill_path_map.json`
 is the map.
 
+### Review event trigger integrity
+
+Repositories using the permissionless review trigger can pin the trusted
+Git blob with `REVIEW_VERDICT_TRIGGER_BLOB` in the default branch's verdict
+step. This blocks approval if the head removes or changes the trigger,
+including when approval arrives through a comment. Use the exact reviewed
+100644 file from the default branch. Hold admission through activation
+and rotation until all open heads have fresh pinned verdicts. See the [activation and rotation
+procedure](../../docs/review-verdict-status.md#pin-the-review-trigger).
+
 ### `governance onboard`
 
-`shipyard governance onboard --repo OWNER/NAME` prints a read-only plan:
-preflight, render hashes, bounded waits, observed rulesets and the per-PR
-review-verdict sweep. `--apply` is not implemented yet and refuses; the plan
-performs GET requests only and stops with exit 9 on any failed read. The
-protected base may enable `[auto_merge] fleet_review_required = true`, which
-requires review exactly as `REVIEW_REQUIRED_REPOS` membership does, in both
-the Rust policy and `ghapp_queue_arm_guard.py`; the compiled list remains a
-floor. The rendered onboarding PR is limited to the two review-verdict
-workflows and the named config keys.
+On an unprotected bootstrap branch, the expected GitHub `Branch not protected`
+404 response is treated as an absent check configuration; other 404 and
+credential responses remain errors.
+
+The rendered review-verdict workflow includes the reviewed trigger blob
+identifier so a generated onboarding PR cannot silently drop trigger-integrity
+protection.
+
+`shipyard governance onboard --repo OWNER/NAME` prints a read-only plan and
+exits 9 if a GitHub read fails.
+An absent contents file is accepted when `ghapp` returns GitHub's exact
+not-found response; credential failures and other unreadable responses still
+stop the plan.
+
+Add `--apply --through preflight` to check an owned fleet repo before writing.
+Apply uses `ghapp`, also checks `ghread` access for Generous-Corp, and takes the
+steward lock under a 30-minute deadline. The stop is required. Use `pr` to open
+or reuse the unarmed PR with the two review-verdict workflows and the Shipyard
+config changes. Use `approved` to wait for an independent stamped approval on
+that head, or `green` to also verify the rendered bytes, required checks, and
+mergeability. `merged` can merge that exact head. Enrollment is a separate step.
+
+A working required `review-verdict` workflow uses ordinary steward admission.
+Bootstrap can set aside only the Actions-bound `review-verdict` check when the
+workflow is missing or cannot start. All other required checks still apply.
 
 ## In-process steward reads (`src/github_read`)
 
@@ -7601,3 +7849,59 @@ A failed or skipped gate never skips the test. Details are in
 # Test-cache `test backtest`
 
 `shipyard test backtest` replays a result store through the trust judge, judging each record against only earlier ones, and counts failed runs the judge would have hidden (`would_skip_failed`). It is a simulation against present-day `origin/main`, pooled across classes, so it reports counts and the 3/n bound (clamped to 1) as advisory and always withholds graduation. Unknown ancestry or a missing protected ref is an error, never "nothing landed". Details: `docs/test-cache.md`.
+
+### Park a goal on a dependency
+
+Use `shipyard wait-for --pr OWNER/REPO#NUMBER --state merged --resume "Continue the release" --notify SURFACE`
+and keep the returned wait ID. Use `--state actionable` for a PR that needs
+attention, `--state closed` for either PR closure or merge, `--issue OWNER/REPO#NUMBER
+--state closed` for issue closure, or `--release OWNER/REPO@TAG` for publication.
+`--state left-queue` ends when a queued PR merges, closes or is ejected, and says
+which. `--checks OWNER/REPO#NUMBER@FULL_SHA` ends when no check on that head is
+running, and names the failed ones; a pending review gate does not hold it.
+`--run OWNER/REPO@RUN_ID` ends when that workflow run completes.
+Run `shipyard waits --surface SURFACE` to see open waits. They are kept in
+`wait-registry-v2.json`. "The waits are now in wait-registry-v2.json" means that this
+binary or relay is older than the installed one: restart it.
+
+Run `shipyard agent register --surface SURFACE --goal "TEXT"` when starting a
+goal. Before ending a blocked turn, name a gate ticket, wait ID, or the issue
+holding the owner-decision ask. Keep working on independent items. The Shipyard
+daemon on the registering host checks open waits every 2 minutes, with no relay needed,
+and sends resume or blocker guidance through cmux. A wake that
+could not be sent is retried, and the repository's lead gets it when the session is
+gone. After its budget, 24 hours by default, a wait ends and the session is told so.
+When this host's `wait-registry-v2.json` cannot be read or written, no wait fires: the
+error is on the daemon's stderr, and in `wait-watch.json` next to it when that can be
+written. Every lead on the host is told after 10 minutes.
+
+# Merge-only approval carry
+
+`head_approval` may carry an APPROVE verdict across a base merge when the reviewed
+head is an ancestor, the PR diffs have the same `git patch-id --stable`, and
+the blob or clean merge-tree proof passes. The carry receipt records both heads
+and the SHA-256 digest of each PR diff for audit. A HOLD or excluded path
+prevents carry.
+`auto_merge.merge_carry` is enabled by default. A repository can set it to `false`.
+
+# Repair push ownership
+
+Repair and drain-operator lanes always check live claims before pushing, even
+with the optional claim fence off. Unreadable claims refuse a repair push.
+The pre-push hook reads again after the caller's preflight; an unchanged local
+head is not evidence that the remote claim stayed unchanged.
+
+# Durable lane intake
+
+Run `shipyard work submit-lane --lane /absolute/lane` after committing the clone
+in that directory. Intake validates `lane-result.json`, stores the exact head,
+tree, base and PR body, and retains the commit under a local pending ref.
+`shipyard work list --json` shows the durable record. Retrying the same input
+returns the same record; conflicting metadata is refused.
+
+Lane custody has no expiring agent lease. Generic claim and completion commands
+cannot release it. Intake does not run gates, push, open a PR, or establish a
+remote repair claim. The existing host finisher remains required for publication.
+The recorded gate command is untrusted metadata and must not be executed as policy.
+
+Kept-repair tests pass the explicit retry count to `keep_and_announce`. Replacement tests expect the release comment for the prior owner before the new pending-head announcement.

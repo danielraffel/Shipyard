@@ -1316,8 +1316,10 @@ esac
 /// whole query, which stopped every runner admission precheck.
 #[test]
 fn open_pr_list_fields_carry_no_nested_or_heavy_connections() {
-    use crate::app::merge_steward_cmd::observation::OPEN_PR_LIST_FIELDS;
-    let fields: Vec<&str> = OPEN_PR_LIST_FIELDS.split(',').collect();
+    use crate::app::merge_steward_cmd::observation::{
+        ADMISSION_PR_LIST_FIELDS, OPEN_PR_LIST_FIELDS,
+    };
+    let mut fields: Vec<&str> = OPEN_PR_LIST_FIELDS.split(',').collect();
     for forbidden in [
         "commits",
         "statusCheckRollup",
@@ -1353,6 +1355,9 @@ fn open_pr_list_fields_carry_no_nested_or_heavy_connections() {
             "isCrossRepository",
         ]
     );
+    let admission: Vec<&str> = ADMISSION_PR_LIST_FIELDS.split(',').collect();
+    fields.retain(|field| *field != "mergeStateStatus");
+    assert_eq!(admission, fields);
 }
 
 #[cfg(unix)]

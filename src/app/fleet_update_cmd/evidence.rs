@@ -296,15 +296,40 @@ pub(super) fn classify_update_failure(output: &Output) -> PlanExecutionError {
     let refused_marker = String::from_utf8_lossy(&output.stderr)
         .lines()
         .any(|line| line.trim() == auth_support::ACTIVATION_REFUSED_MARKER);
-    if code == Some(auth_support::ACTIVATION_REFUSED_EXIT_CODE) && refused_marker {
-        return PlanExecutionError::Failed(format!(
+    let detail = if code == Some(auth_support::ACTIVATION_REFUSED_EXIT_CODE) && refused_marker {
+        format!(
             "refused to activate: the staged shipyard binary is not signed with Developer ID \
              as identifier {} by team {}; the active generation is unchanged",
             crate::release_identity::RELEASE_IDENTIFIER,
             crate::release_identity::RELEASE_TEAM,
-        ));
+        )
+    } else if let Some(code) = code {
+        format!("update command exited {code}")
+    } else {
+        format!("update command ended with {}", output.status)
+    };
+    let mut diagnostics = Vec::new();
+    for (stream, bytes) in [("stderr", &output.stderr), ("stdout", &output.stdout)] {
+        let cleaned = crate::diagnostics::strip_ansi_and_groups(&String::from_utf8_lossy(bytes));
+        let cleaned: String = cleaned
+            .chars()
+            .filter(|ch| !ch.is_control() || matches!(ch, '\n' | '\t'))
+            .collect();
+        // Redact before truncating so a token at the cut keeps its prefix for matching.
+        let redacted = crate::gh::redact_token_like_text(&cleaned);
+        let start = redacted.ceil_char_boundary(redacted.len().saturating_sub(2048));
+        let tail = redacted[start..]
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !tail.is_empty() {
+            diagnostics.push(format!("{stream} tail: {tail}"));
+        }
     }
-    PlanExecutionError::Failed(format!("update command exited {}", code.unwrap_or(-1)))
+    if diagnostics.is_empty() {
+        diagnostics.push("host produced no diagnostic output".to_owned());
+    }
+    PlanExecutionError::Failed(format!("{detail} ({})", diagnostics.join(", ")))
 }
 
 fn run_bounded_output(

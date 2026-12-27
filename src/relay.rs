@@ -40,7 +40,9 @@ pub(crate) mod config;
 pub(crate) mod dwell_delivery;
 mod legacy;
 pub(crate) mod pass;
+pub(crate) mod sentinel;
 pub(crate) mod transport;
+pub(crate) mod waits;
 
 #[cfg(test)]
 mod tests;
@@ -97,6 +99,8 @@ pub(crate) struct PrDigest {
     pub(crate) verdict: Option<String>,
     #[serde(default)]
     pub(crate) claim: Option<Claim>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pending_head: Option<crate::work_claim::PendingHead>,
     /// The merged pull request whose head was this one's base.
     #[serde(default)]
     pub(crate) stacked_base_merged: Option<u64>,
@@ -245,6 +249,9 @@ impl RelayEvent {
                     "{head}:{}",
                     base_pr.map_or("?".to_owned(), |n| n.to_string())
                 )
+            }
+            Self::Overdue { state, head, .. } if state == "handoff_missing" => {
+                head.to_ascii_lowercase()
             }
             Self::Overdue {
                 state,
@@ -436,7 +443,7 @@ pub(crate) fn derive_events(old: Option<&PrDigest>, new: &PrDigest) -> Vec<Relay
         });
     }
     if let Some(claim) = &new.claim
-        && old.claim.as_ref() != Some(claim)
+        && (old.claim.as_ref() != Some(claim) || old.pending_head != new.pending_head)
     {
         events.push(RelayEvent::ClaimTaken {
             by: claim.by.clone(),
@@ -469,7 +476,12 @@ pub(crate) fn derive_events(old: Option<&PrDigest>, new: &PrDigest) -> Vec<Relay
 /// has no history to compare with, so its first sighting is judged by its
 /// state, or a HOLD that landed before the relay looked would reach nobody.
 pub(crate) fn actionable_now(digest: &PrDigest) -> Vec<RelayEvent> {
-    if digest.state != "OPEN" {
+    if digest.state != "OPEN"
+        || digest
+            .pending_head
+            .as_ref()
+            .is_some_and(|pending| pending.live)
+    {
         return Vec::new();
     }
     let head = digest.head.clone();
@@ -502,6 +514,13 @@ pub(crate) fn actionable_now(digest: &PrDigest) -> Vec<RelayEvent> {
 /// owner: what needs an author's action at the head it is on now, never a
 /// merge, a green check, a claim, or a fact about a head that has moved.
 pub(crate) fn needs_an_owner(event: &RelayEvent, digest: &PrDigest) -> bool {
+    if digest
+        .pending_head
+        .as_ref()
+        .is_some_and(|pending| pending.live)
+    {
+        return false;
+    }
     let at_head = |head: &String| digest.state == "OPEN" && *head == digest.head;
     match event {
         RelayEvent::Verdict { verdict, head } => verdict == "HOLD" && at_head(head),
@@ -534,6 +553,16 @@ pub(crate) fn refuses_verdict_text(text: &str) -> bool {
             .expect("regex")
     });
     re.is_match(text)
+}
+
+/// `text` when it is short and plain enough to quote in a message typed at an
+/// agent, else `None`. A pull request names its own jobs, workflows and
+/// branches, so such a name could carry an instruction, or a verdict that
+/// makes [`refuses_verdict_text`] drop the whole message.
+pub(crate) fn quotable(text: &str) -> Option<&str> {
+    let plain = |c: char| c.is_ascii_alphanumeric() || " _-.:/#@()".contains(c);
+    (!text.is_empty() && text.len() <= 80 && text.chars().all(plain) && !refuses_verdict_text(text))
+        .then_some(text)
 }
 
 /// A comment author whose verdict or claim the relay repeats: a repository
@@ -598,7 +627,14 @@ fn is_relay_message(body: &str) -> bool {
 
 /// Verdict at `head`, newest trusted repair claim, and newest comment time
 /// not written by the relay.
-fn scan_comments(pr: &Value, head: &str) -> (Option<String>, Option<Claim>, Option<String>) {
+fn scan_comments(
+    pr: &Value,
+    head: &str,
+) -> (
+    Option<String>,
+    Vec<crate::work_claim::HeldClaim>,
+    Option<String>,
+) {
     let comments = pr
         .pointer("/comments/nodes")
         .and_then(Value::as_array)
@@ -647,26 +683,24 @@ fn scan_comments(pr: &Value, head: &str) -> (Option<String>, Option<Claim>, Opti
             fleet_bot: false,
         });
     }
-    // The newest claim still held after releases and takes, read the way the
-    // push fence reads it. Comment text reaches an agent's prompt: keep only
-    // plain tokens (a time written with a space is relayed in RFC 3339).
-    let claim = crate::work_claim::held_claims(&claim_comments)
-        .pop()
-        .and_then(|held| {
-            let until = if crate::owner_registry::safe_value(&held.until) {
-                held.until.clone()
-            } else {
-                crate::work_claim::claim_expiry(&held.until)?.to_rfc3339()
-            };
-            (crate::owner_registry::safe_value(&held.owner)
-                && held.owner.len() <= 64
-                && until.len() <= 64)
-                .then_some(Claim {
-                    by: held.owner,
-                    until,
-                })
-        });
-    (verdict, claim, last_comment_at)
+    (
+        verdict,
+        crate::work_claim::held_claims(&claim_comments),
+        last_comment_at,
+    )
+}
+
+fn relay_claim(held: crate::work_claim::HeldClaim) -> Option<Claim> {
+    let until = if crate::owner_registry::safe_value(&held.until) {
+        held.until
+    } else {
+        crate::work_claim::claim_expiry(&held.until)?.to_rfc3339()
+    };
+    (crate::owner_registry::safe_value(&held.owner) && held.owner.len() <= 64 && until.len() <= 64)
+        .then_some(Claim {
+            by: held.owner,
+            until,
+        })
 }
 
 /// Fold one `pullRequest` GraphQL node into a digest. `None` for a missing
@@ -675,6 +709,7 @@ pub(crate) fn summarize(
     node: Option<&Value>,
     default_branch: &str,
     review_gates: &BTreeSet<String>,
+    now: DateTime<Utc>,
 ) -> PrDigest {
     let Some(pr) = node.filter(|v| !v.is_null()) else {
         return PrDigest {
@@ -689,6 +724,7 @@ pub(crate) fn summarize(
             red: Vec::new(),
             verdict: None,
             claim: None,
+            pending_head: None,
             stacked_base_merged: None,
             last_comment_at: None,
             node_id: String::new(),
@@ -696,7 +732,19 @@ pub(crate) fn summarize(
     };
     let text = |key: &str| pr.get(key).and_then(Value::as_str).unwrap_or("").to_owned();
     let head = text("headRefOid");
-    let (verdict, claim, last_comment_at) = scan_comments(pr, &head);
+    let (verdict, claims, last_comment_at) = scan_comments(pr, &head);
+    let pending_head = crate::work_claim::pending_head(&claims, &head, now);
+    let claim = if let Some(pending) = pending_head.as_ref().filter(|pending| pending.live) {
+        Some(Claim {
+            by: pending.owner.clone(),
+            until: pending.until.clone(),
+        })
+    } else {
+        claims
+            .into_iter()
+            .rfind(|claim| claim.pending_head.is_none())
+            .and_then(relay_claim)
+    };
     let contexts = pr
         .pointer("/commits/nodes/0/commit/statusCheckRollup/contexts/nodes")
         .and_then(Value::as_array)
@@ -756,6 +804,7 @@ pub(crate) fn summarize(
         red,
         verdict,
         claim,
+        pending_head,
         stacked_base_merged,
         last_comment_at,
         node_id: text("id"),
@@ -769,6 +818,9 @@ pub(crate) fn next_step(digest: &PrDigest, pr: u64) -> String {
     }
     if digest.state == "CLOSED" {
         return "closed without merging; check whether it was superseded".to_owned();
+    }
+    if let Some(next) = pending_step(digest) {
+        return next;
     }
     if digest.merge == "DIRTY" {
         return format!(
@@ -807,6 +859,17 @@ pub(crate) fn next_step(digest: &PrDigest, pr: u64) -> String {
         .to_owned()
 }
 
+fn pending_step(digest: &PrDigest) -> Option<String> {
+    let pending = digest
+        .pending_head
+        .as_ref()
+        .filter(|_| digest.state == "OPEN")?;
+    if pending.live {
+        return Some(pending.waiting(Utc::now()));
+    }
+    (!actionable_now(digest).is_empty()).then(|| pending.recovery())
+}
+
 /// The one line delivered for a batch of `events`. `steward_next` is the
 /// steward tick's `next_action` for this head, when fresh.
 pub(crate) fn render_message(
@@ -821,10 +884,12 @@ pub(crate) fn render_message(
         .map(RelayEvent::describe)
         .collect::<Vec<_>>()
         .join("; ");
-    let next = steward_next.map_or_else(
-        || next_step(digest, pr),
-        |text| format!("(steward) {}", text.trim()),
-    );
+    let next = pending_step(digest).unwrap_or_else(|| {
+        steward_next.map_or_else(
+            || next_step(digest, pr),
+            |text| format!("(steward) {}", text.trim()),
+        )
+    });
     let verdict = digest.verdict.as_deref().unwrap_or("none");
     let text = format!(
         "{MESSAGE_PREFIX} {repo}#{pr} {what}. Now: state={} merge={} checks={:?} review={verdict} \
@@ -859,7 +924,7 @@ pub(crate) const MAX_PRS_PER_QUERY: usize = 10;
 /// One repository's query: the default branch, every number in `numbers`
 /// and, with `discover`, the bodies of the open pull requests (newest
 /// first), whose owner markers name owners registered on other hosts.
-pub(crate) fn repo_query(numbers: &[u64], discover: bool) -> String {
+pub(crate) fn repo_query(numbers: &[u64], discover: bool, watches: &str) -> String {
     let fields = numbers
         .iter()
         .map(|n| pr_fields(*n))
@@ -872,7 +937,7 @@ pub(crate) fn repo_query(numbers: &[u64], discover: bool) -> String {
     };
     format!(
         "query($owner:String!,$name:String!){{repository(owner:$owner,name:$name){{\
-         defaultBranchRef{{name}} {open} {fields}}}}}"
+         defaultBranchRef{{name}} {open} {fields} {watches}}}}}"
     )
 }
 
@@ -881,6 +946,7 @@ pub(crate) fn repo_query(numbers: &[u64], discover: bool) -> String {
 pub(crate) struct RepoRead {
     pub(crate) default_branch: String,
     pub(crate) prs: BTreeMap<u64, Option<Value>>,
+    pub(crate) waits: BTreeMap<String, Value>,
     /// Open pull-request bodies that carry an owner marker, by number.
     pub(crate) markers: BTreeMap<u64, String>,
     /// Open, non-draft pull requests with no owner marker (newest first):
@@ -895,6 +961,7 @@ pub(crate) fn fetch(
     repo: &str,
     numbers: &[u64],
     discover: bool,
+    watches: &str,
 ) -> Result<RepoRead, String> {
     let (owner, name) = repo
         .split_once('/')
@@ -910,7 +977,10 @@ pub(crate) fn fetch(
             "api".to_owned(),
             "graphql".to_owned(),
             "-f".to_owned(),
-            format!("query={}", repo_query(chunk, with_discovery)),
+            format!(
+                "query={}",
+                repo_query(chunk, with_discovery, if index == 0 { watches } else { "" })
+            ),
             "-f".to_owned(),
             format!("owner={owner}"),
             "-f".to_owned(),
@@ -960,6 +1030,22 @@ pub(crate) fn fetch(
             }
             read.prs.insert(*number, node);
         }
+        if index == 0
+            && !watches.is_empty()
+            && let Some(fields) = repository.as_object()
+        {
+            for (alias, node) in fields {
+                if wait_alias(alias)
+                    && !value["errors"].as_array().is_some_and(|errors| {
+                        errors.iter().any(|error| {
+                            error.pointer("/path/1").and_then(Value::as_str) == Some(alias)
+                        })
+                    })
+                {
+                    read.waits.insert(alias.clone(), node.clone());
+                }
+            }
+        }
         if with_discovery {
             for node in repository
                 .pointer("/open/nodes")
@@ -987,9 +1073,21 @@ pub(crate) fn fetch(
     Ok(read)
 }
 
+pub(crate) fn wait_alias(field: &str) -> bool {
+    ["waitItem", "waitRelease", "waitQueue", "waitChecks"]
+        .iter()
+        .any(|prefix| {
+            field.strip_prefix(prefix).is_some_and(|suffix| {
+                !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
+            })
+        })
+}
+
+pub(crate) type StewardAction = (String, String, bool);
+
 /// The steward's per-pass report, reduced to what the relay reuses: for each
 /// pull request, the head it judged and its `next_action`.
-pub(crate) fn steward_next_actions(report: &Value) -> BTreeMap<u64, (String, String)> {
+pub(crate) fn steward_next_actions(report: &Value) -> BTreeMap<u64, StewardAction> {
     let mut out = BTreeMap::new();
     for repo in report
         .get("repos")
@@ -1008,7 +1106,11 @@ pub(crate) fn steward_next_actions(report: &Value) -> BTreeMap<u64, (String, Str
                 pr.get("head_sha").and_then(Value::as_str),
                 pr.pointer("/next_action/action").and_then(Value::as_str),
             ) {
-                out.insert(number, (head.to_owned(), action.to_owned()));
+                let actor = pr.pointer("/next_action/actor").and_then(Value::as_str);
+                let actionable = pr["error"].is_null()
+                    && (matches!(actor, Some("author" | "repair" | "owner"))
+                        || pr.pointer("/next_action/stop").and_then(Value::as_bool) == Some(true));
+                out.insert(number, (head.to_owned(), action.to_owned(), actionable));
             }
         }
     }

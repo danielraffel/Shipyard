@@ -548,13 +548,14 @@ close anything. See [superseded-close.md](superseded-close.md).
 | `capacity_queued` | Every pending required check is a check run still queued for a runner, and none has started. The pull request is not blocked: `next_action` is `ci` with `stop: false` and says to take other work. Dwell limits treat it like `required_pending`. |
 | `required_failed:<contexts>` | A required check failed. On a merge-queue base (`red_check_outranks_pending`, see [Ejection guards](#ejection-guards)) this outranks `required_pending`: a red head reads failed while its other checks still run. No red required check is ever admitted, whichever token it reads. When the only red context is the approval context (`review-verdict`), the row names the approval token instead; an apply pass that did not read the gate for that head reads the approval status's own description instead: a HOLD naming this head reads `held:<context>` (repair lane), "no reviewer verdict names head" reads `no_verdict` (reviewer), and only an absent or unrecognised description keeps this token and says so in `blocked_detail` When every failing required check failed only the base's `[derived_files] drift_tests` and a failed run at the head uploaded the expected files, the next action names `shipyard apply-derived --pr N --push` instead (see `docs/apply-derived.md`); the token is unchanged | author or repair lane |
 | `transient_rerun` | The steward is rerunning an interrupted check | steward |
+| `deliberate_cancel` | A required check's run was cancelled on purpose (`shipyard cancel-runs`), and no other required check failed. `blocked_detail` names the run, who cancelled it, until when and why. Not red, never handed to the repair lane. See [Deliberate cancels](deliberate-cancel.md) | whoever cancelled it: `shipyard cancel-runs OWNER/REPO#N --lift` |
 | `merge_state:<STATE>` | GitHub says `DIRTY`, `BEHIND`, `BLOCKED`, `UNSTABLE`, ... On a base with no merge queue, `UNSTABLE` with every required check green is admitted only when each other red or pending check is named in the base's `[auto_merge] unstable_advisory_checks`; `blocked_detail` names the check that holds it | repair lane: merge the base; for `UNSTABLE`, fix or rerun the named check, or list it advisory in the base config if it is report-only |
 | `unstable_failed:<checks>` | `[auto_merge] repair_unstable_reds = true` only (no-queue base): an approved head GitHub holds `UNSTABLE` on red check(s) that are neither required nor in `unstable_advisory_checks` | repair lane: fix the named check(s) like a required red; after two red runs of one check at one head it reads `unstable_red_exhausted:<checks>`, for the coordinator |
 | `ejected_same_head:<cause>` | The queue ejected this exact head and the steward will not re-enqueue it: the failure is the head's, could not be placed, or the head's one retry is spent. `blocked_detail` carries the classifier's reason (the failing job and whether the retry was spent). Read from the same queue state in a dry run and an apply pass; `since` is the removal | repair lane |
 | `ejected_same_head:<cause>:needs_new_head` | The same, under the retry discipline ([Ejection guards](#ejection-guards)): `<cause>` is `failed_checks` with no infrastructure signature, `merge_conflict`, or `invalid_merge_commit`. Only a new head moves it; for `invalid_merge_commit` or `merge_conflict`, merge the base once and push once | author or repair lane |
 | `generated_path_batch:#<n>` | Approved and green, but this head changes a generated path (`[auto_merge] generated_paths`) that queued entry `#<n>` also changes; `blocked_detail` names the shared paths. Not an error: the steward admits it on the first pass after `#<n>` leaves the queue | steward (nothing to do) |
 | `waiting_full_test_tier`, `waiting_enqueue_requirements` | Admission waits on a deferred check tier or a GitHub requirement | CI |
-| `carries_unapproved_commits:#Q` | Approved and green, but carries commits of open pull request #Q, whose head is not approved; `blocked_detail` names the commits | Q's reviewer, or the author: drop Q's commits |
+| `carries_unapproved_commits:#Q` | Approved and green, but carries commits of open pull request #Q, whose head is not approved; `blocked_detail` names the commits | Q's reviewer, or the author: drop Q's commits, or, when this head replaces Q, [close Q into it](superseded-close.md#closing-into-an-approved-open-successor-shipped-guard-only) |
 | `carried_commits_over_cap:#N`, `carried_commits_unreadable` | Whether the head carries unapproved commits could not be proven (an unapproved #N whose own diff is over 250 commits while P has more than 50 commits to probe and #N's head reaches a root of P's commits, or P's commits have more than 50 roots; for a P over 250 commits, an unapproved #N whose own commits are over 250, have more than 50 roots, or exceed P's 100 probes; or a failed read) | author, or next pass |
 | `revalidating` | The head or queue changed during the pass | next pass |
 | `waiting_code_owner:<owners>` | Approved and green, but the base's ruleset requires a code-owner review and no owner `CODEOWNERS` (at the base) assigns to a changed file has approved this exact head. The steward asks GitHub nothing and records no mutation; it posts one comment per head mentioning the owners (`+`-joined in the token). It never reads `reviewDecision`, which is `null` on a base that requires zero approvals even after the owner approves. A team or e-mail owner, or a file the PR author owns, is left to GitHub | code owner |
@@ -571,7 +572,7 @@ close anything. See [superseded-close.md](superseded-close.md).
 | `defect_fix_removed:<reason>` | This exact head was removed from the merge queue for a defect (a `defect-fix` line in the queue-removals ledger, written by the ghapp queue-removal guard or backed by a confirmed steward receipt), so the steward does not enqueue or arm it again; `blocked_detail` names when, from which host, and the note. `defect_fix_removed:unjudged` means the ledger could not be read and this head left the queue after its last good read. A new head is admitted as usual | repair lane: fix the defect and push a new head |
 | `defect_fix_removal_pending` | A saved dequeue intent holds this exact head. The outcome is unresolved | steward reconciles the exact entry |
 | `admitted` | Enqueued or merged this pass (outranks any label) | nobody |
-| `ready` | Approved and green; a dry run would admit it | steward |
+| `ready` | Required checks are green and the dry-run approval gate admits the head. For `wait pr --state actionable` on a base without a required verdict check, this also requires a counting approval for the current head | steward |
 | `draft`, `unmanaged`, `handoff_missing`, `invalid_head`, `direct_merge_refused`, `required_policy_unknown` | The steward does not own or cannot admit it yet | author or config |
 | `unmanaged` on a bot's pull request | A Dependabot or Renovate pull request on a base that does not list the bot in `[auto_merge] adopt_bot_authors`, or whose head is not yet approved and green. A listed bot is adopted, keyed on who opened the pull request, only at a head the exact-head gate returns `Approved` for, with every required check green; never list a shared identity such as `github-actions` | config (opt the base in), else the reviewer |
 | `unmanaged:automation` | A release-automation PR (`release/version-bump` or `release/version-at-land`, labels `automation` and `shipyard:unmanaged`): the release automation lands it | nobody (actor `automation`; the loss report counts it `intentional`) |
@@ -596,6 +597,14 @@ returns the moment the answer is yours: exit 0 with `blocked_on` and
 `next_action` (`actor`, `action`, `stop`), or exit 1 on timeout, which means
 nothing is yours to do yet. A merged, closed, release-base, stacked or
 empty-diff pull request is answered before any admission read.
+
+When the base has no required `review-verdict` check and required checks are
+green, the wait also checks for a trusted verdict on the current head. A HOLD
+returns `held:review-verdict` with a link to the verdict. With no current
+verdict, including when the only approval names an older head, `no_verdict`
+means the PR is waiting for the standing reviewer. If the verdict read fails
+or the comment history is incomplete, the wait reports `approval_unread` and
+retries on its next poll.
 
 A base other than the default is a release base, read
 `release_base:<base>`, when it matches `[merge_steward] release_bases`
@@ -679,9 +688,22 @@ A marker newer than the last visit makes the repository due on the next tick.
 Wake requests take priority over interval visits. Within each group, the
 oldest visits come first. Both groups share the
 `SHIPYARD_STEWARD_COLD_PER_TICK` cap (default 2). The visit stamp consumes
-the wake.
+the wake. It carries the time the visit started, so a wake that arrives while the
+pass runs is due on the next tick.
 
-The cadence line logs `hot=N cold_visited=N cold_deferred=N cold_woken=N`.
+The tick also wakes a cold repository by itself. An approval requests a wake,
+but the last required check can turn green after that wake was consumed. At its
+start the tick asks GitHub, with one GraphQL request per account, for the open
+pull requests of all cold repositories, and wakes a repository when a pull
+request can merge that could not at the previous tick (same head included, if it
+was blocked in between or was waiting on an optional check). It keeps that list in `cold-ready/<owner>_<repo>`. A
+repository it cannot read is not woken and stays on its interval.
+`SHIPYARD_STEWARD_COLD_PROBE=off` turns the question off.
+
+The cadence line logs `hot=N cold_visited=N cold_deferred=N cold_woken=N
+probe_requests=N probe_woke=N probe_unread=N`. `probe_requests` is what the
+question cost, `probe_woke` the repositories it woke and `probe_unread` those
+it could not read.
 `cold_woken` counts wake requests selected within the cap. Without
 `fleet-repos-cold.txt`, or with `SHIPYARD_STEWARD_COLD=off`, every
 repository is visited on every tick.
@@ -742,8 +764,12 @@ known_flaky_tests = []                    # names or `*` globs; empty by default
   runner conclusion (`timed_out`, `startup_failure`, `stale`) or `cancelled`, a
   lost-runner annotation, a network or interruption signature, or, at the
   failing step's own error, GitHub's step-timeout line (`has timed out after`),
-  an HTTP 5xx or `rate limit exceeded` download answer, or the runner's own
-  shutdown lines (`INFRA_STEP_SIGNATURES` in `src/environment_requeue.rs`). A
+  an HTTP 5xx or `rate limit exceeded` download answer, or a CMake failed-
+  download diagnostic ending in `HTTP response code said error` paired with an
+  exact 500, 502, 503 or 504 status in the same diagnostic, or the runner's own
+  shutdown lines (`INFRA_STEP_SIGNATURES` in `src/environment_requeue.rs`).
+  The CMake header, server response, failed-download line and status line must
+  be consecutive. An ambiguous CMake failure cannot use an earlier HTTP error. A
   check that merely passed on the head, or also fails on the base tip, is not
   retried: on Pulp every merge-group-only failure passed on its head; of 23
   same-head retries 12 merged and 9 failed again the same way. The discipline
@@ -1382,8 +1408,10 @@ shape, and an older binary that finds one refuses the whole ledger
   entry: RELEASE WINDOW EXPIRED for <tag>` once and normal admission resumes.
 - **Past its window with the solo entry still in the merge queue, the hold
   stays** (`HOLD EXTENDED`), because letting go would admit the backlog into
-  its push. The queue decides: the entry merges, or the queue removes it. The
-  extension ends at twice `window_minutes` whatever happens.
+  its push. The steward waits for the merge group's required checks to finish.
+  It removes the entry only after a required check is red. A pending or
+  successful check leaves the entry to the queue, and a queue removal ends the
+  attempt.
 - **The hold lets go of a head that cannot be enqueued**: the queue removed
   it (on the next pass, also when its merge group failed before any pass saw
   the entry queued), the enqueue path refused it by name on 3 passes after the gate admitted
@@ -1392,10 +1420,9 @@ shape, and an older binary that finds one refuses the whole ledger
   and counts nothing.
 - **A hold that ended on a head does not engage for that head again.** A new
   head, or another solo pull request, starts the next attempt. A version gets
-  at most 3 attempts, each bounded by `window_minutes`, and an attempt that
-  ends in a merge counts. So the attempts go to the first 3 reconciles after
-  a version bump; later reconciles for that version are admitted like any
-  other pull request.
+  at most 3 attempts. After the third attempt, the steward records the cap,
+  logs it once, ends the hold and admits later reconciles like any other pull
+  request.
 - **A failed release read keeps the last known window** for up to 3 passes in
   a row, so one 5xx does not drop a hold. After that the mode fails open:
   the hold is released and normal admission runs. With no window on record a
@@ -1568,7 +1595,10 @@ is acting on this pass are omitted from the ordinary owner relay.
 
 The steward pages the machine's `[relay.repo."OWNER/REPO"].lead` at level 3
 and higher by default. An author escalation with an active local registration
-and a surface goes to the relay. A PR body marker can take the same route
+and a surface goes to the relay, while one runs on this host: its last sending
+pass finished within three intervals (at least 10 minutes) and
+`relay.steward_tick_dir` is set. Without one the lead gets the page, including
+an alert the relay took and never sent. A PR body marker can take the same route
 when the head branch belongs to the repository and the configured cmux route
 answers. Reviewer and operator escalations stay eligible for lead paging.
 Before paging, the steward checks that the PR is open at the observed head
@@ -1603,7 +1633,8 @@ from the census facts it carries.
 Everything is keyed on (pull request, head). The first pass that judges it
 eligible at a head records `first_eligible_at`, which is never reset while it
 stays open at that head: a verdict re-run, a deferred row, a missing tick or a
-stretch queued or held changes nothing. It is dropped only on a new head or
+stretch queued or held changes nothing. While it waits on
+`deferred_queued_conflict:#N` and #N is queued it does not alert. It is dropped only on a new head or
 once the pull request is no longer open. A pass that judges it eligible
 `approved_stuck` minutes (60; `0` turns it off) or more after
 `first_eligible_at` reports one overdue row naming the `blocked_on`, routed to
@@ -1611,6 +1642,11 @@ the author; it escalates exactly **once per (pull request, head)**, so a second
 stuck episode at the same head does not alert again. Only an `--apply` pass
 marks it, within the per-pass escalation cap, so a dry run (`shipyard wait`)
 never uses it up. Later eligible passes keep reporting it without escalating.
+When no other dwell state covers its `blocked_on` (`revalidating`,
+`merge_state:UNSTABLE`, a conflict with a pull request that has left the queue),
+the steward pages the lead at that one alert, unless a session on this host is
+registered for it and a relay runs here. `page_lead_from_level = 0` turns that off too. An
+`ejected_same_head` token does not page here.
 It reaches people three ways: the overdue feed (once); `shipyard relay` to the
 owning session, or to the repository's lead for an unowned pull request (event
 `overdue`, naming the reason, which is not part of the dedup key); and drain

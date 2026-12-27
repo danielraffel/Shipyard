@@ -69,6 +69,8 @@ pub(super) struct PrCommandArgs {
     pub(super) explicit_arm: bool,
     /// Sibling branches whose own commits are carried onto this branch first.
     pub(super) fold: Vec<String>,
+    /// Forwarded to `ship`: the whole body of a newly opened pull request.
+    pub(super) body: Option<String>,
     /// Forwarded to `ship`: text appended to the pull request body once.
     pub(super) body_append: Option<String>,
     /// Advisory pre-review, run after folding and trailer amends so its
@@ -626,6 +628,7 @@ fn ship_command_args(
         foreground: false,
         arm_auto_merge: args.arm_auto_merge,
         leave_unarmed: args.arm_auto_merge.leaves_unarmed(),
+        body: args.body,
         body_append: args.body_append,
         stacked_on: args.stacked_on,
         not_stacked: args.not_stacked,
@@ -1750,6 +1753,7 @@ mod tests {
             arm_auto_merge: crate::app::cli::ArmRequest::Off,
             explicit_arm: false,
             fold: Vec::new(),
+            body: None,
             body_append: None,
             pre_review: None,
         }

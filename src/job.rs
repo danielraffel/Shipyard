@@ -326,6 +326,15 @@ pub struct RouteAttempt {
     pub attempted_at: DateTime<Utc>,
 }
 
+/// How long a target's validation command has kept saying it did not run.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct DidNotRun {
+    /// First deferral since the command last ran.
+    pub since: DateTime<Utc>,
+    /// Deferrals since then.
+    pub count: u32,
+}
+
 /// Validation job across one or more targets.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Job {
@@ -377,6 +386,10 @@ pub struct Job {
     /// Earliest time the scheduler should retry this job.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scheduler_defer_until: Option<DateTime<Utc>>,
+    /// Targets whose command keeps saying it did not run, by target name. Other
+    /// deferrals leave an entry alone; a result from the command removes it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub did_not_run: BTreeMap<String, DidNotRun>,
     /// Resource claims held or attempted by the queue scheduler.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub resource_claims: Vec<String>,
@@ -416,6 +429,7 @@ impl Job {
             scheduler_defer_reason: None,
             scheduler_defer_count: 0,
             scheduler_defer_until: None,
+            did_not_run: BTreeMap::new(),
             resource_claims: Vec::new(),
             results: BTreeMap::new(),
             kind: None,

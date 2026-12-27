@@ -2,8 +2,7 @@
 //!
 //! `shipyard governance onboard` prints a plan and writes nothing. Every
 //! input is read from GitHub with GET requests, and any read that fails stops
-//! the plan (exit 9) instead of standing in an empty value. The write path
-//! (`--apply`) is not implemented; the CLI refuses it before any read.
+//! the plan (exit 9) instead of standing in an empty value.
 
 use std::collections::BTreeMap;
 
@@ -122,12 +121,15 @@ jobs:
       - name: Post review-verdict
         env:
           GH_TOKEN: ${{ github.token }}
+          REVIEW_VERDICT_TRIGGER_BLOB: @TRIGGER_BLOB@
         run: '"${{ steps.python.outputs.python-path }}" scripts/review_verdict_status.py'
 "#;
 
 /// The rendered permission-less trigger workflow.
 pub const REVIEW_VERDICT_TRIGGER: &str =
     include_str!("../.github/workflows/review-verdict-trigger.yml");
+/// Git blob of the reviewed trigger rendered above.
+pub const REVIEW_VERDICT_TRIGGER_BLOB: &str = "0be8accb45ca427051650a6a77312ab79c602b27";
 
 /// Why a plan stopped.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -309,6 +311,7 @@ pub fn render_review_verdict(pin: &ShipyardPin) -> String {
     REVIEW_VERDICT_TEMPLATE
         .replace("@VERSION@", &pin.version)
         .replace("@COMMIT@", &pin.commit)
+        .replace("@TRIGGER_BLOB@", REVIEW_VERDICT_TRIGGER_BLOB)
 }
 
 /// Render `.shipyard/config.toml`: `existing` with only [`AUTO_MERGE_KEYS`]
@@ -317,8 +320,7 @@ pub fn render_review_verdict(pin: &ShipyardPin) -> String {
 /// (a `true` is never lowered), and `shipyard pr` refuses `false` beside gate
 /// scripts. Every other key, table and comment is kept.
 ///
-/// An empty `signers` or `sessions` keeps the base's own list; when the base
-/// has none either, the render refuses.
+/// Empty inputs use the base's lists or the fleet defaults.
 pub fn render_config(
     existing: Option<&str>,
     signers: &[String],
@@ -336,17 +338,22 @@ pub fn render_config(
             "the base's .shipyard/config.toml does not parse: {error}"
         ))
     })?;
-    let existing_list = |key: &str| -> Option<Vec<String>> {
-        before
-            .get("auto_merge")?
-            .get(key)?
+    let existing_list = |key: &str, defaults: &[&str]| -> Option<Vec<String>> {
+        let Some(value) = before
+            .get("auto_merge")
+            .and_then(|section| section.get(key))
+        else {
+            return Some(defaults.iter().map(ToString::to_string).collect());
+        };
+        value
             .as_array()?
             .iter()
             .map(|value| value.as_str().map(str::to_owned))
             .collect()
     };
     let signers = if signers.is_empty() {
-        existing_list("reviewer_signers").filter(|list| !list.is_empty())
+        existing_list("reviewer_signers", &["pulp-review", "infra-review2"])
+            .filter(|list| !list.is_empty())
     } else {
         Some(signers.to_vec())
     }
@@ -357,7 +364,8 @@ pub fn render_config(
         )
     })?;
     let sessions = if sessions.is_empty() {
-        existing_list("reviewer_stamp_sessions").filter(|list| !list.is_empty())
+        existing_list("reviewer_stamp_sessions", &["fleet-pass-reviewer-*"])
+            .filter(|list| !list.is_empty())
     } else {
         Some(sessions.to_vec())
     }
@@ -524,7 +532,7 @@ pub fn rendered_hashes(review: &str, trigger: &str, config: &str) -> BTreeMap<St
     ])
 }
 
-fn read_json(reader: &dyn GithubReader, path: &str) -> Result<Value, OnboardError> {
+pub(crate) fn read_json(reader: &dyn GithubReader, path: &str) -> Result<Value, OnboardError> {
     reader
         .get_json(path)
         .map_err(OnboardError::Unreadable)?
@@ -554,8 +562,9 @@ pub fn read_all_pages(reader: &dyn GithubReader, path: &str) -> Result<Vec<Value
     )))
 }
 
-/// The first-evaluation sweep: every open, non-draft PR, and whether its head
-/// already carries a `review-verdict` status or Actions check run.
+/// The first-evaluation sweep: every open, non-draft PR. Existing verdicts are
+/// deliberately ignored because onboarding changes the pinned trigger and
+/// every head needs a fresh evaluation under that pin.
 ///
 /// The status is read because a comment-triggered or review-triggered run posts
 /// the status on the head while its own check run lands on the default branch.
@@ -622,7 +631,7 @@ pub fn sweep_rows(
             number,
             head,
             trigger: if existing {
-                "skip-existing"
+                "pull_request_target-refresh"
             } else {
                 "pull_request_target"
             }
@@ -660,6 +669,32 @@ pub fn planned_required_checks(require_checks: &[String]) -> Result<Vec<Value>, 
         .collect())
 }
 
+pub(crate) fn render_files(
+    reader: &dyn GithubReader,
+    request: &OnboardRequest,
+    reference: &str,
+    pin: &ShipyardPin,
+) -> Result<(String, RenderedConfig), OnboardError> {
+    let repo = &request.repo;
+    let read = |path: &str| {
+        reader
+            .get_raw(&format!("repos/{repo}/contents/{path}?ref={reference}"))
+            .map_err(OnboardError::Unreadable)
+    };
+    let existing_config = read(".shipyard/config.toml")?;
+    let mut gate_scripts_present = false;
+    for path in gate_script_paths(existing_config.as_deref()) {
+        gate_scripts_present |= read(&path)?.is_some();
+    }
+    let config = render_config(
+        existing_config.as_deref(),
+        &request.reviewer_signers,
+        &request.stamp_sessions,
+        gate_scripts_present,
+    )?;
+    Ok((render_review_verdict(pin), config))
+}
+
 /// Build the read-only onboarding plan. Only GET requests are made, and the
 /// ownership and argument guards run before the first one.
 pub fn build_plan(
@@ -690,31 +725,8 @@ pub fn build_plan(
         .ok_or_else(|| OnboardError::Unreadable(format!("repos/{repo}: no default_branch")))?
         .to_owned();
     let pin = resolve_pin(reader, &request.shipyard_version)?;
-    let config_path = format!("repos/{repo}/contents/.shipyard/config.toml?ref={default_branch}");
-    let existing_config = reader
-        .get_raw(&config_path)
-        .map_err(OnboardError::Unreadable)?;
-
-    let mut gate_scripts_present = false;
-    for path in gate_script_paths(existing_config.as_deref()) {
-        let path = format!("repos/{repo}/contents/{path}?ref={default_branch}");
-        if reader
-            .get_raw(&path)
-            .map_err(OnboardError::Unreadable)?
-            .is_some()
-        {
-            gate_scripts_present = true;
-            break;
-        }
-    }
-
-    let review = render_review_verdict(&pin);
-    let config = render_config(
-        existing_config.as_deref(),
-        &request.reviewer_signers,
-        &request.stamp_sessions,
-        gate_scripts_present,
-    )?;
+    let reference = crate::required_check_policy::encode_path_segment(&default_branch);
+    let (review, config) = render_files(reader, request, &reference, &pin)?;
     let hashes = rendered_hashes(&review, REVIEW_VERDICT_TRIGGER, &config.text);
     validate_path_allowlist(&hashes.keys().cloned().collect::<Vec<_>>())
         .map_err(OnboardError::Refused)?;
@@ -738,7 +750,7 @@ pub fn build_plan(
     Ok(json!({
         "command": "governance onboard",
         "mode": "plan-only",
-        "apply": "not implemented; this command performs no GitHub writes",
+        "apply": "this plan performs no GitHub writes",
         "repo": repo,
         "profile": request.profile,
         "require_checks": request.require_checks,

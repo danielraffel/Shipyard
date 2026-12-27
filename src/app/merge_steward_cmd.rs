@@ -253,6 +253,11 @@ struct RepoReport {
     /// Advisory diagnostics from CI-health probes; these never make a repo unhealthy.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     ci_health_diagnostics: Vec<String>,
+    /// What the landing alarms read of this pass's observation
+    /// ([`crate::flow_monitor::landing`]). Absent when the repository was not
+    /// observed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    landing: Option<crate::flow_monitor::landing::Facts>,
     /// Dwell-time limits, overdue pull requests and the next-to-admit
     /// ranking ([`dwell_pass`]). Absent when the repository was not observed.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -671,6 +676,7 @@ struct MutationApplyContext<'a> {
     observation: &'a RepoObservation,
     ledger_path: &'a Path,
     mutation_control: &'a MutationControl,
+    pass_deadline: Option<Instant>,
     /// Every exact-head approval verdict this pass read, by PR number: the
     /// head it judged and, when refused, why. The report's `blocked_on` reads
     /// it instead of asking GitHub again.
@@ -734,6 +740,7 @@ pub(crate) use handoff::{
 mod recovery;
 use recovery::{reconcile_management_label, reconcile_recovery_signal};
 mod ci_health;
+mod landing_alarms;
 mod stale_pr_wedge;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1021,7 +1028,7 @@ fn observe_admission_candidates(
     require_authority_fence: bool,
 ) -> Result<(RepoObservation, Vec<RunCancellation>, Vec<u64>), String> {
     with_stable_admission_authority(|| {
-        let observation = observe_repo(actions, repo, base, false)?;
+        let observation = observe_repo_for_admission(actions, repo, base)?;
         let (candidates, blocking_only) = admission_candidates(actions, &observation, labels)?;
         // A read-only verdict has no subsequent mutation to protect. Avoid a
         // second full GitHub census there; the apply path keeps the exact-head
@@ -1039,8 +1046,21 @@ fn refreshed_admission_authority(
 ) -> Result<(Vec<ObservedPr>, BTreeMap<u64, String>), String> {
     let (_, positions, heads, _) =
         merge_queue_snapshot(actions, &observation.repo, &observation.base)?;
-    let mut prs = pull_requests(actions, &observation.repo, &observation.base, &positions)?;
-    hydrate_census_check_identities(actions, &observation.repo, &[], &mut prs)?;
+    let mut prs = pull_requests_for(
+        actions,
+        &observation.repo,
+        &observation.base,
+        &positions,
+        PrCensus::Admission,
+    )?;
+    hydrate_census_check_identities_for(
+        actions,
+        &observation.repo,
+        &[],
+        &mut prs,
+        None,
+        PrCensus::Admission,
+    )?;
     Ok((prs, heads))
 }
 
@@ -1494,7 +1514,6 @@ pub(super) fn admission_clean_command_with_reads<W: Write>(
     );
 }
 
-#[allow(clippy::too_many_lines)]
 pub(super) fn steward_command<W: Write>(
     args: &StewardCommandArgs,
     cwd: &Path,
@@ -1503,6 +1522,32 @@ pub(super) fn steward_command<W: Write>(
     actions: &GitHubActions,
     json_output: bool,
     stdout: &mut W,
+) -> Result<ExitCode, CliFailure> {
+    let runner = crate::relay::transport::ProcessRunner {
+        timeout: Duration::from_secs(40),
+    };
+    steward_with_relay(
+        args,
+        cwd,
+        mode,
+        runtime_paths,
+        actions,
+        json_output,
+        stdout,
+        &runner,
+    )
+}
+
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+fn steward_with_relay<W: Write>(
+    args: &StewardCommandArgs,
+    cwd: &Path,
+    mode: RuntimeMode,
+    runtime_paths: &RuntimePaths,
+    actions: &GitHubActions,
+    json_output: bool,
+    stdout: &mut W,
+    runner: &dyn crate::relay::transport::CmuxRunner,
 ) -> Result<ExitCode, CliFailure> {
     let (mut normalized_args, repos) = normalized_steward_args(args, cwd)?;
     normalized_args.unapproved_dequeue =
@@ -1563,9 +1608,12 @@ pub(super) fn steward_command<W: Write>(
     let mut remaining_preemptions =
         usize::from(!recovery_owned_preemption_budget && ledger.pending_cancellations.is_empty());
     let mut rate_limited: Option<String> = None;
-    for repo in repos {
-        let scope_key = actions.rate_limit_scope_key(&repo);
-        let cooldown_key = pass_budget::rate_limit_cooldown_key(&scope_key, &repo);
+    let started = Instant::now();
+    let mut observed_repos = Vec::new();
+    let mut repo_passes = 0u32;
+    for repo in &repos {
+        let scope_key = actions.rate_limit_scope_key(repo);
+        let cooldown_key = pass_budget::rate_limit_cooldown_key(&scope_key, repo);
         let now_epoch = Utc::now().timestamp();
         if let Some(cooldown) = pass_budget::active_rate_limit_cooldown(
             &ledger.rate_limit_cooldowns,
@@ -1574,7 +1622,7 @@ pub(super) fn steward_command<W: Write>(
         ) {
             unhealthy = true;
             reports.push(deferred_rate_limit_repo_report(
-                &repo,
+                repo,
                 &args.base,
                 cooldown.clone(),
                 &ledger,
@@ -1588,7 +1636,7 @@ pub(super) fn steward_command<W: Write>(
         // are reported unread rather than spending the pass on errors.
         if let Some(error) = rate_limited.as_ref() {
             let cooldown = record_rate_limit_cooldown(
-                &repo,
+                repo,
                 &scope_key,
                 error,
                 &mut ledger,
@@ -1597,12 +1645,12 @@ pub(super) fn steward_command<W: Write>(
             if let Ok(cooldown) = cooldown {
                 unhealthy = true;
                 reports.push(deferred_rate_limit_repo_report(
-                    &repo, &args.base, cooldown, &ledger,
+                    repo, &args.base, cooldown, &ledger,
                 ));
             } else {
                 unhealthy = true;
                 reports.push(unreadable_repo_report(
-                    &repo,
+                    repo,
                     &args.base,
                     &ledger,
                     format!("{}: not observed this pass; {error}", pass_budget::DEFERRED),
@@ -1610,10 +1658,11 @@ pub(super) fn steward_command<W: Write>(
             }
             continue;
         }
+        repo_passes += 1;
         let (report, failed) = steward_repo(
             actions,
             args,
-            &repo,
+            repo,
             &ledger_path,
             &mut ledger,
             &mut remaining_preemptions,
@@ -1629,6 +1678,9 @@ pub(super) fn steward_command<W: Write>(
                 .any(|error| pass_budget::is_rate_limited(error))
         {
             rate_limited = Some(format!("GitHub rate-limited observing {repo}"));
+        }
+        if !observed_repos.contains(&report.repo) {
+            observed_repos.push(report.repo.clone());
         }
         unhealthy |= failed;
         reports.push(report);
@@ -1649,6 +1701,30 @@ pub(super) fn steward_command<W: Write>(
             &mut reports,
             &mut unhealthy,
         );
+    }
+    if args.apply
+        && let Err(error) = landing_alarms::update_flow_monitor(
+            &runtime_paths.state_dir,
+            &runtime_paths.global_dir,
+            &observed_repos,
+            &reports,
+            landing_alarms::send_deadline(
+                started,
+                // Each repository of the pass has a budget of its own.
+                args.pass_budget
+                    .map(|budget| budget.saturating_mul(repo_passes)),
+                Instant::now(),
+            ),
+            runner,
+        )
+    {
+        // Monitoring is a side channel. A failed ledger write must be visible
+        // in the tick output but cannot change merge admission's result.
+        for report in &mut reports {
+            report
+                .errors
+                .push(format!("flow monitor unavailable: {error}"));
+        }
     }
     render_report(stdout, json_output, args.apply, &ledger_path, &reports)?;
     Ok(if unhealthy {
@@ -1909,6 +1985,11 @@ fn steward_repo_observed(
                 (Vec::new(), Vec::new())
             };
             report.ci_health = ci_health;
+            report.landing = Some(landing_alarms::facts_after(
+                &observation,
+                ledger,
+                &report.prs,
+            ));
             record_ci_health(
                 ledger_path,
                 ledger,
@@ -2060,6 +2141,7 @@ fn deferred_rate_limit_repo_report(
         exit_reasons: Vec::new(),
         ci_health: Vec::new(),
         ci_health_diagnostics: Vec::new(),
+        landing: None,
         dwell: None,
         infra_rerun: None,
         red_everywhere: None,
@@ -2098,6 +2180,7 @@ fn unreadable_repo_report(
         exit_reasons: Vec::new(),
         ci_health: Vec::new(),
         ci_health_diagnostics: Vec::new(),
+        landing: None,
         dwell: None,
         infra_rerun: None,
         red_everywhere: None,
@@ -2186,6 +2269,7 @@ fn append_unmatched_recovery_errors(
             exit_reasons: Vec::new(),
             ci_health: Vec::new(),
             ci_health_diagnostics: Vec::new(),
+            landing: None,
             dwell: None,
             infra_rerun: None,
             red_everywhere: None,
@@ -2234,6 +2318,7 @@ fn persist_final_ledger(
             exit_reasons: Vec::new(),
             ci_health: Vec::new(),
             ci_health_diagnostics: Vec::new(),
+            landing: None,
             dwell: None,
             infra_rerun: None,
             red_everywhere: None,
@@ -2289,7 +2374,7 @@ fn append_admission_audit(path: &Path, ledger: &StewardLedger) -> Result<(), Cli
     save_ledger(path, &sidecar)
 }
 
-fn try_acquire_ledger_lock(
+pub(super) fn try_acquire_ledger_lock(
     path: &Path,
 ) -> Result<Option<crate::file_lock::LockedFile>, CliFailure> {
     let lock_path = path.with_extension("json.lock");
@@ -2420,6 +2505,7 @@ pub(super) mod invariants;
 mod ledger;
 mod ledger_merge;
 mod merge_group_stall;
+mod merge_invariants;
 mod mq_stall;
 mod mutation_outcome;
 mod native_arm;
@@ -2437,6 +2523,7 @@ pub(super) mod ready_event;
 mod red_base_ejections;
 mod red_everywhere;
 mod render;
+mod replay_cache;
 mod resume_record;
 mod review_quarantine;
 mod scheduling_loop;
@@ -2448,13 +2535,14 @@ mod structured_holds;
 mod superseded;
 mod terminal_handoff;
 mod unapproved_admission;
+pub(super) use unapproved_admission::check_dequeue_response;
 mod unpark;
 mod unstable_repair;
 pub(super) use carried_commits::STACKED_LABEL_PREFIX;
 pub(super) use infra_rerun::Mode as InfraRerunMode;
 pub(super) use unapproved_admission::DequeueMode;
 // `shipyard advance` reads checks and protection exactly as the steward does.
-pub(super) use observation::{parse_rest_check, parse_rest_status};
+pub(super) use observation::{commit_statuses, parse_rest_check, parse_rest_status};
 pub(super) use render::{is_admin_protection_denied, is_private_free_entitlement};
 
 use cancellation::{
@@ -2593,12 +2681,49 @@ pub(super) fn pr_next_action_snapshot_for_base(
         return Ok(snapshot);
     }
     let observation = observation::observe_pull_request(actions, &settings, &base, &row)?;
-    let (mut pr, merge_state, required_contexts, errors) =
-        single_pr_dry_run(actions, state_dir, global_dir, &observation, number)?;
-    match next_action::red_after_repair(actions, &observation, &pr) {
-        Ok(Some(advice)) => pr.blocked.next_action = Some(advice),
-        Ok(None) => {}
-        Err(status) => snapshot["repair_comment_read"] = json!(status),
+    let inspect_optional_review = expected_base.is_none()
+        && !observation.required_checks.iter().any(|check| {
+            check
+                .context
+                .eq_ignore_ascii_case(crate::merge_steward::DEFAULT_APPROVAL_CONTEXT)
+        });
+    pr_snapshot_for_default_branch(
+        actions,
+        state_dir,
+        global_dir,
+        &observation,
+        number,
+        inspect_optional_review,
+        snapshot,
+    )
+}
+
+fn pr_snapshot_for_default_branch(
+    actions: &GitHubActions,
+    state_dir: &Path,
+    global_dir: &Path,
+    observation: &RepoObservation,
+    number: u64,
+    inspect_optional_review: bool,
+    mut snapshot: Value,
+) -> Result<Value, String> {
+    let (mut pr, merge_state, required_contexts, errors) = single_pr_dry_run(
+        actions,
+        state_dir,
+        global_dir,
+        observation,
+        number,
+        inspect_optional_review,
+    )?;
+    let inspected_review =
+        inspect_optional_review && matches!(pr.decision, StewardDecision::ArmMergeQueue);
+    // The gate read already carries the HOLD and its comment link.
+    if !inspected_review || pr.blocked.blocked_on != "held:review-verdict" {
+        match next_action::repair_advice(actions, observation, &pr) {
+            Ok(Some(advice)) => pr.blocked.next_action = Some(advice),
+            Ok(None) => {}
+            Err(status) => snapshot["repair_comment_read"] = json!(status),
+        }
     }
     let actionable = pr
         .blocked
@@ -2617,8 +2742,32 @@ pub(super) fn pr_next_action_snapshot_for_base(
             Value::from(required_contexts),
         );
         target.insert("pass_errors".to_owned(), Value::from(errors));
+
+        if !inspected_review {
+            apply_author_handoff(target, &pr.decision);
+        }
     }
     Ok(snapshot)
+}
+
+/// Convert a managed review wait into the stable author handoff result.
+fn apply_author_handoff(target: &mut serde_json::Map<String, Value>, decision: &StewardDecision) {
+    let managed = !matches!(
+        decision,
+        StewardDecision::Unmanaged | StewardDecision::HandoffMissing
+    );
+    let reviewer_wait = target
+        .get("next_action")
+        .and_then(|next| next.get("actor"))
+        .and_then(Value::as_str)
+        == Some("reviewer");
+    if managed && reviewer_wait {
+        target.insert(
+            "next_action".to_owned(),
+            serde_json::to_value(next_action::NextAction::none_for_author()).unwrap_or(Value::Null),
+        );
+        target.insert("actionable".to_owned(), Value::Bool(false));
+    }
 }
 
 /// The dry-run admission pass over a one-row observation: the row for
@@ -2631,11 +2780,12 @@ fn single_pr_dry_run(
     global_dir: &Path,
     observation: &RepoObservation,
     number: u64,
+    inspect_optional_review: bool,
 ) -> Result<(PrReport, String, Vec<String>, Vec<String>), String> {
     let ledger_path = state_dir.join("merge-steward.json");
     let mut ledger = load_ledger(&ledger_path).map_err(|error| error.message().to_owned())?;
     let args = single_repo_args(&observation.repo, &observation.base, false);
-    let (report, _, _) = apply_repo_plan(
+    let (report, _, _) = cancellation::apply_repo_plan_with_review(
         actions,
         &args,
         observation,
@@ -2644,6 +2794,7 @@ fn single_pr_dry_run(
         0,
         None,
         Some(global_dir),
+        inspect_optional_review,
     );
     let pr = report
         .prs
@@ -2784,12 +2935,12 @@ fn open_pull_request_for_head(actions: &GitHubActions, repo: &str, branch: &str)
 }
 
 use observation::{
-    active_runs, complete_checks_for_head, fetch_run_jobs, fetch_run_jobs_before, gh_json,
-    gh_json_before, gh_json_timeout, hydrate_census_check_identities,
+    PrCensus, active_runs, complete_checks_for_head, fetch_run_jobs, fetch_run_jobs_before,
+    gh_json, gh_json_before, gh_json_timeout, hydrate_census_check_identities_for,
     hydrate_required_check_identities, hydrate_required_check_identities_before,
-    merge_queue_snapshot, merge_queue_snapshot_before, observe_repo,
+    merge_queue_snapshot, merge_queue_snapshot_before, observe_repo, observe_repo_for_admission,
     observe_repo_with_status_history, parse_job, parse_pr, parse_run, pull_requests,
-    required_checks, resolve_repos,
+    pull_requests_for, required_checks, resolve_repos,
 };
 #[cfg(test)]
 use pr_mutations::mutate_pr;

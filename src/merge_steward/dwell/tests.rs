@@ -23,6 +23,7 @@ fn token(state: DwellState) -> &'static str {
         DwellState::StaleVerdictCheck => "required_failed:review-verdict",
         DwellState::Dirty => "merge_state:DIRTY",
         DwellState::Held => "held",
+        DwellState::HandoffMissing => "handoff_missing",
         DwellState::RequiredNeverRan => "required_never_ran:macos",
         DwellState::ApprovedGreenNotQueued => "ready",
         DwellState::CarriesUnapproved => "carries_unapproved_commits:#7",

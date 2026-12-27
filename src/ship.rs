@@ -785,6 +785,7 @@ fn execute_ship_worker_with_options<D: ShipTargetDispatcher>(
             defer_host_pool_lease_unavailable,
             reclassify_vitals_path: reclassify_vitals_path.as_deref(),
             transient_retry,
+            did_not_run_limit: crate::ship_retry::did_not_run_limit(config),
             config: enable_live_head_monitor.then_some(config),
         },
     )?
@@ -1325,6 +1326,7 @@ fn execute_run_worker_with_options<D: ShipTargetDispatcher>(
             defer_host_pool_lease_unavailable,
             reclassify_vitals_path: reclassify_vitals_path.as_deref(),
             transient_retry,
+            did_not_run_limit: crate::ship_retry::did_not_run_limit(config),
             config: Some(config),
         },
     )?
@@ -1648,8 +1650,8 @@ fn apply_drain_worker_completion(
                 drain_lock,
                 &[QueueDeferredRequeue {
                     job_id,
+                    defer_until: Some(defer_until(Utc::now(), &reason)),
                     reason,
-                    defer_until: Some(defer_until(Utc::now())),
                 }],
             );
             match requeue_result {
@@ -2046,8 +2048,15 @@ pub(crate) fn execute_started_queued_job(
     Ok((envelope.kind, completed))
 }
 
-fn defer_until(now: DateTime<Utc>) -> DateTime<Utc> {
-    now + chrono::Duration::seconds(5)
+/// When a job deferred for `reason` may start again. A validation command that
+/// did not run may refuse at once, so it is asked again once a minute.
+pub(crate) fn defer_until(now: DateTime<Utc>, reason: &str) -> DateTime<Utc> {
+    let seconds = if reason == crate::executor::local::DID_NOT_RUN_REASON {
+        60
+    } else {
+        5
+    };
+    now + chrono::Duration::seconds(seconds)
 }
 
 fn recover_foreground_running_jobs_for_drain(
@@ -2456,6 +2465,8 @@ struct TargetExecOptions<'a> {
     reclassify_vitals_path: Option<&'a Path>,
     /// Same-backend retry budget for transient local `INFRA` blips (default off).
     transient_retry: crate::ship_retry::TransientRetryPolicy,
+    /// How long a target's command may keep saying it did not run.
+    did_not_run_limit: chrono::Duration,
     /// Proven worker configuration used by throttled exact-head cancellation.
     config: Option<&'a LoadedConfig>,
 }
@@ -2637,8 +2648,26 @@ fn execute_targets_with_options<D: ShipTargetDispatcher>(
                     .scheduler_defer_reason
                     .clone()
                     .unwrap_or_else(|| "scheduler_deferred".to_owned());
+                if reason == crate::executor::local::DID_NOT_RUN_REASON {
+                    let now = Utc::now();
+                    if let Some(spent) = job.did_not_run.get(&target.name)
+                        && now - spent.since >= options.did_not_run_limit
+                    {
+                        // Not retried: the limit already covers every attempt.
+                        break did_not_run_failure(result, *spent, now, options.did_not_run_limit);
+                    }
+                    job.did_not_run
+                        .entry(target.name.clone())
+                        .or_insert(crate::job::DidNotRun {
+                            since: now,
+                            count: 0,
+                        })
+                        .count += 1;
+                    queue.update(&job)?;
+                }
                 return Ok(TargetExecutionOutcome::Deferred { job, reason });
             }
+            job.did_not_run.remove(&target.name);
             if let Some(route_attempts) = result.route_attempts.as_deref() {
                 crate::route_shadow::record_dispatch_observation_best_effort(
                     state_dir,
@@ -2690,6 +2719,31 @@ fn execute_targets_with_options<D: ShipTargetDispatcher>(
         .map_err(ShipExecutionError::WarmPool)?;
     }
     Ok(TargetExecutionOutcome::Completed(job))
+}
+
+/// The finished failure for a target whose command said it did not run until
+/// the limit. Nothing was tested, so it is an infrastructure failure.
+fn did_not_run_failure(
+    mut result: TargetResult,
+    spent: crate::job::DidNotRun,
+    now: DateTime<Utc>,
+    limit: chrono::Duration,
+) -> TargetResult {
+    result.status = TargetStatus::Error;
+    result.scheduler_defer_reason = None;
+    result.failure_class = Some(crate::classify::FailureClass::Infra.as_str().to_owned());
+    result.completed_at = Some(now);
+    result.error_message = Some(format!(
+        "{}; gave up after {} deferrals over {} minutes (limit {} minutes)",
+        result
+            .error_message
+            .as_deref()
+            .unwrap_or("validation command did not run"),
+        spent.count,
+        (now - spent.since).num_minutes(),
+        limit.num_minutes()
+    ));
+    result
 }
 
 /// Opt-in, fail-open host-incident reclassification. When enabled (a resolved
@@ -3443,7 +3497,8 @@ mod tests {
     use crate::config::{LoadedConfig, LocalOverlaySource};
     use crate::evidence::EvidenceStore;
     use crate::executor::dispatch::{
-        DispatchValidationRequest, ResolvedBackend, ResolvedTarget, resolve_targets_from_table,
+        DispatchValidationRequest, ResolvedBackend, ResolvedTarget, ResolvedValidation,
+        resolve_targets_from_table,
     };
     use crate::executor::streaming::{ProgressAction, ProgressEvent};
     use crate::host_pool::HostPoolLease;
@@ -5798,6 +5853,7 @@ mod tests {
                 defer_host_pool_lease_unavailable: true,
                 reclassify_vitals_path: None,
                 transient_retry: crate::ship_retry::TransientRetryPolicy::disabled(),
+                did_not_run_limit: chrono::Duration::hours(3),
                 config: None,
             },
         )
@@ -5816,6 +5872,182 @@ mod tests {
         let result = durable.results.get("ubuntu").expect("running result");
         assert_eq!(result.status, TargetStatus::Running);
         assert_eq!(result.scheduler_defer_reason, None);
+    }
+
+    #[test]
+    fn a_command_that_did_not_run_waits_longer_than_a_busy_lease() {
+        let now = Utc::now();
+        let wait = |reason| (super::defer_until(now, reason) - now).num_seconds();
+
+        assert_eq!(wait(crate::executor::local::DID_NOT_RUN_REASON), 60);
+        assert_eq!(wait("host_pool_lease_unavailable"), 5);
+    }
+
+    /// Drives one queued job whose local command is `command`, reopening the
+    /// queue before every attempt as a restarted daemon would.
+    struct DidNotRunJob {
+        temp: tempfile::TempDir,
+        request: super::ShipExecutionRequest,
+        job_id: String,
+    }
+
+    impl DidNotRunJob {
+        fn new() -> Self {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let request = ship_request(vec![local_target("mac", "macos-arm64", temp.path())]);
+            let state_dir = temp.path().join("state");
+            let mut queue = Queue::new(&state_dir).expect("queue");
+            let job_id = submit_ship(&request, &mut queue, temp.path(), &state_dir)
+                .expect("submit")
+                .id;
+            Self {
+                temp,
+                request,
+                job_id,
+            }
+        }
+
+        fn queue(&self) -> Queue {
+            Queue::new(self.temp.path().join("state")).expect("queue")
+        }
+
+        fn job(&self) -> crate::job::Job {
+            self.queue().get(&self.job_id).expect("get").expect("job")
+        }
+
+        /// Move the recorded first deferral `minutes` into the past.
+        fn age(&self, minutes: i64) {
+            let mut job = self.job();
+            job.did_not_run.get_mut("mac").expect("recorded").since -= Duration::minutes(minutes);
+            self.queue().update(&job).expect("update");
+        }
+
+        fn attempt(&mut self, command: &str) -> super::TargetExecutionOutcome {
+            let ResolvedValidation::Local(validation) = &mut self.request.targets[0].validation
+            else {
+                panic!("local validation");
+            };
+            validation.command = Some(command.to_owned());
+            self.attempt_with(&crate::executor::dispatch::ExecutorDispatcher::new(None))
+        }
+
+        fn attempt_with<D: super::ShipTargetDispatcher>(
+            &self,
+            dispatcher: &D,
+        ) -> super::TargetExecutionOutcome {
+            let mut queue = self.queue();
+            let lock = queue.acquire_drain_lock().expect("lock").expect("held");
+            let started = queue
+                .start_pending_jobs_for_drain(&lock, std::slice::from_ref(&self.job_id))
+                .expect("start")
+                .pop()
+                .expect("started");
+            let outcome = execute_targets_with_options(
+                &self.request,
+                &self.temp.path().join("state"),
+                &mut queue,
+                &WarmPool::new(self.temp.path().join("warm_pool.json")),
+                dispatcher,
+                started,
+                super::TargetExecOptions {
+                    cwd: self.temp.path(),
+                    defer_host_pool_lease_unavailable: true,
+                    reclassify_vitals_path: None,
+                    transient_retry: crate::ship_retry::TransientRetryPolicy::with_max_retries(2),
+                    did_not_run_limit: Duration::hours(3),
+                    config: None,
+                },
+            )
+            .expect("targets");
+            if let super::TargetExecutionOutcome::Deferred { reason, .. } = &outcome {
+                let mut first_error = None;
+                super::apply_drain_worker_completion(
+                    &mut queue,
+                    &lock,
+                    &self.job_id,
+                    self.job_id.clone(),
+                    Err(super::ShipExecutionError::SchedulerDeferred(reason.clone())),
+                    &mut first_error,
+                );
+                assert!(first_error.is_none());
+            }
+            outcome
+        }
+    }
+
+    #[test]
+    fn a_command_that_never_runs_is_requeued_until_the_limit_then_fails() {
+        let mut ship = DidNotRunJob::new();
+        for count in 1..=2 {
+            let outcome = ship.attempt("exit 75");
+            assert!(matches!(
+                outcome,
+                super::TargetExecutionOutcome::Deferred { ref reason, .. }
+                    if reason == crate::executor::local::DID_NOT_RUN_REASON
+            ));
+            let job = ship.job();
+            assert_eq!(job.status, JobStatus::Pending);
+            assert_eq!(job.did_not_run["mac"].count, count);
+            assert!(job.scheduler_defer_until.is_some());
+            assert!(job.results.is_empty());
+        }
+        // A busy lease in between neither counts nor restarts the clock.
+        ship.age(179);
+        let recorded = ship.job().did_not_run;
+        ship.attempt_with(
+            &FakeDispatcher::new(TargetStatus::Pending)
+                .with_scheduler_defer("host_pool_lease_unavailable"),
+        );
+        assert_eq!(ship.job().did_not_run, recorded);
+        assert!(matches!(
+            ship.attempt("exit 75"),
+            super::TargetExecutionOutcome::Deferred { .. }
+        ));
+
+        ship.age(1);
+        let super::TargetExecutionOutcome::Completed(job) = ship.attempt("exit 75") else {
+            panic!("the limit must end the job");
+        };
+        let result = only_result(&job);
+        assert_eq!(result.status, TargetStatus::Error);
+        assert_eq!(result.failure_class.as_deref(), Some("INFRA"));
+        assert!(!result.is_scheduler_deferred());
+        assert_eq!(
+            result.error_message.as_deref(),
+            Some(
+                "validation command `exit 75` did not run (exit 75); \
+                 gave up after 3 deferrals over 180 minutes (limit 180 minutes)"
+            )
+        );
+    }
+
+    #[test]
+    fn a_run_that_gives_a_result_clears_the_deferral_clock() {
+        let mut ship = DidNotRunJob::new();
+        ship.attempt("exit 75");
+        ship.age(500);
+        let super::TargetExecutionOutcome::Completed(job) = ship.attempt("exit 7") else {
+            panic!("a real run completes");
+        };
+        assert_eq!(only_result(&job).failure_class.as_deref(), Some("TEST"));
+        assert!(job.did_not_run.is_empty());
+        assert!(ship.job().did_not_run.is_empty());
+    }
+
+    #[test]
+    fn busy_leases_are_never_limited() {
+        let ship = DidNotRunJob::new();
+        let busy = FakeDispatcher::new(TargetStatus::Pending)
+            .with_scheduler_defer("host_pool_lease_unavailable");
+        for _ in 0..3 {
+            ship.attempt_with(&busy);
+        }
+        let job = ship.job();
+        assert_eq!(
+            (job.status, job.scheduler_defer_count),
+            (JobStatus::Pending, 3)
+        );
+        assert!(job.did_not_run.is_empty());
     }
 
     #[test]
@@ -6901,6 +7133,7 @@ mod tests {
                 defer_host_pool_lease_unavailable: false,
                 reclassify_vitals_path: None,
                 transient_retry: policy,
+                did_not_run_limit: Duration::hours(3),
                 config: None,
             },
         )
@@ -7146,6 +7379,7 @@ mod tests {
                 defer_host_pool_lease_unavailable: true,
                 reclassify_vitals_path: None,
                 transient_retry: crate::ship_retry::TransientRetryPolicy::with_max_retries(2),
+                did_not_run_limit: chrono::Duration::hours(3),
                 config: None,
             },
         )

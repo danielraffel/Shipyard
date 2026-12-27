@@ -371,6 +371,7 @@ impl ReaderFixture {
             .args(["-c", &format!("set -Eeuo pipefail\n{script}")])
             .env_clear()
             .env("HOME", self.root.path())
+            .env("TMPDIR", self.root.path())
             .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
             .env("SHIPYARD_GHAPP_GH_BINARY", &self.fake_gh)
             .status()
@@ -399,6 +400,7 @@ impl ReaderFixture {
             .args(["-c", &format!("set -Eeuox pipefail\n{script}")])
             .env_clear()
             .env("HOME", self.root.path())
+            .env("TMPDIR", self.root.path())
             .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
             .env("SHIPYARD_GHAPP_GH_BINARY", &self.fake_gh)
             .output()
@@ -410,6 +412,7 @@ impl ReaderFixture {
             .args(["auth", "status", "--repo", "danielraffel/Shipyard"])
             .env_clear()
             .env("HOME", self.root.path())
+            .env("TMPDIR", self.root.path())
             .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
             .env("SHIPYARD_GHAPP_PYTHON_BINARY", "/usr/bin/python3")
             .env("SHIPYARD_GHAPP_GH_BINARY", &self.fake_gh)
@@ -438,6 +441,22 @@ impl ReaderFixture {
             "generation token: {value}"
         );
     }
+}
+
+#[test]
+fn reader_fixture_subprocesses_use_private_tmpdir() {
+    let fixture = ReaderFixture::new();
+    let check = format!(
+        "test \"${{TMPDIR:-}}\" = {}",
+        shlex_quote(&fixture.root.path().display().to_string())
+    );
+    assert!(fixture.run_script(&check).success());
+    assert!(fixture.run_script_traced(&check).status.success());
+    ReaderFixture::write_executable(
+        &fixture.wrapper,
+        format!("#!/bin/bash\nset -eu\n{check}\necho reader-bin\n").as_bytes(),
+    );
+    assert_eq!(fixture.read_once().expect("isolated reader"), "reader-bin");
 }
 
 fn exercise_continuous_readers(
@@ -543,6 +562,7 @@ fn first_migration_selects_anchor_before_enumerating_direct_readers() {
         .args(["auth", "status", "--repo", "danielraffel/Shipyard"])
         .env_clear()
         .env("HOME", fixture.root.path())
+        .env("TMPDIR", fixture.root.path())
         .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
         .env("SHIPYARD_GHAPP_PYTHON_BINARY", "/usr/bin/python3")
         .env("SHIPYARD_GHAPP_GH_BINARY", &fixture.fake_gh)
@@ -572,7 +592,8 @@ fn first_migration_selects_anchor_before_enumerating_direct_readers() {
         Command::new("/bin/bash")
             .args(["-c", &format!("set -Eeuo pipefail\n{transaction_script}")])
             .env_clear()
-            .env("HOME", transaction_home)
+            .env("HOME", &transaction_home)
+            .env("TMPDIR", &transaction_home)
             .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
             .env("SHIPYARD_GHAPP_GH_BINARY", transaction_fake_gh)
             .status()
@@ -812,6 +833,7 @@ fn changed_generation_wrapper_preserves_stable_public_trampoline_and_probe_recei
         .args(["-c", &format!("set -Eeuo pipefail\n{probe_script}")])
         .env_clear()
         .env("HOME", fixture.root.path())
+        .env("TMPDIR", fixture.root.path())
         .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
         .env("SHIPYARD_GHAPP_GH_BINARY", &fixture.fake_gh)
         .output()

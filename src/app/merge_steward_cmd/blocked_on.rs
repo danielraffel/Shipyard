@@ -441,6 +441,7 @@ fn classify_token(facts: &RowFacts<'_>, policy: &StewardPolicy) -> (Stall, Since
             SinceHint::HeadPushed,
         ),
         StewardDecision::WaitingRequired { contexts } => red_while_pending(pr, policy, contexts)
+            .or_else(|| cancelled_on_purpose(pr, policy, contexts))
             .or_else(|| approval_context_only(facts, policy, contexts, false))
             .or_else(|| unstable_red_for_repair(facts, policy, contexts))
             .unwrap_or_else(|| waiting_required(pr, policy, contexts)),
@@ -504,6 +505,54 @@ fn red_while_pending(
             "red while {} still run(s); never admitted red",
             context_names(policy, pending)
         )),
+    ))
+}
+
+/// A required check whose run was cancelled on purpose: the head waits until
+/// the marker is lifted, whatever else still runs. The detail names each run,
+/// who cancelled it, until when and why.
+fn cancelled_on_purpose(
+    pr: &StewardPullRequest,
+    policy: &StewardPolicy,
+    contexts: &[String],
+) -> Option<(Stall, SinceHint)> {
+    let markers = crate::deliberate_cancel::markers(&pr.checks);
+    let waiting: Vec<_> = policy
+        .required_checks
+        .iter()
+        .filter(|required| contexts.contains(&required.label()))
+        .filter_map(|required| selected_required_check(&pr.checks, required))
+        .filter(|check| {
+            check
+                .conclusion
+                .as_deref()
+                .is_some_and(|conclusion| conclusion.eq_ignore_ascii_case("cancelled"))
+                && crate::deliberate_cancel::holds(&markers, check.run_id)
+        })
+        .collect();
+    let since = waiting
+        .iter()
+        .filter_map(|check| check.observed_at.clone())
+        .max();
+    let runs: std::collections::BTreeSet<u64> =
+        waiting.iter().filter_map(|check| check.run_id).collect();
+    if runs.is_empty() {
+        return None;
+    }
+    let detail = runs
+        .iter()
+        .filter_map(|run_id| Some((run_id, markers.get(run_id)?)))
+        .map(|(run_id, marker)| match marker {
+            Ok(marker) => marker.describe(*run_id),
+            Err(error) => format!("run {run_id}: {error}"),
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    Some(dated(
+        "deliberate_cancel".to_owned(),
+        since,
+        "check_completed",
+        Some(detail),
     ))
 }
 
@@ -590,6 +639,8 @@ fn arm_candidate(facts: &RowFacts<'_>, policy: &StewardPolicy) -> (Stall, SinceH
         part.starts_with("carries_unapproved_commits")
             || part.starts_with("carried_commits_over_cap")
             || part.starts_with("carried_commits_unreadable")
+            || part.starts_with("merge_invariant_failed:")
+            || **part == "merge_invariant_unreadable"
     }) {
         return green(
             (*part).to_owned(),
@@ -1595,6 +1646,7 @@ pub(super) fn annotate(
         ledger,
         blockers,
         read_gate,
+        false,
         reports,
         &crate::gate_cost::ReadCache::disabled(),
     );
@@ -1613,6 +1665,7 @@ pub(super) fn annotate_cached(
     ledger: &StewardLedger,
     blockers: &ApprovalBlockers,
     read_gate: bool,
+    inspect_optional_review: bool,
     reports: &mut [PrReport],
     commit_dates: &crate::gate_cost::ReadCache,
 ) {
@@ -1632,11 +1685,18 @@ pub(super) fn annotate_cached(
             report.blocked.next_action = Some(super::next_action::NextAction::unclassified());
             continue;
         };
+        let inspect_optional_review =
+            inspect_optional_review && matches!(report.decision, StewardDecision::ArmMergeQueue);
         if read_gate
             && dry_run_reads_gate(&report.decision, policy)
             && !blockers.contains_key(&report.number)
-            && let Ok((_, queue, blocker, hold)) =
-                super::pr_mutations::read_head_gate_for_report(actions, observation, pr, ledger)
+            && let Ok((_, queue, blocker, hold)) = super::pr_mutations::read_report_gate(
+                actions,
+                observation,
+                pr,
+                ledger,
+                inspect_optional_review,
+            )
         {
             let number = pr.fact.number;
             let head = &pr.fact.head_sha;
@@ -1687,6 +1747,9 @@ pub(super) fn annotate_cached(
             },
             policy,
         );
+        if inspect_optional_review && blocked.blocked_on == "approval_excluded:stale_head" {
+            "no_verdict".clone_into(&mut blocked.blocked_on);
+        }
         if let Some(record) = record {
             record.annotate_hold(&mut blocked);
         }
@@ -1702,6 +1765,7 @@ pub(super) fn annotate_cached(
             pr,
             &hint,
             &mut blocked,
+            !inspect_optional_review,
         );
         settle_fresh_head(&mut blocked, &pr.fact, Utc::now());
         super::billing_blocked::refine_row(actions, observation, pr, policy, &mut blocked);
@@ -1790,8 +1854,10 @@ fn fill_since(
     pr: &ObservedPr,
     hint: &SinceHint,
     blocked: &mut Stall,
+    read_hold_time: bool,
 ) {
-    if blocked.blocked_on.starts_with("held:")
+    if read_hold_time
+        && blocked.blocked_on.starts_with("held:")
         && blocked.since_source != Some("hold_posted")
         && let Some(at) = blocked
             .held_by

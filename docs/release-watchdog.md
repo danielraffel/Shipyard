@@ -149,13 +149,19 @@ It reads an allowlist of sources each pass:
   it does not recognise, leaves the alert as it is. It changes nothing about
   admission: the base-poison hold does not read it;
 - a failing steward invariant, from the newest `invariants=FAIL:...` field of
-  each repo in the tick's `summary.log`.
+  each repo in the tick's `summary.log`;
+- a pass-runner revision that fleet-deploy refused to install on this host (a
+  failed self-test or the time limit), from the same `summary.log`. Until it is
+  installed the host runs older code. The comment names the revision and a fixed
+  cause (`timeout`, `rc=<n>` or `other`), never the log line. When a newer
+  revision is refused, the alert of the older one closes and a new one opens.
 
 Each condition has a key made of the condition, the host or repository and the
-subject, with no head SHA and no hour (`stuck_approved:Generous-Corp/vellum#811`,
+subject, with no hour and, except for `deploy_refused`, no head SHA (`stuck_approved:Generous-Corp/vellum#811`,
 `serving_truth:scan_blind_while_queued:studio`,
 `invariant:danielraffel/pulp-gpu-nam:approval_admission_config`,
-`base_held:Generous-Corp/vellum`, `observatory_budget:Generous-Corp/vellum`). It posts one
+`base_held:Generous-Corp/vellum`, `observatory_budget:Generous-Corp/vellum`,
+`deploy_refused:pass-runner:c9156cae41cd`). It posts one
 comment when a key opens and one when its detector clears. An alert clears only
 when its own source was read this pass, complete and no older than 30 minutes,
 and the key is absent from that read. A missing, stale or unparseable file, an

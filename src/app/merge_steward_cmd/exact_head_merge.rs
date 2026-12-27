@@ -22,7 +22,7 @@
 
 use super::{
     MutationApplyContext, ObservedPr, StewardDecision, StewardLedger, StewardPolicy, Value,
-    acquire_pr_mutation_guard, pr_mutations::final_enqueue_revalidation,
+    acquire_pr_mutation_guard, merge_invariants, pr_mutations::final_enqueue_revalidation,
     pr_mutations::read_head_gate_with_queue_state, record_audit,
 };
 use crate::auto_arm::first_graphql_error;
@@ -285,6 +285,20 @@ pub(super) fn merge_exact_head(
             Some(error),
         );
     }
+    let invariant_check = merge_invariants::read_base(context).and_then(|base| {
+        merge_invariants::check(context, pr, &base).map(|failure| (base, failure))
+    });
+    let (checked_base, failure) = match invariant_check {
+        Ok(checked) => checked,
+        Err(error) => {
+            return finish(
+                guard,
+                "merge_invariant_unreadable",
+                Some(join(mutation, "merge_invariant_unreadable")),
+                Some(error),
+            );
+        }
+    };
     // Final live read under the guard: same head, same queue capability, and
     // still a merge candidate on GitHub's current facts.
     let live = match final_enqueue_revalidation(context, pr, policy, ledger) {
@@ -315,6 +329,37 @@ pub(super) fn merge_exact_head(
             "waiting_required",
             Some(join(mutation, "waiting_required")),
             None,
+        );
+    }
+    match merge_invariants::read_base(context) {
+        Ok(base) if base.eq_ignore_ascii_case(&checked_base) => {}
+        Ok(_) => {
+            return finish(
+                guard,
+                "skipped_after_merge_invariant_base_moved",
+                Some(join(mutation, "skipped_after_merge_invariant_base_moved")),
+                None,
+            );
+        }
+        Err(error) => {
+            return finish(
+                guard,
+                "merge_invariant_unreadable",
+                Some(join(mutation, "merge_invariant_unreadable")),
+                Some(error),
+            );
+        }
+    }
+    if let Some(failure) = failure {
+        let notice = merge_invariants::notify(context, pr, &checked_base, &failure);
+        return finish(
+            guard,
+            "merge_invariant_failed",
+            Some(join(
+                mutation,
+                &format!("merge_invariant_failed:{}", failure.name),
+            )),
+            notice.err(),
         );
     }
     let args = vec![

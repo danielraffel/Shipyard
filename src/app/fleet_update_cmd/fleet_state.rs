@@ -178,17 +178,18 @@ pub(super) fn record_rollback_failure(
         );
         ledger.tags.entry(tag.to_owned()).or_default().terminal = Some(terminal.clone());
     })?;
-    Ok((terminal, rollback_failure_body(tag, host_class, reason)))
+    Ok((terminal, rollback_failure_body(tag, host_class)))
 }
 
 pub(super) fn alert_title(tag: &str) -> String {
     format!("fleet-reconcile: {tag} could not reach the fleet")
 }
 
-pub(super) fn rollback_failure_body(tag: &str, host_class: &str, reason: &str) -> String {
+pub(super) fn rollback_failure_body(tag: &str, host_class: &str) -> String {
     format!(
         "A fleet rollout of {tag} updated {host_class}, the host failed, and restoring its \
-         previous version ALSO failed: {reason}.\n\n{host_class} needs an operator. It is \
+         previous version also failed. See the controller's fleet-update receipt for details.\n\n\
+         {host_class} needs an operator. It is \
          quarantined: no automatic rollout will touch it until \
          `shipyard runner fleet-update --clear-host {host_class}` is run after it is fixed."
     )

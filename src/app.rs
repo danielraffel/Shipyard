@@ -17,6 +17,7 @@ mod auth_cmd;
 mod auto_merge_cmd;
 mod base_health_cmd;
 mod branch_cmd;
+mod cancel_runs_cmd;
 mod capacity_cmd;
 mod cause_cmd;
 
@@ -47,7 +48,10 @@ mod fleet_report_cmd;
 mod fleet_status_cmd;
 mod fleet_update_cmd;
 mod flow_owners_cmd;
+mod flow_status_cmd;
+mod gate_admission_cmd;
 mod gate_cmd;
+mod gate_queue;
 mod git_credential_cmd;
 mod governance_audit_cmd;
 mod governance_cmd;
@@ -83,6 +87,7 @@ mod queue_digest_cmd;
 mod queue_hold_cmd;
 mod queue_observer_cmd;
 mod queue_quarantine_cmd;
+mod receipt_cmd;
 mod relay_cmd;
 mod release_bot_cmd;
 mod release_canary_cmd;
@@ -102,11 +107,13 @@ mod sandbox_audit_cmd;
 mod session_cmd;
 mod ship_cmd;
 mod ship_state_cmd;
+mod supervise_cmd;
 mod targets_cmd;
 mod test_cmd;
 mod update_cmd;
 mod verdicts_cmd;
 mod wait_cmd;
+mod wait_for_cmd;
 mod watch_cmd;
 mod watch_local_cmd;
 mod who_cmd;
@@ -127,8 +134,8 @@ use self::cleanup_cmd::{
     validation_tmp_cleanup,
 };
 use self::cli::{
-    Cli, Command, EvidenceCommand, FlowCommand, MergeMethod, MergeResult, RunSubcommand,
-    ShipStateCommand, TargetsCommand, WatchSubcommand,
+    Cli, Command, EvidenceCommand, FlowCommand, MergeMethod, MergeResult, ReceiptCommand,
+    RunSubcommand, ShipStateCommand, TargetsCommand, WatchSubcommand, WorkSuperviseCommand,
 };
 use self::cloud_cmd::cloud_command;
 use self::command_evidence_cmd::{run_command_evidence, show_command_evidence};
@@ -398,7 +405,7 @@ where
             return guards_cmd::guards_command(command, cli.json, stdout);
         }
         Command::Claim { command } => {
-            return claim_cmd::claim_command(command, &cwd, stdout);
+            return claim_cmd::claim_command(command, &cwd, &runtime_paths.state_dir, stdout);
         }
         Command::Dependency { command } => {
             return dependency_command(command, &cwd, &runtime_paths, cli.json, stdout);
@@ -449,7 +456,7 @@ where
             };
         }
         Command::Gate { command } => {
-            return gate_command(command, &cwd, cli.json, stdout);
+            return gate_command(command, &cwd, &runtime_paths.state_dir, cli.json, stdout);
         }
         Command::Auth { command } => {
             return auth_command(
@@ -488,18 +495,35 @@ where
                 stdout,
             );
         }
-        Command::Flow { command } => {
-            let FlowCommand::Owners {
+        Command::Flow { command } => match command {
+            FlowCommand::Status => {
+                return flow_status_cmd::status_command(&runtime_paths.state_dir, cli.json, stdout);
+            }
+            FlowCommand::Owners {
                 alerts,
                 owners,
                 now,
                 max_unowned_min,
-            } = command;
-            return flow_owners_cmd::owners_command(
-                &alerts,
-                &owners,
-                now.as_deref(),
-                max_unowned_min,
+            } => {
+                return flow_owners_cmd::owners_command(
+                    &alerts,
+                    &owners,
+                    now.as_deref(),
+                    max_unowned_min,
+                    cli.json,
+                    stdout,
+                );
+            }
+        },
+        Command::WorkSupervise {
+            command: WorkSuperviseCommand::Status,
+        } => {
+            return supervise_cmd::status_command(&runtime_paths.state_dir, cli.json, stdout);
+        }
+        Command::Work { command } => {
+            return supervise_cmd::work_command(
+                command,
+                &runtime_paths.state_dir,
                 cli.json,
                 stdout,
             );
@@ -561,6 +585,32 @@ where
                 },
                 cli.mode.into(),
                 &cwd,
+                stdout,
+            );
+        }
+        Command::CancelRuns {
+            target,
+            runs,
+            reason,
+            owner,
+            hours,
+            allow_started,
+            lift,
+            dry_run,
+        } => {
+            return cancel_runs_cmd::cancel_runs_command(
+                &cancel_runs_cmd::CancelRunsArgs {
+                    target,
+                    runs,
+                    reason,
+                    owner,
+                    hours,
+                    allow_started,
+                    lift,
+                    dry_run,
+                    json: cli.json,
+                },
+                cli.mode.into(),
                 stdout,
             );
         }
@@ -858,6 +908,9 @@ where
                 stdout,
             );
         }
+        command @ (Command::WaitFor(_) | Command::Waits { .. } | Command::Agent { .. }) => {
+            return wait_for_cmd::run(command, &runtime_paths.state_dir, cli.json, stdout);
+        }
         Command::Relay {
             follow,
             interval,
@@ -1065,6 +1118,19 @@ where
                 cli.json,
                 stdout,
             );
+        }
+        Command::Receipt { command } => {
+            let config = LoadedConfig::load_from_cwd_with_global_dir(
+                cli.mode.into(),
+                &cwd,
+                runtime_paths.global_dir.clone(),
+            )
+            .map_err(|error| CliFailure::new(1, error.to_string()))?;
+            match command {
+                ReceiptCommand::Check(args) => {
+                    return receipt_cmd::check(&args, &config, &cwd, cli.json, stdout);
+                }
+            }
         }
         Command::Test { command } => {
             return test_cmd::test_command(command, &cwd, cli.json, stdout);
@@ -1291,6 +1357,7 @@ fn handle_operational_variant<W: Write>(
         | Command::Governance { .. }
         | Command::ReleaseBot { .. }
         | Command::ReleaseCanary { .. }
+        | Command::WorkSupervise { .. }
         | Command::Status
         | Command::Evidence { .. }
         | Command::Logs { .. }
@@ -1305,6 +1372,7 @@ fn handle_operational_variant<W: Write>(
         | Command::QueueDigest { .. }
         | Command::PrWatch { .. }
         | Command::Reuse { .. }
+        | Command::Receipt { .. }
         | Command::Test { .. }
         | Command::Cause { .. }
         | Command::ChangedSurfacePlan { .. }
@@ -1328,18 +1396,23 @@ fn handle_operational_variant<W: Write>(
         | Command::FleetReport { .. }
         | Command::Session { .. }
         | Command::Owner { .. }
+        | Command::WaitFor(_)
+        | Command::Waits { .. }
+        | Command::Agent { .. }
         | Command::Relay { .. }
         | Command::HostSignals { .. }
         | Command::BaseHealth { .. }
         | Command::Diagnose { .. }
         | Command::Consult { .. }
         | Command::ApplyDerived { .. }
+        | Command::CancelRuns { .. }
         | Command::Hold { .. }
         | Command::Doctor { .. }
         | Command::Daemon { .. }
         | Command::MergeQueue { .. }
         | Command::Autonomy { .. }
         | Command::Wait { .. }
+        | Command::Work { .. }
         | Command::Update(_) => unreachable!("command handled by top-level dispatch"),
     }
 }
@@ -1356,16 +1429,59 @@ fn handle_pr_size_variant<W: Write>(
     };
     let config = LoadedConfig::load_from_cwd(mode, cwd)
         .map_err(|error| CliFailure::new(1, error.to_string()))?;
-    let count = crate::pr::check_pr_size(&config, cwd, &base, stack_base)
+    let status = crate::pr::pre_gate_size_check(&config, cwd, &base)
         .map_err(|error| CliFailure::new(2, error.to_string()))?;
+    let (count, failure) = render_pr_size_status(status, stack_base);
     if json {
-        crate::output::write_pretty_json(stdout, &serde_json::json!({"changed_lines": count}))
+        let output = serde_json::json!({
+            "changed_lines": count,
+            "status": if failure.is_some() { "needs-split" } else { "pass" },
+        });
+        crate::output::write_pretty_json(stdout, &output)
             .map_err(|error| CliFailure::new(1, error.to_string()))?;
     } else {
         writeln!(stdout, "{count} counted changed lines")
             .map_err(|error| CliFailure::new(1, error.to_string()))?;
+        if let Some(message) = &failure {
+            writeln!(stdout, "{message}").map_err(|error| CliFailure::new(1, error.to_string()))?;
+        }
     }
-    Ok(ExitCode::SUCCESS)
+    failure.map_or(Ok(ExitCode::SUCCESS), |message| {
+        Err(CliFailure::new(2, message))
+    })
+}
+
+fn render_pr_size_status(
+    status: crate::pr::PrSizeStatus,
+    stack_base: Option<u64>,
+) -> (usize, Option<String>) {
+    match status {
+        crate::pr::PrSizeStatus::Pass { count } => (count, None),
+        crate::pr::PrSizeStatus::NeedsSplit {
+            count,
+            refusal_threshold,
+        } => (
+            count,
+            Some(match stack_base {
+                Some(pr) => format!(
+                    "needs-split: {count} counted changed lines exceeds the refusal threshold of {refusal_threshold} (stack slice {pr})"
+                ),
+                None => format!(
+                    "needs-split: {count} counted changed lines exceeds the refusal threshold of {refusal_threshold}"
+                ),
+            }),
+        ),
+        crate::pr::PrSizeStatus::TooManyFiles {
+            count,
+            files,
+            file_limit,
+        } => (
+            count,
+            Some(format!(
+                "needs-split: {files} changed files exceeds the review limit of {file_limit}"
+            )),
+        ),
+    }
 }
 
 fn handle_rescue_variant<W: Write>(
@@ -1479,7 +1595,9 @@ fn handle_setup_command<W: Write>(
         Command::Init { discover_only } => init_command(discover_only, mode, cwd, json, stdout),
         Command::Changelog { command } => changelog_command(command, mode, cwd, json, stdout),
         Command::Branch { command } => branch_command(command, mode, cwd, json, stdout),
-        Command::Governance { command } => governance_command(command, mode, cwd, json, stdout),
+        Command::Governance { command } => {
+            governance_command(command, mode, cwd, state_dir, json, stdout)
+        }
         Command::ReleaseBot { command } => {
             release_bot_command(command, mode, cwd, state_dir, json, stdout)
         }
@@ -1773,6 +1891,7 @@ fn handle_ship_variant<W: Write>(
             foreground,
             arm_auto_merge,
             leave_unarmed: arm_auto_merge.leaves_unarmed(),
+            body: None,
             body_append,
             stacked_on: None,
             not_stacked: false,
@@ -1823,6 +1942,7 @@ fn handle_pr_variant<W: Write>(
         no_arm: _,
         arm,
         fold,
+        body,
         body_append,
         pre_review,
         pre_review_prompt,
@@ -1849,6 +1969,10 @@ fn handle_pr_variant<W: Write>(
         return pr_status_cmd::status_command(cwd, all, json, stdout);
     }
     // Read an `@file` before any side effect, so a bad path fails first.
+    let body = body
+        .map(|argument| crate::pr_text::resolve_body(&argument, cwd))
+        .transpose()
+        .map_err(|error| CliFailure::new(2, error))?;
     let body_append = body_append
         .map(|argument| crate::pr_text::resolve_body_append(&argument, cwd))
         .transpose()
@@ -1908,6 +2032,7 @@ fn handle_pr_variant<W: Write>(
             arm_auto_merge,
             explicit_arm: arm,
             fold,
+            body,
             body_append,
             pre_review,
         },
@@ -2343,6 +2468,27 @@ mod tests {
     use crate::job::{Job, Priority, TargetResult, TargetStatus, ValidationMode};
     use crate::queue::Queue;
     use crate::ship_state::{DispatchedRun, ShipState, ShipStateStore};
+
+    #[test]
+    fn pr_size_status_marks_over_limit_work_as_needs_split() {
+        let (count, failure) = super::render_pr_size_status(
+            crate::pr::PrSizeStatus::NeedsSplit {
+                count: 1_001,
+                refusal_threshold: 1_000,
+            },
+            Some(42),
+        );
+        assert_eq!(count, 1_001);
+        assert_eq!(
+            failure.as_deref(),
+            Some(
+                "needs-split: 1001 counted changed lines exceeds the refusal threshold of 1000 (stack slice 42)"
+            )
+        );
+        let (_, pass) =
+            super::render_pr_size_status(crate::pr::PrSizeStatus::Pass { count: 999 }, None);
+        assert!(pass.is_none());
+    }
     use crate::warm_pool::{PoolEntry, WarmPool};
 
     fn git(args: &[&str], cwd: &std::path::Path) {

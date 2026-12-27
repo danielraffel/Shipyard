@@ -134,6 +134,43 @@ pub(super) fn apply_repo_plan(
     mutation_control: Option<&MutationControl>,
     global_dir: Option<&Path>,
 ) -> (RepoReport, bool, usize) {
+    apply_repo_plan_with_review(
+        actions,
+        args,
+        observation,
+        ledger_path,
+        ledger,
+        remaining_preemptions,
+        mutation_control,
+        global_dir,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub(super) fn apply_repo_plan_with_review(
+    actions: &GitHubActions,
+    args: &StewardCommandArgs,
+    observation: &RepoObservation,
+    ledger_path: &Path,
+    ledger: &mut StewardLedger,
+    remaining_preemptions: usize,
+    mutation_control: Option<&MutationControl>,
+    global_dir: Option<&Path>,
+    inspect_optional_review: bool,
+) -> (RepoReport, bool, usize) {
+    let mut observation_owned = observation.clone();
+    if args.apply
+        && let Some(control) = mutation_control
+    {
+        super::handoff::carry_forward_missing_handoffs(
+            actions,
+            args,
+            &control.state_dir,
+            &mut observation_owned,
+        );
+    }
+    let observation = &observation_owned;
     mark_phase(actions, "prelude");
     // Settle earlier uncertain admissions first, so a pull request whose
     // enqueue GitHub plainly took or refused is not held behind it.
@@ -361,7 +398,7 @@ pub(super) fn apply_repo_plan(
         ));
     }
     mark_phase(actions, "pr_plans");
-    let (mut reports, pr_mutation_failed, listing) = apply_pr_plans_with_poison(
+    let (mut reports, pr_mutation_failed, listing) = apply_pr_plans_with_review(
         actions,
         args,
         observation,
@@ -372,6 +409,7 @@ pub(super) fn apply_repo_plan(
         base_poison.as_ref(),
         Some(&stall_pass),
         Some(&solo_gate),
+        inspect_optional_review,
     );
     for report in &reports {
         if report.mutation.as_deref().is_some_and(|mutation| {
@@ -630,6 +668,15 @@ pub(super) fn apply_repo_plan(
         apply: args.apply,
         ledger_path,
         state_dir: mutation_control.map(|control| control.state_dir.as_path()),
+        relay_running: mutation_control.is_some_and(|control| {
+            relay_config().is_ok_and(|config| {
+                crate::app::relay_cmd::relay_delivers_overdue(
+                    &control.state_dir,
+                    config,
+                    std::time::SystemTime::now(),
+                )
+            })
+        }),
         page_lead: &page_lead,
         read_page_pr: &|number| {
             read_page_pr_before(actions, &observation.repo, number, args.pass_deadline)
@@ -722,8 +769,13 @@ pub(super) fn apply_repo_plan(
                 false,
             )
         } else if args.arm_unqueued {
+            let replay_cache = mutation_control.and_then(|control| {
+                let (dir, repo) = (&control.state_dir, &observation.repo);
+                super::replay_cache::ReplayCache::new(dir, repo, args.pass_deadline).ok()
+            });
             super::native_arm::apply_native_arm_backstop_under(
                 actions,
+                replay_cache.as_ref(),
                 observation,
                 // A head a defect-fix removal blocks is never offered to the
                 // backstop: a pull request with no row is no candidate.
@@ -984,6 +1036,7 @@ pub(super) fn apply_repo_plan(
             exit_reasons: Vec::new(),
             ci_health: Vec::new(),
             ci_health_diagnostics: Vec::new(),
+            landing: None,
             dwell: Some(dwell_report),
             infra_rerun: Some(infra_rerun_status),
             red_everywhere: Some(red_everywhere_status),
@@ -1087,7 +1140,8 @@ pub(super) fn apply_pr_plans_with_listing(
 
 /// [`apply_pr_plans_with_listing`] under this pass's merge-group reading
 /// ([`super::base_poison`]).
-#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn apply_pr_plans_with_poison(
     actions: &GitHubActions,
     args: &StewardCommandArgs,
@@ -1104,12 +1158,46 @@ pub(super) fn apply_pr_plans_with_poison(
     bool,
     Option<Vec<super::carried_commits::OpenPr>>,
 ) {
+    apply_pr_plans_with_review(
+        actions,
+        args,
+        observation,
+        policy,
+        ledger_path,
+        ledger,
+        mutation_control,
+        base_poison,
+        merge_group_stall,
+        solo_entry,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn apply_pr_plans_with_review(
+    actions: &GitHubActions,
+    args: &StewardCommandArgs,
+    observation: &RepoObservation,
+    policy: &StewardPolicy,
+    ledger_path: &Path,
+    ledger: &mut StewardLedger,
+    mutation_control: Option<&MutationControl>,
+    base_poison: Option<&super::base_poison::RepoPoison>,
+    merge_group_stall: Option<&super::merge_group_stall::StallPass>,
+    solo_entry: Option<&super::solo_entry::Gate>,
+    inspect_optional_review: bool,
+) -> (
+    Vec<PrReport>,
+    bool,
+    Option<Vec<super::carried_commits::OpenPr>>,
+) {
     let mut unhealthy = false;
     let mutation_context = mutation_control.map(|mutation_control| MutationApplyContext {
         actions,
         observation,
         ledger_path,
         mutation_control,
+        pass_deadline: args.pass_deadline,
         approval_blockers: std::cell::RefCell::default(),
         carried_commits: std::cell::RefCell::default(),
         changed_files: std::cell::RefCell::default(),
@@ -1151,13 +1239,27 @@ pub(super) fn apply_pr_plans_with_poison(
             )
         })
         .collect::<Vec<_>>();
-    let order = super::pass_budget::processing_order(
+    let mut order = super::pass_budget::processing_order(
         &observation.repo,
         &observation.base,
         &observation.prs,
         &census_decisions,
         ledger,
     );
+    if let Some(solo) = solo_entry.and_then(super::solo_entry::Gate::admitted_solo)
+        && let Some(end) = order
+            .iter()
+            .position(|&index| observation.prs[index].fact.number == solo)
+        && let Some(start) = order[..end].iter().position(|&index| {
+            let pr = &observation.prs[index];
+            census_decisions[index] == StewardDecision::ArmMergeQueue
+                && pr.fact.queue_position.is_none()
+                && !pr.fact.auto_merge_active
+                && !super::held_withdrawal::applies(pr)
+        })
+    {
+        order[start..=end].rotate_right(1);
+    }
     let mut budget = super::pass_budget::PassBudget::new(args.pass_deadline);
     let mut evaluate = |pr: &ObservedPr| {
         let attempts = attempts_for(ledger, &observation.repo, &pr.fact);
@@ -1474,6 +1576,9 @@ pub(super) fn apply_pr_plans_with_poison(
             }
             None => evaluate(pr),
         };
+        if let Some(gate) = solo_entry {
+            gate.forfeit_after_refusal(&report);
+        }
         budget.observe(&report);
         indexed.push((index, report));
     }
@@ -1539,6 +1644,7 @@ pub(super) fn apply_pr_plans_with_poison(
         ledger,
         &approval_blockers,
         true,
+        inspect_optional_review,
         &mut reports,
         &commit_dates,
     );

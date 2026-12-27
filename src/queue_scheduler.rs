@@ -1425,6 +1425,7 @@ mod tests {
             scheduler_defer_reason: None,
             scheduler_defer_count: 0,
             scheduler_defer_until: None,
+            did_not_run: BTreeMap::new(),
             resource_claims: Vec::new(),
             results: BTreeMap::new(),
         }

@@ -303,6 +303,48 @@ echoes success does not get this: point that job at this script with
   and its completion starts the poster through `workflow_run`, which runs the
   default branch's definition with the head read from the API.
 
+### Pin the review trigger
+
+If a pull request removes or disables its own trigger, later GitHub reviews
+cannot wake the poster through that workflow. To keep such a head from
+receiving a green verdict in the first place, set `REVIEW_VERDICT_TRIGGER_BLOB`
+in the trusted **Post review-verdict** step. Use a quoted literal from
+`git rev-parse HEAD:.github/workflows/review-verdict-trigger.yml` after
+reviewing the trigger. Never derive the pin from a pull request at runtime.
+
+For each approval the poster reads the exact commit and live pull request
+in one GraphQL request. A missing file, modified contents, file mode other
+than 100644, changed head, non-default base or unreadable proof refuses
+approval. The check also applies to comments and every member of a merge
+group. An absent setting retains the previous policy. An empty value fails.
+
+**Activation and rotation require a fresh verdict on every open head.**
+A pin affects only future runs. A green status on an existing commit can
+survive a policy change. Keep a new repository out of managed admission
+during onboarding. On an enrolled repository, coordinate a merge freeze
+covering all entry points except the reviewed migration itself. Keep the
+required checks in force. Do not proceed without that exclusion.
+
+1. Land the reviewed trigger and trusted poster with its pin on the default
+   branch. To rotate an existing pin, first land a reviewed poster change
+   pinning the replacement blob while the existing trigger is still present.
+   Then land the reviewed trigger matching the replacement pin.
+2. Enumerate all open pull requests, including drafts and stacked branches.
+   For every pre-migration head, bring in the default branch containing
+   the migration and push a fresh head, or keep that PR closed until it
+   has a fresh head. Re-running an old job can reuse the old workflow.
+3. Verify each current head has a new trusted verdict run from the pinned
+   policy and a matching status. Check the run source revision, head and
+   expected App. A pending or refused verdict keeps that head blocked.
+   Check that no pre-migration run remains in flight. Re-read all open
+   heads before resuming admission. Missing evidence or an unchanged old
+   head keeps the freeze in place.
+
+This guard covers file integrity. GitHub event delivery, cancelled runs
+and Actions outages still require the live admission check before merging.
+
+### Poster identity
+
 The poster checks out the default branch, never the pull request's code, and
 reads every comment and review from the API, so an APPROVE from an account
 the rule does not trust counts for nothing, whoever posts it.

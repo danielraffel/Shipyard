@@ -146,6 +146,7 @@ fn ship_command_runs_local_target_merges_and_archives_state() {
             foreground: true,
             arm_auto_merge: crate::app::cli::ArmRequest::Off,
             leave_unarmed: false,
+            body: None,
             body_append: None,
             stacked_on: None,
             not_stacked: false,
@@ -241,6 +242,7 @@ fn ship_command_green_merge_failure_keeps_active_state_and_exits_success() {
             foreground: true,
             arm_auto_merge: crate::app::cli::ArmRequest::Off,
             leave_unarmed: false,
+            body: None,
             body_append: None,
             stacked_on: None,
             not_stacked: false,
@@ -590,6 +592,14 @@ fn ship_command_preflight_failure_happens_before_state_mutation() {
         Some(temp.path().join("global")),
         Some(temp.path().join("state")),
     );
+    let snapshot = temp.path().join("pr.json");
+    let head = git_capture(&["rev-parse", "HEAD"], &repo);
+    std::fs::write(
+        &snapshot,
+        serde_json::json!({"headRefName":"feature/test", "headRefOid":head,"baseRefName":"main"})
+            .to_string(),
+    )
+    .unwrap();
     let mut stdout = Vec::new();
 
     let error = ship_command(
@@ -605,7 +615,7 @@ fn ship_command_preflight_failure_happens_before_state_mutation() {
             merge_command: None,
             merge_result: Some(MergeResult::Success),
             gh_command: None,
-            pr_snapshot_file: None,
+            pr_snapshot_file: Some(snapshot),
             allow_unreachable_targets: false,
             allow_fleet_epoch_drift: false,
             skip_targets: Vec::new(),
@@ -616,6 +626,7 @@ fn ship_command_preflight_failure_happens_before_state_mutation() {
             foreground: true,
             arm_auto_merge: crate::app::cli::ArmRequest::Off,
             leave_unarmed: false,
+            body: None,
             body_append: None,
             stacked_on: None,
             not_stacked: false,
@@ -698,6 +709,7 @@ exit 2
             foreground: true,
             arm_auto_merge: crate::app::cli::ArmRequest::Off,
             leave_unarmed: false,
+            body: None,
             body_append: None,
             stacked_on: None,
             not_stacked: false,
@@ -767,13 +779,14 @@ exit 2
         foreground: true,
         arm_auto_merge: crate::app::cli::ArmRequest::Off,
         leave_unarmed: false,
+        body: None,
         body_append: None,
         stacked_on: None,
         not_stacked: false,
         next_steps: None,
     };
 
-    let context = super::resolve_pr_context(
+    let context = super::read_pr_context(
         &config,
         &args,
         &repo,
@@ -782,11 +795,9 @@ exit 2
             branch: "feature/test",
             head: &head,
         },
-        &"0".repeat(40),
-        None,
-        || panic!("an explicit PR already exists"),
     )
-    .expect("the exact live PR worktree remains supported");
+    .expect("exact live PR worktree")
+    .expect("explicit PR exists");
 
     assert_eq!(context.number, 7823);
     assert_eq!(context.base_branch, "main");
@@ -839,6 +850,7 @@ fn ship_command_skip_target_excludes_unreachable_target_before_preflight() {
             foreground: true,
             arm_auto_merge: crate::app::cli::ArmRequest::Off,
             leave_unarmed: false,
+            body: None,
             body_append: None,
             stacked_on: None,
             not_stacked: false,
@@ -873,6 +885,7 @@ fn ship_command_without_pr_finds_existing_pr_after_preflight_and_push() {
     let repo = temp.path().join("repo");
     let remote = temp.path().join("remote.git");
     seed_repo_with_local_origin(&repo, &remote);
+    super::opt_in_target_tests::fake_pr_origin(&repo, &remote, &temp.path().join("ssh"));
     let gh = temp.path().join("gh");
     let gh_log = temp.path().join("gh.log");
     fake_gh(
@@ -923,6 +936,7 @@ exit 2
             foreground: true,
             arm_auto_merge: crate::app::cli::ArmRequest::Off,
             leave_unarmed: false,
+            body: None,
             body_append: None,
             stacked_on: None,
             not_stacked: false,
@@ -959,6 +973,65 @@ exit 2
         std::fs::read_to_string(gh_log)
             .expect("gh log")
             .contains("pr list")
+    );
+}
+
+/// The text a new pull request opens with, given `--body` or not.
+#[cfg(unix)]
+fn opened_body(body: Option<&str>) -> String {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (repo, remote) = (temp.path().join("repo"), temp.path().join("remote.git"));
+    seed_repo_with_local_origin(&repo, &remote);
+    for name in ["one", "two"] {
+        std::fs::write(repo.join(name), "x\n").expect("file");
+        git(&["add", "."], &repo);
+        git(&["commit", "-q", "-m", &format!("Add {name}")], &repo);
+    }
+    let sent = temp.path().join("sent.md");
+    let gh = temp.path().join("gh");
+    fake_gh(
+        &gh,
+        &format!(
+            r#"
+if [ "$2" = "create" ]; then
+  while [ "$1" != "--body" ]; do shift; done
+  printf '%s' "$2" > "{}"
+  echo 'https://github.com/o/r/pull/89'
+else
+  echo '{{"number":89,"url":"https://github.com/o/r/pull/89","title":"t","state":"OPEN","headRefName":"feature/test","headRefOid":"abc","baseRefName":"main"}}'
+fi
+"#,
+            sent.display()
+        ),
+    );
+    let policy = crate::lane_policy::LanePolicy {
+        advisory_targets: std::iter::once("mac".to_owned()).collect(),
+        ..Default::default()
+    };
+    super::create_current_branch_pr(
+        &loaded_config(temp.path()),
+        &repo,
+        Some(&gh),
+        "feature/test",
+        "main",
+        &policy,
+        body,
+    )
+    .expect("pull request");
+    std::fs::read_to_string(sent).expect("body")
+}
+
+#[test]
+#[cfg(unix)]
+fn a_given_body_opens_the_pull_request_without_the_commit_messages() {
+    let given = "Why it matters.\n\nTests: 3.\n";
+    assert_eq!(opened_body(Some(given)), given);
+    let composed = opened_body(None);
+    assert!(
+        composed.contains("### Add one")
+            && composed.contains("Advisory lanes")
+            && composed.contains("## PR size"),
+        "{composed}"
     );
 }
 
@@ -1043,6 +1116,7 @@ exit 2
             foreground: true,
             arm_auto_merge: crate::app::cli::ArmRequest::Off,
             leave_unarmed: false,
+            body: None,
             body_append: None,
             stacked_on: None,
             not_stacked: false,
@@ -1121,6 +1195,7 @@ fn ship_pr_44_keeping_state(
             foreground: true,
             arm_auto_merge: crate::app::cli::ArmRequest::Off,
             leave_unarmed: false,
+            body: None,
             body_append: None,
             stacked_on: None,
             not_stacked: false,
@@ -1209,6 +1284,7 @@ fn ship_command_refuses_to_push_a_branch_another_session_has_claimed() {
         &format!(
             r#"
 echo "$@" >> "{}"
+if [ "$1 $2" = "pr list" ]; then echo '[]'; exit 0; fi
 case "$2" in
   repos/danielraffel/pulp/pulls\?state=open\&head=danielraffel:feature/test) echo 88; exit 0 ;;
 esac
@@ -1253,6 +1329,7 @@ exit 2
             foreground: true,
             arm_auto_merge: crate::app::cli::ArmRequest::Off,
             leave_unarmed: false,
+            body: None,
             body_append: None,
             stacked_on: None,
             not_stacked: false,

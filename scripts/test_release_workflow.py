@@ -288,6 +288,15 @@ class ReleaseWorkflowTests(unittest.TestCase):
         )
         self.assertGreater(publish_index, last_attest)
 
+    def test_macos_release_disables_objcopy_strip_and_checks_failure_log(self) -> None:
+        steps = self._steps("sign-and-upload-macos")
+        build = next(step for step in steps if "scripts/package_release.py --target macos-arm64 --build-only" in step)
+        self.assertIn('CARGO_PROFILE_RELEASE_STRIP: "false"', build)
+        self.assertIn('CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP: "false"', build)
+        source = (ROOT / "scripts" / "package_release.py").read_text(encoding="utf-8")
+        self.assertIn("/usr/bin/strip", source)
+        self.assertIn("stripping debug info with `rust-objcopy` failed", source)
+
     def test_macos_signing_job_reuses_a_fixed_pinned_toolchain(self) -> None:
         steps = self._steps("sign-and-upload-macos")
         names = [step.split("\n", 1)[0] for step in steps]

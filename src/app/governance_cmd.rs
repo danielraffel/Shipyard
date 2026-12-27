@@ -22,6 +22,7 @@ pub(super) fn governance_command<W: Write>(
     command: GovernanceCommand,
     mode: RuntimeMode,
     cwd: &Path,
+    state_dir: &Path,
     json_mode: bool,
     stdout: &mut W,
 ) -> Result<ExitCode, CliFailure> {
@@ -53,6 +54,7 @@ pub(super) fn governance_command<W: Write>(
             apply,
             mode,
             cwd,
+            state_dir,
             json_mode,
             stdout,
         );

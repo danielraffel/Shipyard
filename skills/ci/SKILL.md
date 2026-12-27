@@ -5,6 +5,11 @@ description: "Cross-platform CI coordination with Shipyard: validates, ships, ma
 
 # CI Operations with Shipyard
 
+## Durable gate tickets
+
+`commands/gate.md` documents `shipyard gate submit`, `status`, `wait`, and
+`cancel`. Use these commands when a committed head is waiting for a gate host.
+
 ## One page of fleet status: `shipyard fleet-report`
 
 `shipyard fleet-report [--format md|json] [--hosts-file <path>]` renders every open PR the merge steward saw
@@ -319,6 +324,8 @@ is judged alone. Configure `[pr.size] exempt_repositories`, `warn_threshold` and
 config to adjust the limits; no flag or environment variable bypasses it. The policy is read from the machine-global
 config and `.shipyard/config.toml` as committed at `origin/<base>`, never from the branch's own copy or the
 local overlay, so a PR cannot loosen the limit it is measured by. `shipyard pr-size` runs the check alone.
+`shipyard ship` checks the resolved PR base before preparing targets or claiming work.
+An oversized diff returns `needs-split` (exit 2); an unavailable or drifting comparison refuses as `unverified-size`.
 
 Modified files can also qualify for a base-declared `[review] generated_paths`
 exemption. The guard reports those lines and proof check names separately.
@@ -356,6 +363,14 @@ body is never empty. Set `pr.body.attribution` (for example the Claude Code
 "Generated with" line) and it closes every composed body once, so the body no
 longer needs patching after `shipyard pr`. Before this, 32 of 47 Pulp PRs it
 opened were edited afterwards, 30 of them to add that line.
+
+When the PR text is already written, open with `shipyard pr --body
+@PR-BODY.md`. Without it the body is composed from the commit messages, and
+`--body-append` puts your text below them.
+
+If the branch is already on the remote at your head, `shipyard pr` prints
+`origin/<branch> already has this head; nothing to push` and does not run the
+`pre-push` hook again. A new commit still goes through the hook.
 
 To add a note to a PR body (a proxy reading, a follow-up), use
 `shipyard pr --body-append "<text>"` or `shipyard ship --pr <n> --body-append
@@ -788,10 +803,11 @@ and `headRefOid` yourself and ask the steward to disarm or dequeue.
 
 To keep a pull request out of admission until something happens, run
 `shipyard hold OWNER/REPO#N --until <cond> --reason "<text>"` instead of
-adding `shipyard:hold` by hand. It adds the label and posts a
+adding `shipyard:hold` by hand. It adds the label, takes the PR out of the
+merge queue and confirms that (a draft conversion does not), and posts a
 `shipyard-hold: until=<cond> reason="..." placer=<id>` marker. The steward
-lifts the hold once `merged:OWNER/REPO#M` merges or `head-changed[:SHA]`
-moves (shadow by default: it reports `would_lift` until the base sets
+lifts the hold once `merged:OWNER/REPO#M` merges, issue `closed:OWNER/REPO#I`
+closes or `head-changed[:SHA]` moves (shadow by default: it reports `would_lift` until the base sets
 `[auto_merge] structured_holds = "enforce"`). `superseded-by:OWNER/REPO#M`
 is report-only (`would_close`); nothing is closed. A bare label stays a manual hold. See
 `docs/structured-holds.md`.
@@ -2453,8 +2469,9 @@ own terminal evidence even when a similarly named hosted check is green. If a
 local failure and hosted success disagree, classify the local log; do not
 expect daemon reconciliation to turn it green.
 
-See [`docs/live-mode.md`](../../docs/live-mode.md) for setup (≈1
-click on a Tailscale-ready Mac) and troubleshooting. The macOS
+Webhook delivery to the daemon is off by default and not ready to
+enable; [`docs/live-mode.md`](../../docs/live-mode.md) lists what is
+missing. The macOS
 menu-bar app (`shipyard-macos-gui`) is a thin subscriber to this
 same daemon.
 
@@ -2728,6 +2745,11 @@ Reading that failure correctly:
 - **A cheap pre-filter beats a cheaper census.** Every consumer of a pull
   request's checks is gated behind the managed label, so the expensive per-head
   work belongs behind that label rather than spread across every open PR.
+- **Admission never reads a merge state.** It compares heads, labels and the
+  handoff of labelled heads, so its list leaves out `mergeStateStatus`
+  (`ADMISSION_PR_LIST_FIELDS`), and its REST fallback makes no `GET pulls/{n}`
+  per open PR. Every row it sees is `UNKNOWN`; a steward decision needs
+  `PrCensus::Steward`.
 - **A nested connection on the list is refused outright, not slowly.** `gh pr
   list --json commits` expands to `commits` times each commit's `authors`, so a
   100-PR page requests over 1,000,000 possible nodes and GitHub answers

@@ -67,6 +67,24 @@ struct ShipRetryConfig {
     transient_local_retries: i64,
 }
 
+/// How long a validation command may keep saying it did not run before its job
+/// fails, unless `[ship] did_not_run_limit_secs` says otherwise.
+pub const DID_NOT_RUN_LIMIT_SECS: i64 = 3 * 60 * 60;
+
+/// Resolve `[ship] did_not_run_limit_secs`. A missing, invalid or non-positive
+/// value gives the default, so no config can make the wait endless by accident.
+#[must_use]
+pub fn did_not_run_limit(config: &LoadedConfig) -> chrono::Duration {
+    let secs = config
+        .get("ship")
+        .and_then(|ship| ship.get("did_not_run_limit_secs"))
+        .and_then(toml::Value::as_integer)
+        .filter(|secs| *secs > 0)
+        .unwrap_or(DID_NOT_RUN_LIMIT_SECS);
+    chrono::Duration::try_seconds(secs)
+        .unwrap_or_else(|| chrono::Duration::seconds(DID_NOT_RUN_LIMIT_SECS))
+}
+
 /// Resolve the opt-in `[ship] transient_local_retries` budget into a policy.
 /// Missing/invalid config, or a value `<= 0`, yields the disabled policy;
 /// anything above [`MAX_TRANSIENT_LOCAL_RETRIES`] clamps down to it.
@@ -98,6 +116,18 @@ mod tests {
             local_dir: None,
             local_overlay_source: LocalOverlaySource::None,
         }
+    }
+
+    #[test]
+    fn the_did_not_run_limit_defaults_to_three_hours_and_is_never_endless() {
+        let limit = |toml| super::did_not_run_limit(&loaded_config(toml)).num_seconds();
+        assert_eq!(limit(""), 10_800);
+        assert_eq!(limit("[ship]\ndid_not_run_limit_secs = 60\n"), 60);
+        assert_eq!(limit("[ship]\ndid_not_run_limit_secs = 0\n"), 10_800);
+        assert_eq!(
+            limit("[ship]\ndid_not_run_limit_secs = 9223372036854775807\n"),
+            10_800
+        );
     }
 
     #[test]

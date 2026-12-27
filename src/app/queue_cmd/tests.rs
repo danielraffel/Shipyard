@@ -915,6 +915,15 @@ fn a_pending_job_shows_why_it_was_returned_to_the_queue() {
     );
     requeued.scheduler_defer_reason =
         Some("interrupted: host reboot, requeued once at 2026-10-10T04:00:00Z".to_owned());
+    let mut waiting = Job::create(
+        "e".repeat(40),
+        "feature/waiting",
+        vec!["macos".to_owned()],
+        ValidationMode::Full,
+        Priority::Normal,
+    );
+    waiting.scheduler_defer_reason = Some("local_validation_did_not_run".to_owned());
+    waiting.scheduler_defer_until = Some("2026-10-10T04:01:00Z".parse().expect("time"));
     let plain = Job::create(
         "d".repeat(40),
         "feature/plain",
@@ -923,12 +932,16 @@ fn a_pending_job_shows_why_it_was_returned_to_the_queue() {
         Priority::Normal,
     );
     let mut out = Vec::new();
-    super::write_queue_human(&mut out, &[], &[requeued, plain], &[]).expect("render");
+    super::write_queue_human(&mut out, &[], &[requeued, waiting, plain], &[]).expect("render");
     let text = String::from_utf8(out).expect("utf8");
     assert!(
         text.contains(
             "feature/rebooted @ cccccccc [normal] (interrupted: host reboot, requeued once at 2026-10-10T04:00:00Z)"
         ),
+        "{text}"
+    );
+    assert!(
+        text.contains("(local_validation_did_not_run; next try at 2026-10-10T04:01:00Z)"),
         "{text}"
     );
     assert!(

@@ -192,6 +192,10 @@ fn the_rendered_workflow_runs_the_pinned_shipyard_commit() {
     assert!(!rendered.contains("DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}"));
     assert!(!rendered.contains("@COMMIT@") && !rendered.contains("@VERSION@"));
     assert!(!rendered.contains("workflow_dispatch"));
+    assert!(
+        rendered.contains("REVIEW_VERDICT_TRIGGER_BLOB: 0be8accb45ca427051650a6a77312ab79c602b27")
+    );
+    assert!(!rendered.contains("@TRIGGER_BLOB@"));
 }
 
 #[test]
@@ -409,13 +413,16 @@ fn a_key_replacing_a_table_header_is_written_with_spaces() {
 }
 
 #[test]
-fn config_render_without_signers_anywhere_is_refused() {
-    let error = render_config(None, &[], &["s".to_owned()], false).expect_err("no signers");
-    assert_eq!(error.exit_code(), 1);
-    let error = render_config(None, &["s".to_owned()], &[], false).expect_err("no sessions");
-    assert_eq!(error.exit_code(), 1);
-    let fresh = render_config(None, &["s".to_owned()], &["g".to_owned()], false).expect("fresh");
-    assert!(fresh.text.contains("fleet_review_required = true"));
+fn fresh_config_uses_fleet_signers_and_sessions() {
+    let fresh = render_config(None, &[], &[], false).expect("fresh");
+    for expected in [
+        "fleet_review_required = true",
+        "pulp-review",
+        "infra-review2",
+        "fleet-pass-reviewer-*",
+    ] {
+        assert!(fresh.text.contains(expected), "{expected}");
+    }
 }
 
 #[test]
@@ -431,7 +438,7 @@ fn a_config_edit_outside_the_named_keys_is_refused() {
 }
 
 #[test]
-fn the_sweep_skips_heads_that_already_carry_a_verdict() {
+fn the_sweep_refreshes_heads_that_already_carry_a_verdict() {
     let fake = healthy();
     let pulls = read_all_pages(&fake, &format!("repos/{REPO}/pulls?state=open")).expect("pulls");
     let rows = sweep_rows(&fake, REPO, &pulls).expect("sweep");
@@ -442,8 +449,8 @@ fn the_sweep_skips_heads_that_already_carry_a_verdict() {
     assert_eq!(
         summary,
         vec![
-            (1, "skip-existing"),
-            (2, "skip-existing"),
+            (1, "pull_request_target-refresh"),
+            (2, "pull_request_target-refresh"),
             (3, "pull_request_target")
         ],
         "a draft is never swept"

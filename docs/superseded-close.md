@@ -58,6 +58,28 @@ the repository's `errors`, which starts the pass's rate-limit cooldown. Only
 conditions such as review awaiting and owner active. New behavior should read
 it from the tick row rather than re-derive it.
 
+## Closing into an approved open successor (shipped, guard only)
+
+An approved pull request P that was built on an older pull request Q is refused
+as `carries_unapproved_commits:#Q`, and Q's commits are not on the base until P
+merges. So `pr-close-guard` allows `ghapp pr close Q` when every one of these
+holds, and refuses on any doubt or failed read:
+
+- Q is open and labelled `superseded`;
+- a comment on Q from a repository member or an App says `superseded by #P`
+  (or `replaced by #P`);
+- P is open, its head and base are in this repository, and its head branch is
+  not Q's (so `--delete-branch` cannot delete it);
+- the compare API shows Q's current head is in the history of P's current head;
+- the installed `queue-arm-guard` finds an APPROVE naming P's exact current
+  head. A carried or rollup approval, or a host or repository that requires no
+  review, does not count;
+- neither pull request moved while the guard read them.
+
+No commit is lost, because P's branch holds all of them, and the close can be
+undone. P still needs its own exact-head approval over the full diff. The
+admission guard is unchanged: it still refuses P while Q is open.
+
 ## Closing (proposed: owner approval required; not implemented)
 
 This is a new write capability, so it is not in this change. The proposal is
@@ -118,7 +140,8 @@ and enabling the capability per repository.
 
 `docs/ghapp-guards.md` lists the guard family. Closing a pull request is
 already governed by `pr-close-guard`, which allows a close only for a head
-contained by its live base. close-superseded adds no guard bypass. It adds a
+contained by its live base, held by a merged successor that names it, or held by
+an approved open successor (above). close-superseded adds no guard bypass. It adds a
 steward write path that calls the same close, so the guard judges it like any
 other close. The rollup reconciler's `close_landed_members` already works this
 way for landed rollup members.

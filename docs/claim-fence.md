@@ -13,10 +13,10 @@ pushes past it ([below](#a-repair-lanes-claim-gives-way-to-the-owner)).
 
 ## Off by default
 
-The fence runs only with `SHIPYARD_CLAIM_FENCE=on`; unset, or any other value,
-is off, and the fence reads nothing (except a repair lane's
-[hold-label check](#held-pull-requests)). This follows the default-off rollout rule
-in `docs/autonomy-contract.md`. Turn it on in this order:
+Ordinary pushes opt in with `SHIPYARD_CLAIM_FENCE=on`. Repair lanes always check
+live claims and [hold labels](#held-pull-requests), and refuse a push when either
+read fails. Other sessions read nothing when the switch is unset or off.
+Turn on the optional fence in this order:
 
 1. The lanes export `SHIPYARD_CLAIM_OWNER` set to the name they write in their
    own `repair-claim:` lines (fleet-pass posts `repair-claim: $SIGNER/$TAG`).
@@ -35,7 +35,8 @@ The refusal text names no switch.
 
 ## Held pull requests
 
-One check runs whether or not the switch is on. A repair lane never claims or
+Repair lanes check claims and hold labels whether or not the switch is on.
+A repair lane never claims or
 pushes a pull request that carries a fleet hold label: any label
 `excluded_admission_label` in `src/merge_steward.rs` matches, the same set that
 denies admission (`owner-decision`, `superseded`, `PARKED/<platform>`, and the
@@ -67,10 +68,9 @@ fleet-pass runs those passes as.
   - in Shipyard's `.githooks/pre-push`, `shipyard` is not on PATH, or `claim
     check-push` exits with anything but 0 or 1 (an older CLI, a usage error).
 
-  A deliberate hold is a hard hold under `docs/autonomy-contract.md`, not
-  claim coordination, so the fence's fail-open rule does not apply to it. The
-  cost is liveness only: while the shared App read budget is drained, the
-  repair and operator lanes push nothing.
+  Repair pushes fail closed on both claims and deliberate holds. While the
+  shared App read budget is drained, repair and operator lanes retain their
+  work and wait for an authoritative read.
 
 This is a convention check, not a boundary. It keys on the owner name the lane
 exports, so an unset `SHIPYARD_CLAIM_OWNER`, another signer, or `git push
@@ -187,9 +187,9 @@ no `ghapp` guard or server-side rule sees a push. The fence is a client-side
 coordination check, not a security boundary: every claim comment posts as the
 same App, so an owner is only a name.
 
-`shipyard pr` checks once and hands its push `SHIPYARD_CLAIM_FENCE_DONE=<head>`;
-the hook skips a push whose every ref pushes that exact head, so one push is not
-checked twice. It is internal to that hand-off.
+`shipyard pr` checks before starting the push. The repository's pre-push hook
+reads claims again, even when the local head has not changed. A remote claim
+can change while gates run. The old `SHIPYARD_CLAIM_FENCE_DONE` marker is ignored.
 
 ## Making a repository's hook run, in every worktree
 
@@ -261,7 +261,7 @@ GitHub unreadable within the deadline, a remote URL that is not GitHub
 (`claim-fence: <url> is not a GitHub remote; not checked`; an SSH host alias
 or a typo lands here), a
 `shipyard` that predates `claim check-push`, and no `shipyard` on PATH (the
-hook prints that one). With the fence off, all of them are silent.
+hook prints that one). With the optional fence off, ordinary pushes are silent. Repair pushes still read claims.
 
 ## How a claim is read
 
@@ -288,6 +288,11 @@ A time that reads as none of these does not block forever: for the fence it
 ends four hours after its comment was posted, and the fence prints a warning
 naming the comment. `shipyard advance` keeps its earlier rule, live with no
 end, because a retrigger over a live claim is the riskier mistake there.
+
+`ghapp` refuses to post a comment with a `repair-claim:` line that has no
+owner or no readable time, such as `repair-claim: 60 min for findings 1 and 2`,
+and prints the form to use. Nothing would read that claim, and a second repair
+would start. A line inside a code block is left alone.
 
 This grammar has one parser, `crate::work_claim`. The relay, `shipyard
 advance` and the fence all read claims through it, and all three honour
@@ -390,17 +395,101 @@ the claim as yours.
 The whole check has one 15-second deadline. Each read gets what is left of it;
 a failed read is retried once, two seconds later, if time remains. A `ghread`
 timeout is not retried through `ghapp`. Past the deadline, or after the retry
-fails, the fence prints `claim-fence: could not read claims (<reason>); pushing
-without the check` and lets the push go.
-
-This differs from the autonomy contract's A11 (fail closed before a mutation)
-on purpose: the fence guards coordination, not policy, `--no-verify` already
-bypasses it, and failing closed would block every repair push during a GitHub
-incident for no protection.
+fails, an ordinary push prints `claim-fence: could not read claims (<reason>);
+pushing without the check` and proceeds. A repair push refuses with
+`claim-fence: cannot verify live repair claims (<reason>); repair push refused`.
+The repair lane must retain its commit until GitHub can establish ownership.
 
 Reads go through `ghapp` for `danielraffel/*` and `ghread` elsewhere (`ghapp`
 when `ghread` is missing or does not serve the repository). A branch with no
 open pull request is not fenced, so the first push of a new branch is one read.
+
+## Keeping a repair that cannot be pushed
+
+A lane that has a committed repair and cannot push it keeps the commit instead
+of dropping it with its worktree:
+
+```sh
+# in the worktree that holds the commit
+shipyard claim keep --repo OWNER/REPO --pr 929 --base-head <PR head the repair started from> \
+  --blocker push-check --gate "97 tests and autoreview passed"
+```
+
+`keep` writes a git bundle and a record under `<state-dir>/kept-repairs/`, both
+synced to disk, and only then comments on the pull request. A failed comment
+does not lose the commit. It refuses a commit that does not descend from
+`--base-head`, and keeps nothing when `HEAD` is that head.
+
+| `--blocker` | Means | What happens next |
+|---|---|---|
+| `push-check` | every gate and the review receipt passed at this commit, and only a check before the push could not be read | `shipyard claim retry` pushes it, or a lane resumes it |
+| `needs-receipt`, `needs-host` | a gate is still missing | the next repair lane resumes it |
+
+`shipyard claim retry` pushes a `push-check` commit when all of these hold, and
+otherwise keeps it and tries again after 5 minutes, then up to an hour:
+
+- the pull request is open, is not a draft, its branch is in this repository,
+  and its head is still `--base-head`. The push is a fast-forward from a fresh
+  repository. It carries a lease on that head, so git refuses it if the branch
+  moved or was deleted in the meantime;
+- the repository tracks no `.githooks/pre-push` or `.husky/pre-push`. A push
+  from the host would not run that hook, so a commit in such a repository
+  (Shipyard, Vellum, Pulp) waits for a lane;
+- the head is not approved, or a required check other than `review-verdict` is
+  red. A push would void the approval. A green `review-verdict` approves it, and
+  so does the newest exact-head verdict in a comment or review of a trusted
+  author, which is all a repository without that job has. There, a head that is
+  a merge on top of an approved commit is left alone too: the approval may have
+  carried over. So is one approved by a reviewer the fleet does not know. The
+  author's own verdict is ignored, unless it is the shared App. When an approval follows a HOLD on the same head, the merge gate
+  refuses the head, so the pull request gets a comment that it needs a new one.
+  Each check counts by
+  its newest result over check runs and statuses. If any of this cannot be read
+  or told, nothing is pushed. It is checked again right before the push;
+- the claim fence allows it, judged as a repair lane: a live claim by anyone
+  else, a hold label or an unreadable answer stops it.
+
+Only then does it claim the pull request, for 10 minutes, and push. When git
+reports an error it reads the branch: if the commit is there, the push counts as
+done; if not, the claim is released; if the branch cannot be read, it says
+nothing and the next pass looks again. Every push is claimed anew. They are
+5, 15 and 45 minutes apart. After four that did not land, the comment
+says that this host has stopped trying, and the commit waits for a repair lane.
+
+GitHub's `Branch not protected` 404 is an answer: the branch has no classic
+protection, and its rulesets are the whole list of required checks. Any other
+error, another 404 included, is a failed read.
+
+When the pull request head has moved, nothing is pushed. The repair has to be
+merged and tested again by a lane. The comment `keep` posted already says how to
+recover it, so `retry` adds none.
+
+The comment names the owner `repair-lane/kept`, which no lane uses, so the
+release a lane or its runner posts after the pass does not end it. It holds a
+pending head for 5 minutes and no claim. It quotes at most 200 characters of
+`--gate`, as code; the record has the whole text.
+
+```sh
+shipyard claim kept --repo OWNER/REPO --pr 929   # JSON; exit 0 kept, 1 nothing kept, 2 a record is unreadable
+shipyard claim resume --pr 929                   # in the new lane's worktree: fast-forward to the kept commit
+shipyard claim drop --pr 929                     # nobody wants it: release repair-lane/kept, delete the bundles
+```
+
+A record ends when `claim kept` or `claim retry` finds that the pull request
+contains the commit, has merged, or has been closed for 30 days: it posts
+`repair-claim-released: repair-lane/kept`, deletes the bundle and stops listing
+it. A pull request that GitHub cannot answer for still counts as kept. Only the
+newest commit of a pull request stays kept: `claim keep` ends the earlier ones,
+also when the new commit does not contain them, before it announces the new one.
+
+What the runner that owns the lanes has to do:
+
+1. Run `claim keep` in each lane worktree before it deletes the lane's
+   directory. The runner does this, not the lane: a sandboxed lane cannot write
+   the state directory. It passes `push-check` only when the lane's receipt
+   exists for that commit and the late check is what failed.
+2. Give `claim resume` to the next lane when `claim kept` finds a commit.
+3. Not mark a pull request `owner needed` unless `claim kept` exits 1.
 
 ## Naming the session
 
@@ -441,6 +530,5 @@ stamper response carrying the marker.
 
 ## Rollback
 
-Unset `SHIPYARD_CLAIM_FENCE` (or set it to anything but `on`). Removing the
-hook line turns the fence off for a repository. Both are for the owner and
-incidents only.
+Unset `SHIPYARD_CLAIM_FENCE` to disable the optional fence for ordinary pushes.
+Repair lanes still require readable claims and hold labels.
