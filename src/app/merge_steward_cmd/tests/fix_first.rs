@@ -54,7 +54,7 @@ fn open_pr(
 
 /// The three landed heads whose newest `provenance-verify` failed: #403,
 /// #404 and #405.
-fn streak() -> MergeGroupHealth {
+pub(super) fn streak() -> MergeGroupHealth {
     MergeGroupHealth::Poisoned {
         contexts: vec![PoisonedContext {
             context: CONTEXT.to_owned(),
@@ -76,7 +76,7 @@ fn streak() -> MergeGroupHealth {
 
 /// The tip's `provenance-verify` runs as GitHub returns them: passed at
 /// 09:53, failed at 10:32.
-fn tip_red() -> TipReading {
+pub(super) fn tip_red() -> TipReading {
     parse_tip(
         &serde_json::json!({"check_runs": [
             {"id": 131_829_205_683_u64, "name": CONTEXT, "status": "completed",
@@ -103,7 +103,7 @@ fn tip_green() -> TipReading {
     }
 }
 
-fn poison(
+pub(super) fn poison(
     hold: PoisonHold,
     prs: &[ObservedPr],
     health: MergeGroupHealth,

@@ -807,6 +807,9 @@ pub(super) fn apply_repo_plan_with_review(
                 Some(&args.autonomy),
                 &mut |pr| {
                     let global_dir = global_dir?;
+                    if super::solo_entry::poison_fix_exempt(base_poison.as_ref(), pr.fact.number) {
+                        return None;
+                    }
                     let outcome = super::record_hold::check(
                         actions,
                         observation,

@@ -683,7 +683,7 @@ fn enqueue_admitted_pull_request(
     fast_track_jump: bool,
     record_notice: &mut Option<String>,
 ) -> (Option<String>, Option<String>) {
-    if !fast_track_jump {
+    if !super::solo_entry::poison_fix_exempt(context.base_poison, pr.fact.number) {
         match super::record_hold::check(
             context.actions,
             context.observation,

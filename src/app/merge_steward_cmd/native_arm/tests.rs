@@ -1571,7 +1571,7 @@ fn run_backstop_on_8678_under(
         None,
         &observation,
         &report(StewardDecision::Unmanaged),
-        "shipyard:no-auto-merge",
+        "acme:no-arm",
         true,
         no_authority_needed,
         Some(autonomy),
@@ -1598,6 +1598,29 @@ fn the_record_hold_is_asked_before_the_approval_read() {
     });
     assert_eq!(before, 1);
     assert!(policy_reads() > 1);
+}
+
+/// The arm guard does not know a configured opt-out label, so the arm reads it.
+#[cfg(unix)]
+#[test]
+fn an_opt_out_label_added_during_the_record_read_stops_the_arm() {
+    for (labels, outcome) in [
+        (r#"[{"name":"other"}]"#, "rearmed_same_head"),
+        (r#"[{"name":"other"},{"name":"Acme:No-Arm"}]"#, "skipped"),
+        ("{}", "skipped"),
+    ] {
+        let temp = tempfile::tempdir().expect("temp");
+        let actions = ejected_with_cancelled_macos(&temp, &starved_job());
+        let result = run_backstop_on_8678_under(&actions, &Default::default(), &mut |_| {
+            std::fs::write(temp.path().join("labels"), labels).expect("labels");
+            None
+        });
+        assert_eq!(result.outcome, outcome, "{labels}: {result:?}");
+        assert_eq!(result.error.is_some(), labels == "{}");
+        let calls = std::fs::read_to_string(temp.path().join("calls.log")).expect("log");
+        let armed = calls.contains("enablePullRequestAutoMerge");
+        assert_eq!(armed, outcome != "skipped", "{calls}");
+    }
 }
 
 /// Re-arming a head the queue ejected is the environment re-enqueue, a

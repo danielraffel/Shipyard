@@ -312,6 +312,7 @@ pub(super) fn apply_native_arm_backstop_under<A: ArmAuthority>(
                 apply,
                 &mut carried,
                 autonomy,
+                opt_out_label,
                 record_hold,
             )
         };
@@ -448,6 +449,7 @@ fn consider_candidate(
     apply: bool,
     carried: &mut super::carried_commits::PassCache,
     autonomy: Option<&super::autonomy_pass::Control>,
+    opt_out_label: &str,
     record_hold: &mut dyn FnMut(&ObservedPr) -> Option<String>,
 ) -> NativeArmResult {
     let (repo, base) = (observation.repo.as_str(), observation.base.as_str());
@@ -617,9 +619,46 @@ fn consider_candidate(
                     error: None,
                 };
             }
-            arm(actions, number, head_sha, &pr.node_id, same_head)
+            // The arm guard knows only the built-in labels, and this one may be new since the pass read.
+            let (skip, error) = match live_opt_out(actions, repo, number, opt_out_label) {
+                Ok(None) => return arm(actions, number, head_sha, &pr.node_id, same_head),
+                Ok(Some(label)) => (ArmSkip::OptedOut { label }, None),
+                Err(detail) => (
+                    ArmSkip::Unknown {
+                        detail: detail.clone(),
+                    },
+                    Some(detail),
+                ),
+            };
+            NativeArmResult {
+                number,
+                head_sha,
+                outcome: "skipped".to_owned(),
+                skip: Some(skip),
+                error,
+            }
         }
     }
+}
+
+/// The opt-out label as the pull request carries it now, or `None`.
+fn live_opt_out(
+    actions: &GitHubActions,
+    repo: &str,
+    number: u64,
+    opt_out_label: &str,
+) -> Result<Option<String>, String> {
+    let path = format!("repos/{repo}/issues/{number}/labels?per_page=100");
+    let rows = super::gh_json(actions, &["api".to_owned(), path], "live labels")?;
+    let rows = rows.as_array().ok_or("live labels: not a list")?;
+    let mut names = rows.iter().map(|row| row["name"].as_str());
+    names
+        .find(|name| name.is_none_or(|name| name.eq_ignore_ascii_case(opt_out_label)))
+        .map(|name| {
+            name.map(str::to_owned)
+                .ok_or("live labels: no name".to_owned())
+        })
+        .transpose()
 }
 
 /// [`ArmVerdict::Arm`] unless a required check ran only its deferred test

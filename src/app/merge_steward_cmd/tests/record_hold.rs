@@ -154,92 +154,75 @@ fn disabled_configuration_admits() {
     assert!(!f.ledger_path().exists());
 }
 
-#[test]
-fn empty_queue_admits() {
+type Alter = fn(&mut Fixture);
+
+fn check_with(alter: Alter) -> Outcome {
     let mut f = Fixture::new();
-    f.queue["data"]["repository"]["mergeQueue"]["entries"]["nodes"] = serde_json::json!([]);
-    assert_eq!(f.check(now(), true), Outcome::Admit(None));
+    alter(&mut f);
+    f.check(now(), true)
 }
 
 #[test]
-fn own_entry_does_not_count() {
-    let mut f = Fixture::new();
-    f.queue["data"]["repository"]["mergeQueue"]["entries"]["nodes"][0]["pullRequest"]["number"] =
-        42.into();
-    assert_eq!(f.check(now(), true), Outcome::Admit(None));
+fn a_pull_request_that_is_not_ledger_only_or_has_no_company_is_admitted() {
+    let cases: [(&str, Alter); 8] = [
+        ("empty queue", |f| {
+            f.queue["data"]["repository"]["mergeQueue"]["entries"]["nodes"] = serde_json::json!([]);
+        }),
+        ("only its own entry", |f| {
+            f.queue["data"]["repository"]["mergeQueue"]["entries"]["nodes"][0]["pullRequest"]["number"] =
+                42.into();
+        }),
+        ("one file outside", |f| {
+            f.files = r#"[{"filename":"records/ledger/x","status":"modified"},{"filename":"src/lib.rs","status":"modified"}]"#.to_owned();
+            f.detail["changed_files"] = 2.into();
+        }),
+        ("rename from outside", |f| {
+            f.files = r#"[{"filename":"records/ledger/x","status":"renamed","previous_filename":"src/x"}]"#.to_owned();
+        }),
+        ("look-alike path", |f| {
+            f.files = FILES.replace("records/ledger/x", "records/ledger-old/x");
+        }),
+        ("parent component", |f| {
+            f.files = FILES.replace("records/ledger/x", "records/ledger/../x");
+        }),
+        ("empty diff", |f| {
+            f.files = "[]".to_owned();
+            f.detail["changed_files"] = 0.into();
+        }),
+        ("fork with the same branch name", |f| {
+            f.observation.prs[0].fact.cross_repository = Some(true);
+        }),
+    ];
+    for (name, alter) in cases {
+        assert_eq!(check_with(alter), Outcome::Admit(None), "{name}");
+    }
 }
 
 #[test]
-fn one_file_outside_admits() {
-    let mut f = Fixture::new();
-    f.files = r#"[{"filename":"records/ledger/x","status":"modified"},{"filename":"src/lib.rs","status":"modified"}]"#.to_owned();
-    f.detail["changed_files"] = 2.into();
-    assert_eq!(f.check(now(), true), Outcome::Admit(None));
-}
-
-#[test]
-fn rename_from_outside_admits() {
-    let mut f = Fixture::new();
-    f.files = r#"[{"filename":"records/ledger/x","status":"renamed","previous_filename":"src/x"}]"#
-        .to_owned();
-    assert_eq!(f.check(now(), true), Outcome::Admit(None));
-}
-
-fn assert_path_admits(path: &str) {
-    let mut f = Fixture::new();
-    f.files = FILES.replace("records/ledger/x", path);
-    assert_eq!(f.check(now(), true), Outcome::Admit(None));
-}
-#[test]
-fn look_alike_path_admits() {
-    assert_path_admits("records/ledger-old/x");
-}
-#[test]
-fn parent_component_admits() {
-    assert_path_admits("records/ledger/../x");
-}
-
-#[test]
-fn empty_diff_admits() {
-    let mut f = Fixture::new();
-    f.files = "[]".to_owned();
-    f.detail["changed_files"] = 0.into();
-    assert_eq!(f.check(now(), true), Outcome::Admit(None));
-}
-
-#[test]
-fn same_named_fork_admits() {
-    let mut f = Fixture::new();
-    f.observation.prs[0].fact.cross_repository = Some(true);
-    assert_eq!(f.check(now(), true), Outcome::Admit(None));
-}
-
-#[test]
-fn open_release_admits() {
-    let mut f = Fixture::new();
-    f.releases = r#"[{"number":18,"state":"open","head":{"ref":"automation/version-bump","repo":{"full_name":"acme/app"}},"base":{"ref":"main"}}]"#;
-    assert_eq!(f.check(now(), true), notice("record_hold_release"));
-}
-
-#[test]
-fn fork_release_does_not_admit() {
-    let mut f = Fixture::new();
-    f.releases = r#"[{"number":18,"state":"open","head":{"ref":"automation/version-bump","repo":{"full_name":"other/app"}},"base":{"ref":"main"}}]"#;
-    assert!(matches!(f.check(now(), true), Outcome::Hold(_)));
-}
-
-#[test]
-fn release_on_another_base_does_not_admit() {
-    let mut f = Fixture::new();
-    f.releases = r#"[{"number":18,"state":"open","head":{"ref":"automation/version-bump","repo":{"full_name":"acme/app"}},"base":{"ref":"develop"}}]"#;
-    assert!(matches!(f.check(now(), true), Outcome::Hold(_)));
-}
-
-#[test]
-fn release_with_deleted_fork_does_not_admit() {
-    let mut f = Fixture::new();
-    f.releases = r#"[{"number":18,"state":"open","head":{"ref":"automation/version-bump","repo":null},"base":{"ref":"main"}}]"#;
-    assert!(matches!(f.check(now(), true), Outcome::Hold(_)));
+fn only_an_open_release_on_this_base_and_repository_admits() {
+    let release = notice("record_hold_release");
+    let held = Outcome::Hold(HELD.to_owned());
+    let cases: [(&str, &Outcome, Alter); 5] = [
+        ("label", &release, |f| {
+            f.detail["labels"] = serde_json::json!([{"name": "release-needs-records"}]);
+        }),
+        ("open release", &release, |f| {
+            f.releases = r#"[{"head":{"ref":"automation/version-bump","repo":{"full_name":"acme/app"}},"base":{"ref":"main"}}]"#;
+        }),
+        ("fork", &held, |f| {
+            f.releases = r#"[{"head":{"ref":"automation/version-bump","repo":{"full_name":"other/app"}},"base":{"ref":"main"}}]"#;
+        }),
+        ("another base", &held, |f| {
+            f.releases = r#"[{"head":{"ref":"automation/version-bump","repo":{"full_name":"acme/app"}},"base":{"ref":"develop"}}]"#;
+        }),
+        ("deleted fork", &held, |f| {
+            f.releases =
+                r#"[{"head":{"ref":"automation/version-bump","repo":null},"base":{"ref":"main"}}]"#;
+        }),
+    ];
+    for (name, expected, alter) in cases {
+        assert_eq!(&check_with(alter), expected, "{name}");
+    }
 }
 
 #[test]
@@ -252,13 +235,6 @@ fn max_wait_configuration_accepts_six_hours_and_rejects_longer() {
     )
     .unwrap();
     f.assert_notice("record_hold_unreadable:config");
-}
-
-#[test]
-fn release_label_admits() {
-    let mut f = Fixture::new();
-    f.detail["labels"] = serde_json::json!([{"name": "release-needs-records"}]);
-    assert_eq!(f.check(now(), true), notice("record_hold_release"));
 }
 
 #[test]
@@ -308,78 +284,35 @@ fn dry_run_reports_hold_without_writing_first_time() {
 }
 
 #[test]
-fn unreadable_config_admits() {
-    let mut f = Fixture::new();
-    fs::write(f.temp.path().join("config.toml"), "[").unwrap();
-    f.assert_notice("record_hold_unreadable:config");
-}
-
-#[test]
-fn malformed_enabled_value_admits_with_notice() {
-    let mut f = Fixture::new();
-    fs::write(
-        f.temp.path().join("config.toml"),
-        CONFIG.replace("true", "1"),
-    )
-    .unwrap();
-    f.assert_notice("record_hold_unreadable:config");
-}
-
-fn assert_unreadable(input: &str, alter: impl FnOnce(&mut Fixture)) {
-    let mut f = Fixture::new();
-    alter(&mut f);
-    f.assert_notice(&format!("record_hold_unreadable:{input}"));
-}
-
-#[test]
-fn unreadable_labels_admit() {
-    assert_unreadable("labels", |f| f.detail["labels"] = Value::Null);
-}
-
-#[test]
-fn unreadable_files_admit() {
-    assert_unreadable("files", |f| f.files = "unavailable".to_owned());
-}
-
-#[test]
-fn truncated_files_admit() {
-    assert_unreadable("files", |f| f.detail["changed_files"] = 2.into());
-}
-
-#[test]
-fn rename_without_original_name_admits() {
-    assert_unreadable("files", |f| f.files = FILES.replace("modified", "renamed"));
-}
-
-#[test]
-fn unreadable_queue_admits() {
-    assert_unreadable("queue", |f| f.queue = serde_json::json!({}));
-}
-
-#[test]
-fn unreadable_open_releases_admit() {
-    assert_unreadable("releases", |f| f.releases = "[{}]");
-}
-
-#[test]
-fn unreadable_head_branch_admits() {
-    assert_unreadable("head_branch", |f| {
-        f.observation.prs[0].fact.head_branch.clear();
-    });
-}
-
-#[test]
-fn unreadable_head_repository_admits() {
-    assert_unreadable("head_repository", |f| {
-        f.observation.prs[0].fact.cross_repository = None;
-    });
-}
-
-#[test]
-fn moved_head_admits() {
-    assert_unreadable("pull_request", |f| {
-        f.detail["head"]["sha"] = "b".repeat(40).into();
-    });
+fn an_unreadable_input_admits_and_is_named() {
+    let cases: [(&str, Alter); 11] = [
+        ("config", |f| {
+            fs::write(f.temp.path().join("config.toml"), "[").unwrap();
+        }),
+        ("config", |f| {
+            let text = CONFIG.replace("true", "1");
+            fs::write(f.temp.path().join("config.toml"), text).unwrap();
+        }),
+        ("labels", |f| f.detail["labels"] = Value::Null),
+        ("files", |f| f.files = "unavailable".to_owned()),
+        ("files", |f| f.detail["changed_files"] = 2.into()),
+        ("files", |f| f.files = FILES.replace("modified", "renamed")),
+        ("queue", |f| f.queue = serde_json::json!({})),
+        ("releases", |f| f.releases = "[{}]"),
+        ("head_branch", |f| {
+            f.observation.prs[0].fact.head_branch.clear();
+        }),
+        ("head_repository", |f| {
+            f.observation.prs[0].fact.cross_repository = None;
+        }),
+        ("pull_request", |f| {
+            f.detail["head"]["sha"] = "b".repeat(40).into();
+        }),
+    ];
+    for (index, (input, alter)) in cases.into_iter().enumerate() {
+        let expected = notice(&format!("record_hold_unreadable:{input}"));
+        assert_eq!(check_with(alter), expected, "case {index}");
+    }
 }
 
 #[test]
@@ -463,4 +396,35 @@ fn unapproved_record_retains_the_approval_refusal() {
         "{calls}"
     );
     assert!(!path.exists());
+}
+
+#[test]
+fn a_named_base_fix_is_not_held_even_when_it_may_not_jump() {
+    use super::fix_first::{poison, streak, tip_red};
+    use crate::app::merge_steward_cmd::{base_poison, pr_mutations::enqueue_pull_request};
+    let f = Fixture::new();
+    let actions = f.provider();
+    let control = mutation_control(&f.temp, "steward", "steward");
+    fs::write(control.global_dir.join("config.toml"), CONFIG).unwrap();
+    let path = f.ledger_path();
+    let mut fix = poison(crate::base_health::PoisonHold::On, &[], streak(), tip_red());
+    fix.policy.auto_jump = crate::base_health::AutoJump::Off;
+    fix.fixes.insert(42, vec!["named".to_owned()]);
+    fix.covering.insert(42);
+    assert_eq!(
+        base_poison::admission(Some(&fix), 42),
+        base_poison::Admission::FastTrack { jump: false }
+    );
+    let mut context = mutation_apply_context(&actions, &f.observation, &path, &control);
+    for (poison, held) in [(None, true), (Some(&fix), false)] {
+        context.base_poison = poison;
+        let (mutation, error) = enqueue_pull_request(
+            &context,
+            &f.observation.prs[0],
+            &queue_policy(),
+            &mut StewardLedger::default(),
+        );
+        let text = format!("{mutation:?} {error:?}");
+        assert_eq!(text.contains(record_hold::HELD_PREFIX), held, "{text}");
+    }
 }
