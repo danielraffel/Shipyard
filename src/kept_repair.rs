@@ -151,12 +151,16 @@ impl Record {
         };
         format!(
             "repair-claim-released: {OWNER}\npending-head: {OWNER} {} until {} reason={} gate={}\n\n\
-             This repair is committed but not pushed.{stopped} The next repairer recovers it with \
-             `shipyard claim resume --repo {} --pr {}` in its worktree instead of starting again.",
+             This repair is committed but not pushed.{stopped} It was made on head {}. While that is \
+             the pull request's head, the next repairer recovers it with \
+             `shipyard claim resume --repo {} --pr {}` in its worktree instead of starting again. \
+             If the head is another commit, this repair is based on an older head and cannot be \
+             pushed as it is: start from the pull request's head.",
             self.commit,
             claim_time(now + ChronoDuration::minutes(RESUME_CLAIM_MINUTES)),
             self.blocker.reason(),
             self.missing(),
+            self.base_head,
             self.repo,
             self.pr
         )

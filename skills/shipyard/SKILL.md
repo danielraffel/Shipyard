@@ -1257,7 +1257,9 @@ needs-receipt|needs-host> --gate "<what passed or is missing>"`. Use
 `push-check` only when every gate and the receipt passed at that commit.
 Check `shipyard claim kept --pr
 <n> --repo <r>` before you start a repair or ask an owner: exit 0 means a commit
-is kept, and `shipyard claim resume --pr <n>` brings it into your worktree.
+is kept, and `shipyard claim resume --pr <n>` brings it into your worktree. If the
+PR head is not its `base_head`, the commit is based on an older head: start from the
+PR head, and do not push the commit as it is.
 `shipyard claim retry` pushes a `push-check` commit itself if the PR head has not
 moved and the repository has no pre-push hook. It does not push when a claim, hold
 or check cannot be read. It pushes over an approved head only when another required
