@@ -129,6 +129,12 @@ impl World {
             .cloned()
             .unwrap_or_default();
         self.calls.borrow_mut().push(path.clone());
+        // Each read starts a `gh` process, about two seconds, unless the
+        // steward's own client accepts its exact filter.
+        assert!(
+            crate::github_read::argv::classify(argv, None).is_some(),
+            "not read in process: {argv:?}"
+        );
         if path == format!("repos/{REPO}/pulls/{PR}") {
             if self.unreadable == Some(Unreadable::Pull) {
                 return Err("HTTP 502".to_owned());
