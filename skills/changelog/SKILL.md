@@ -29,7 +29,7 @@ Shipyard-owned changelog regeneration + post-tag commit-back. Opt-in via `[relea
 
 `shipyard changelog regenerate` and `shipyard changelog check` use local tags for the entries and the GitHub Releases API for their links. A tag without a published release gets a plain heading. Both commands require GitHub CLI authentication for the repository in `repo_url`. If the release list cannot be read, regeneration leaves the file alone and verification fails.
 
-`shipyard changelog check` compares the rendered output to the file on disk. If a release publishes between regeneration and verification, regenerate again to add its link. Wire the check into CI:
+`shipyard changelog check` compares the rendered output to the file on disk. One difference is accepted: the newest version's heading may lack its link. The post-tag sync runs while that release is still a draft, and publishing it must not turn the sync's pull request red. The next sync adds the link. A missing link to any older published release is drift. Wire the check into CI:
 
 ```yaml
 {% raw %}

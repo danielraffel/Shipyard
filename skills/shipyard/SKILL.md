@@ -2888,6 +2888,9 @@ steward land it. The workflow mints a GitHub App token from
 `SHIPYARD_APP_PRIVATE_KEY` (the default token starts no workflows, and no PAT is
 used), so a workflow rendered for `handoff` no longer references
 `RELEASE_BOT_TOKEN`. Shipyard itself uses this mode.
+The hook runs while the new release is still a draft, so the changelog's newest
+heading has no link yet. `changelog check` accepts that one difference; the next
+sync adds the link.
 The full refspec alone is insufficient in repositories whose pre-push hook
 rejects detached HEAD or requires `SHIPYARD_PR_RUNNING=1`.
 Generated consumer workflows install the exact generating CLI by default. A

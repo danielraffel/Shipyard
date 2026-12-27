@@ -3,7 +3,8 @@
 #
 # Declaring CHANGELOG.md a generated path in `[review] generated_paths` lets the
 # size guard count its lines separately. That is sound only if the committed
-# file matches the tag history and published releases. Pull
+# file matches the tag history and published releases (`changelog check` allows
+# only the newest version's link to be missing). Pull
 # requests that do not change CHANGELOG.md have nothing to prove and pass.
 set -euo pipefail
 
