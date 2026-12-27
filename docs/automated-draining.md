@@ -1842,12 +1842,11 @@ release_branches = ["automation/version-bump"]
 max_wait_minutes = 360
 ```
 
-An otherwise eligible pull request from an exact listed branch in the same
-repository waits while another entry occupies the live queue. Every changed
-file and rename origin must be under a listed folder. An open pull request
-from a listed release branch or the `release-needs-records` label lets it
-through. The clock survives new heads, expiry and ejection. The steward
-clears it after GitHub confirms closure or merge. Dry runs never start it.
+Use the steward host's machine-global config. An eligible same-repository PR
+from a listed branch waits behind another live queue entry. All changed files
+and rename origins must be under listed folders. A listed open release PR or
+`release-needs-records` lets it through. The clock survives head changes,
+expiry and ejection. Closure or merge clears it. Dry runs never start it.
 
 The tick, solo entry, same-head retries, and `steward-admit-ready` share the
 enqueue gate. The native-arm backstop checks before arming. A confirmed base

@@ -22,15 +22,6 @@ fn now() -> DateTime<Utc> {
     "2026-11-23T01:00:00Z".parse().unwrap()
 }
 
-fn observation() -> RepoObservation {
-    let mut pr = ready_pr();
-    pr.fact.head_branch = "automation/ledger".to_owned();
-    pr.fact.cross_repository = Some(false);
-    let mut observation = observation_for(pr, true);
-    observation.repo = "acme/app".to_owned();
-    observation
-}
-
 struct Fixture {
     temp: tempfile::TempDir,
     observation: RepoObservation,
@@ -45,7 +36,11 @@ impl Fixture {
     fn new() -> Self {
         let temp = tempfile::tempdir().unwrap();
         fs::write(temp.path().join("config.toml"), CONFIG).unwrap();
-        let observation = observation();
+        let mut pr = ready_pr();
+        pr.fact.head_branch = "automation/ledger".to_owned();
+        pr.fact.cross_repository = Some(false);
+        let mut observation = observation_for(pr, true);
+        observation.repo = "acme/app".to_owned();
         let detail = serde_json::json!({
             "head": {"sha": observation.prs[0].fact.head_sha},
             "state": "open",
@@ -334,16 +329,23 @@ fn unreadable_open_releases_admit() {
 }
 
 #[test]
+fn unreadable_head_branch_admits() {
+    assert_unreadable("head_branch", |f| {
+        f.observation.prs[0].fact.head_branch.clear();
+    });
+}
+
+#[test]
 fn unreadable_head_repository_admits() {
     assert_unreadable("head_repository", |f| {
-        f.observation.prs[0].fact.cross_repository = None
+        f.observation.prs[0].fact.cross_repository = None;
     });
 }
 
 #[test]
 fn moved_head_admits() {
     assert_unreadable("pull_request", |f| {
-        f.detail["head"]["sha"] = "b".repeat(40).into()
+        f.detail["head"]["sha"] = "b".repeat(40).into();
     });
 }
 

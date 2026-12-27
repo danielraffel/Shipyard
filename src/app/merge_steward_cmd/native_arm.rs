@@ -293,8 +293,7 @@ pub(super) fn apply_native_arm_backstop_under<A: ArmAuthority>(
     } else {
         None
     };
-    let mut unhealthy = false;
-    let mut results = Vec::new();
+    let (mut unhealthy, mut results) = (false, Vec::new());
     let mut carried = super::carried_commits::PassCache::default();
     for pr in &candidates {
         if authority

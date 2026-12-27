@@ -110,6 +110,9 @@ pub(super) fn check(
         Ok(Some(setting)) => setting,
         Err(()) => return unreadable("config"),
     };
+    if pr.fact.head_branch.is_empty() {
+        return unreadable("head_branch");
+    }
     if !setting.branches.contains(&pr.fact.head_branch) {
         return Outcome::Admit(None);
     }
@@ -130,9 +133,9 @@ pub(super) fn check(
         Ok(false) => return Outcome::Admit(None),
         Err(()) => return unreadable("files"),
     }
-    let positions = match super::merge_queue_snapshot(actions, repo, &observation.base) {
-        Ok((true, positions, _, _)) => positions,
-        Ok(_) | Err(_) => return unreadable("queue"),
+    let Ok((true, positions, _, _)) = super::merge_queue_snapshot(actions, repo, &observation.base)
+    else {
+        return unreadable("queue");
     };
     let Some((&other, _)) = positions
         .iter()
