@@ -312,7 +312,7 @@ pub(super) fn admit_ready_event(
     // A cheap filter before the lock: most events do not find a ready head,
     // and those never hold the lock the tick needs.
     let mut args = single_repo_args(&event.repo, &event.base, apply);
-    let unlocked_ledger = match load_ledger(ledger_path) {
+    let mut unlocked_ledger = match load_ledger(ledger_path) {
         Ok(ledger) => ledger,
         Err(error) => {
             return ReadyEventOutcome::skipped(
@@ -444,6 +444,24 @@ pub(super) fn admit_ready_event(
         }
         let mut outcome = ReadyEventOutcome::new(event, apply, "would_admit", "ready");
         outcome.mutation = Some("would_enqueue".to_owned());
+        match super::record_hold::check(
+            actions,
+            &observation,
+            pr,
+            &mut unlocked_ledger,
+            &control.global_dir,
+            None,
+            now,
+        ) {
+            super::record_hold::Outcome::Hold(reason) => {
+                return ReadyEventOutcome::skipped(event, apply, reason);
+            }
+            super::record_hold::Outcome::Admit(Some(notice)) => {
+                outcome.mutation = Some(super::record_hold::with_notice(outcome.mutation, notice));
+            }
+            super::record_hold::Outcome::Admit(None) => {}
+        }
+
         return outcome;
     }
     // Serialized with the tick and with `admission-clean`: the same lock the
@@ -506,16 +524,6 @@ pub(super) fn admit_ready_event(
             format!("not_ready:{}", decision_name(&decision)),
         );
     }
-    if let super::record_hold::Outcome::Hold(reason) = super::record_hold::check(
-        actions,
-        &observation,
-        pr,
-        &mut ledger,
-        &control.global_dir,
-        now,
-    ) {
-        return ReadyEventOutcome::skipped(event, apply, reason);
-    }
     if super::poison_pause::waiting_report(&ledger, &observation, pr, &decision).is_some() {
         return ReadyEventOutcome::skipped(event, apply, "poison_paused");
     }
@@ -577,6 +585,9 @@ pub(super) fn admit_ready_event(
     // no token, or a ledger it could not save, is an error.
     let mut outcome = match (admitted, mutation.as_deref(), &error) {
         (true, _, _) => ReadyEventOutcome::new(event, apply, "admitted", "ready"),
+        (false, Some(token), None) if token.starts_with(super::record_hold::HELD_PREFIX) => {
+            ReadyEventOutcome::skipped(event, apply, token)
+        }
         (false, Some(token), _) => ReadyEventOutcome::new(event, apply, "refused", token),
         (false, None, Some(_)) => ReadyEventOutcome::new(event, apply, "error", "admission failed"),
         (false, None, None) => ReadyEventOutcome::new(event, apply, "refused", "no admission"),

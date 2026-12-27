@@ -1833,13 +1833,27 @@ These came from running it for real:
 
 ## Record pull requests wait for an empty queue
 
-The machine-global `[merge_steward.record_hold."acme/app"]` table can hold an
-approved ledger pull request while another entry occupies the live queue.
-Configure `enabled`, exact `branches`, ledger `paths`, `release_branches`, and
-`max_wait_minutes`. Every changed file and rename origin must be below a path.
-An open release branch or `release-needs-records` releases it. The first-held
-time survives head updates. Rows use
-`held_record_pr:queue_has:#<n>:until:<time>`, with `record_hold_release`,
-`record_hold_max_wait`, or `record_hold_unreadable:<what>` for other outcomes.
-Malformed or unreadable inputs fail open, and the same rule runs in the tick and
-`steward-admit-ready`.
+```toml
+[merge_steward.record_hold."acme/app"]
+enabled = true
+branches = ["automation/ledger"]
+paths = ["records/ledger/"]
+release_branches = ["automation/version-bump"]
+max_wait_minutes = 360
+```
+
+An otherwise eligible pull request from an exact listed branch in the same
+repository waits while another entry occupies the live queue. Every changed
+file and rename origin must be under a listed folder. An open pull request
+from a listed release branch or the `release-needs-records` label lets it
+through. The clock survives new heads, expiry and ejection. The steward
+clears it after GitHub confirms closure or merge. Dry runs never start it.
+
+The tick, solo entry, same-head retries, and `steward-admit-ready` share the
+enqueue gate. The native-arm backstop checks before arming. A confirmed base
+fix can jump ahead to restore the queue. Reordering an already-queued base
+fix has the same exemption. `runner carrier` preserves an existing native request across a push.
+
+Rows show `held_record_pr:queue_has:#<n>:until:<time>`, `record_hold_release`,
+`record_hold_max_wait`, or `record_hold_unreadable:<what>`. Admission keeps its
+existing gates when settings are absent, disabled, malformed or unreadable.

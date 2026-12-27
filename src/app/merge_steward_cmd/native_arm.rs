@@ -210,6 +210,7 @@ pub(super) fn apply_native_arm_backstop<A: ArmAuthority>(
         apply,
         authorize,
         None,
+        &mut |_| None,
     )
 }
 
@@ -228,6 +229,7 @@ pub(super) fn apply_native_arm_backstop_under<A: ArmAuthority>(
     apply: bool,
     authorize: impl FnOnce() -> Result<A, ArmAuthorityRefusal>,
     autonomy: Option<&super::autonomy_pass::Control>,
+    record_hold: &mut dyn FnMut(&ObservedPr) -> Option<String>,
 ) -> (NativeArmRepoStatus, bool) {
     if !observation.merge_queue {
         // Without a merge queue an armed request is not consumed on enqueue:
@@ -311,6 +313,7 @@ pub(super) fn apply_native_arm_backstop_under<A: ArmAuthority>(
                 apply,
                 &mut carried,
                 autonomy,
+                record_hold,
             )
         };
         let result = match replay_cache {
@@ -437,7 +440,7 @@ fn required_green_despite_blocked(
 }
 
 /// Confirm one candidate authoritatively, then arm it when `apply`.
-#[allow(clippy::too_many_lines)] // One candidate, in order; each check is a call.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)] // One candidate, in order; each check is a call.
 fn consider_candidate(
     actions: &GitHubActions,
     replay_cache: Option<&super::replay_cache::ReplayCache>,
@@ -446,6 +449,7 @@ fn consider_candidate(
     apply: bool,
     carried: &mut super::carried_commits::PassCache,
     autonomy: Option<&super::autonomy_pass::Control>,
+    record_hold: &mut dyn FnMut(&ObservedPr) -> Option<String>,
 ) -> NativeArmResult {
     let (repo, base) = (observation.repo.as_str(), observation.base.as_str());
     let clamped = autonomy.is_some_and(super::autonomy_pass::Control::clamped);
@@ -566,6 +570,18 @@ fn consider_candidate(
                 };
             }
         }
+    } else {
+        verdict
+    };
+    let verdict = if verdict == ArmVerdict::Arm
+        && !(apply
+            && same_head
+            && autonomy
+                .and_then(super::autonomy_pass::Control::clamped_now)
+                .is_some())
+        && let Some(reason) = record_hold(pr)
+    {
+        ArmVerdict::Skip(ArmSkip::RecordHold { reason })
     } else {
         verdict
     };

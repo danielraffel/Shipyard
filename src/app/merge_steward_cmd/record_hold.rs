@@ -1,7 +1,6 @@
 //! Delay ledger-only pull requests while another pull request occupies the
 //! merge queue.
 
-use std::collections::BTreeMap;
 use std::path::Path;
 
 use chrono::{DateTime, Duration, Utc};
@@ -10,282 +9,272 @@ use serde_json::Value;
 
 use super::{GitHubActions, ObservedPr, RepoObservation, StewardLedger, gh_json};
 
-pub(super) const CONFIG_KEY: &str = "merge_steward.record_hold";
+const CONFIG_KEY: &str = "merge_steward.record_hold";
 const STATE_PREFIX: &str = "record_hold|";
-const NOTICE_PREFIX: &str = "record_hold_notice|";
+const MAX_PAGES: u32 = 30;
+pub(super) const HELD_PREFIX: &str = "held_record_pr:";
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(super) struct Settings {
-    repos: BTreeMap<String, Result<RepoSetting, String>>,
-    error: Option<String>,
+#[derive(Deserialize)]
+struct RepoSetting {
+    branches: Vec<String>,
+    paths: Vec<String>,
+    release_branches: Vec<String>,
+    #[serde(default = "default_wait")]
+    max_wait_minutes: i64,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
-pub(super) struct RepoSetting {
-    pub(super) enabled: bool,
-    pub(super) branches: Vec<String>,
-    pub(super) paths: Vec<String>,
-    pub(super) release_branches: Vec<String>,
-    pub(super) max_wait_minutes: i64,
+const fn default_wait() -> i64 {
+    360
 }
 
-impl Settings {
-    pub(super) fn from_machine_global(global_dir: &Path) -> Self {
-        match crate::config::LoadedConfig::load_machine_global_from_dir(global_dir.to_path_buf()) {
-            Ok(config) => Self::from_value(config.get(CONFIG_KEY)),
-            Err(error) => Self {
-                error: Some(format!("{CONFIG_KEY} unreadable: {error}")),
-                ..Self::default()
-            },
-        }
-    }
-
-    pub(super) fn from_value(value: Option<&toml::Value>) -> Self {
-        let Some(value) = value else {
-            return Self::default();
-        };
-        let Some(table) = value.as_table() else {
-            return Self {
-                error: Some(format!("{CONFIG_KEY} must be a table keyed by owner/name")),
-                ..Self::default()
-            };
-        };
-        Self {
-            repos: table
-                .iter()
-                .map(|(repo, value)| (repo.to_ascii_lowercase(), parse_repo(repo, value)))
-                .collect(),
-            error: None,
-        }
-    }
-
-    fn for_repo(&self, repo: &str) -> Option<Result<&RepoSetting, String>> {
-        if let Some(error) = &self.error {
-            return Some(Err(error.clone()));
-        }
-        self.repos
-            .get(&repo.to_ascii_lowercase())
-            .map(|v| v.as_ref().map_err(Clone::clone))
-    }
-}
-
-fn parse_repo(repo: &str, value: &toml::Value) -> Result<RepoSetting, String> {
-    let at = format!("{CONFIG_KEY}.\"{repo}\"");
-    let table = value
-        .as_table()
-        .ok_or_else(|| format!("{at} must be a table"))?;
-    let enabled = table
-        .get("enabled")
-        .and_then(toml::Value::as_bool)
-        .unwrap_or(false);
-    if !enabled {
-        return Ok(RepoSetting {
-            enabled,
-            branches: Vec::new(),
-            paths: Vec::new(),
-            release_branches: Vec::new(),
-            max_wait_minutes: 360,
-        });
-    }
-    let list = |name: &str| -> Result<Vec<String>, String> {
-        let Some(items) = table.get(name).and_then(toml::Value::as_array) else {
-            return Err(format!("{at}.{name} must be a list"));
-        };
-        let mut result = Vec::new();
-        for item in items {
-            let Some(text) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
-                return Err(format!("{at}.{name} must contain strings"));
-            };
-            result.push(if text.ends_with('/') {
-                text.to_owned()
-            } else {
-                format!("{text}/")
-            });
-        }
-        if result.is_empty() {
-            return Err(format!("{at}.{name} must not be empty"));
-        }
-        Ok(result)
+fn read_setting(global_dir: &Path, repo: &str) -> Result<Option<RepoSetting>, ()> {
+    let config =
+        crate::config::LoadedConfig::load_machine_global_from_dir(global_dir.to_path_buf())
+            .map_err(|_| ())?;
+    let Some(value) = config.get(CONFIG_KEY) else {
+        return Ok(None);
     };
-    let branches = list("branches")?;
-    let paths = list("paths")?;
-    let release_branches = list("release_branches")?;
-    let max_wait_minutes = table
-        .get("max_wait_minutes")
-        .and_then(toml::Value::as_integer)
-        .unwrap_or(360);
-    if !(1..=7 * 24 * 60).contains(&max_wait_minutes) {
-        return Err(format!("{at}.max_wait_minutes must be 1 to 10080"));
+    let mut matches = value
+        .as_table()
+        .ok_or(())?
+        .iter()
+        .filter(|(slug, _)| slug.eq_ignore_ascii_case(repo));
+    let Some((_, value)) = matches.next() else {
+        return Ok(None);
+    };
+    if matches.next().is_some() {
+        return Err(());
     }
-    for path in &paths {
-        if path.starts_with('/')
-            || path
-                .split('/')
-                .any(|part| part.is_empty() || part == "." || part == "..")
-        {
-            return Err(format!("{at}.paths contains an unsafe folder"));
+    match value.get("enabled").and_then(toml::Value::as_bool) {
+        Some(false) => return Ok(None),
+        Some(true) => {}
+        None => return Err(()),
+    }
+    let mut setting: RepoSetting = value.clone().try_into().map_err(|_| ())?;
+    let valid_list = |list: &[String]| {
+        !list.is_empty()
+            && list
+                .iter()
+                .all(|text| !text.is_empty() && text.trim() == text)
+    };
+    if !valid_list(&setting.branches)
+        || !valid_list(&setting.paths)
+        || !valid_list(&setting.release_branches)
+        || !(1..=7 * 24 * 60).contains(&setting.max_wait_minutes)
+    {
+        return Err(());
+    }
+    for path in &mut setting.paths {
+        if !safe_path(path.strip_suffix('/').unwrap_or(path)) {
+            return Err(());
+        }
+        if !path.ends_with('/') {
+            path.push('/');
         }
     }
-    Ok(RepoSetting {
-        enabled,
-        branches,
-        paths,
-        release_branches,
-        max_wait_minutes,
-    })
+    Ok(Some(setting))
 }
 
+#[derive(Debug, Eq, PartialEq)]
 pub(super) enum Outcome {
     Admit(Option<String>),
     Hold(String),
 }
 
-pub(super) fn take_notice(ledger: &mut StewardLedger, repo: &str, number: u64) -> Option<String> {
-    ledger.wake_records.remove(&format!(
-        "{NOTICE_PREFIX}{}#{number}",
-        repo.to_ascii_lowercase()
-    ))
+pub(super) fn with_notice(result: Option<String>, notice: String) -> String {
+    match result {
+        Some(result) => format!("{result},{notice}"),
+        None => notice,
+    }
 }
 
-/// Apply the record hold immediately before enqueueing an otherwise admitted PR.
+fn unreadable(input: &str) -> Outcome {
+    Outcome::Admit(Some(format!("record_hold_unreadable:{input}")))
+}
+
+/// A missing ledger path denotes a dry run. It can show the proposed hold.
 pub(super) fn check(
     actions: &GitHubActions,
     observation: &RepoObservation,
     pr: &ObservedPr,
     ledger: &mut StewardLedger,
     global_dir: &Path,
+    ledger_path: Option<&Path>,
     now: DateTime<Utc>,
 ) -> Outcome {
-    let settings = Settings::from_machine_global(global_dir);
-    let setting = match settings.for_repo(&observation.repo) {
-        None => return Outcome::Admit(None),
-        Some(Err(error)) => {
-            return admit_notice(
-                ledger,
-                observation,
-                pr,
-                format!("record_hold_unreadable:{error}"),
-            );
-        }
-        Some(Ok(setting)) if !setting.enabled => return Outcome::Admit(None),
-        Some(Ok(setting)) => setting,
-    };
-    if pr.fact.cross_repository != Some(false)
-        || !setting.branches.iter().any(|b| b == &pr.fact.head_branch)
-    {
+    if !observation.merge_queue {
         return Outcome::Admit(None);
     }
-    let files = match changed_files(actions, &observation.repo, pr.fact.number) {
-        Ok(files)
-            if !files.is_empty()
-                && files
-                    .iter()
-                    .all(|p| setting.paths.iter().any(|root| below(p, root))) =>
-        {
-            files
-        }
-        Ok(_) => return Outcome::Admit(None),
-        Err(error) => {
-            return admit_notice(
-                ledger,
-                observation,
-                pr,
-                format!("record_hold_unreadable:files:{error}"),
-            );
-        }
+    let setting = match read_setting(global_dir, &observation.repo) {
+        Ok(None) => return Outcome::Admit(None),
+        Ok(Some(setting)) => setting,
+        Err(()) => return unreadable("config"),
     };
-    let (_, positions, _, _) =
-        match super::merge_queue_snapshot(actions, &observation.repo, &observation.base) {
-            Ok(snapshot) => snapshot,
-            Err(error) => {
-                return admit_notice(
-                    ledger,
-                    observation,
-                    pr,
-                    format!("record_hold_unreadable:queue:{error}"),
-                );
-            }
-        };
-    let Some(ahead) = positions
-        .keys()
-        .copied()
-        .find(|number| *number != pr.fact.number)
+    if !setting.branches.contains(&pr.fact.head_branch) {
+        return Outcome::Admit(None);
+    }
+    match pr.fact.cross_repository {
+        Some(false) => {}
+        Some(true) => return Outcome::Admit(None),
+        None => return unreadable("head_repository"),
+    }
+    let number = pr.fact.number;
+    let repo = &observation.repo;
+    let actions = &actions.clone().with_repo_override(repo);
+    let detail = match pull_detail(actions, repo, number, &pr.fact.head_sha) {
+        Ok(detail) => detail,
+        Err(input) => return unreadable(input),
+    };
+    match ledger_only(actions, repo, number, detail.changed_files, &setting.paths) {
+        Ok(true) => {}
+        Ok(false) => return Outcome::Admit(None),
+        Err(()) => return unreadable("files"),
+    }
+    let positions = match super::merge_queue_snapshot(actions, repo, &observation.base) {
+        Ok((true, positions, _, _)) => positions,
+        Ok(_) | Err(_) => return unreadable("queue"),
+    };
+    let Some((&other, _)) = positions
+        .iter()
+        .filter(|(other, _)| **other != number)
+        .min_by_key(|(_, position)| *position)
     else {
         return Outcome::Admit(None);
     };
-    if observation.prs.iter().any(|other| {
-        setting
-            .release_branches
-            .iter()
-            .any(|branch| branch == &other.fact.head_branch)
-            && other.fact.cross_repository == Some(false)
-    }) {
-        return admit_notice(ledger, observation, pr, "record_hold_release".to_owned());
+    if detail.release_label {
+        return Outcome::Admit(Some("record_hold_release".to_owned()));
     }
-    if pr
-        .fact
-        .labels
-        .iter()
-        .any(|label| label.eq_ignore_ascii_case("release-needs-records"))
-    {
-        return admit_notice(ledger, observation, pr, "record_hold_release".to_owned());
+    match open_release(actions, repo, &setting.release_branches) {
+        Ok(true) => return Outcome::Admit(Some("record_hold_release".to_owned())),
+        Ok(false) => {}
+        Err(()) => return unreadable("releases"),
     }
-    let key = format!(
-        "{STATE_PREFIX}{}#{}",
-        observation.repo.to_ascii_lowercase(),
-        pr.fact.number
-    );
-    let first = ledger
-        .wake_records
-        .get(&key)
-        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-        .map(|d| d.with_timezone(&Utc));
-    let first = first.unwrap_or_else(|| {
-        let value = now.to_rfc3339();
-        ledger.wake_records.insert(key.clone(), value);
-        now
-    });
+    let key = format!("{STATE_PREFIX}{}#{number}", repo.to_ascii_lowercase());
+    let first = match ledger.wake_records.get(&key) {
+        Some(value) => match value.parse::<DateTime<Utc>>() {
+            Ok(first) if first <= now => first,
+            _ => return unreadable("state"),
+        },
+        None => now,
+    };
     let until = first + Duration::minutes(setting.max_wait_minutes);
     if now >= until {
-        ledger.wake_records.remove(&key);
-        return admit_notice(ledger, observation, pr, "record_hold_max_wait".to_owned());
+        return Outcome::Admit(Some("record_hold_max_wait".to_owned()));
     }
-    let _ = files;
+    if let Some(path) = ledger_path {
+        let new = !ledger.wake_records.contains_key(&key);
+        if new {
+            ledger.wake_records.insert(key.clone(), first.to_rfc3339());
+        }
+        if super::save_ledger(path, ledger).is_err() {
+            if new {
+                ledger.wake_records.remove(&key);
+            }
+            return unreadable("state");
+        }
+    }
     Outcome::Hold(format!(
-        "held_record_pr:queue_has:#{ahead}:until:{}",
+        "{HELD_PREFIX}queue_has:#{other}:until:{}",
         until.to_rfc3339()
     ))
 }
 
-fn admit_notice(
-    ledger: &mut StewardLedger,
+pub(super) fn prune(
+    actions: &GitHubActions,
     observation: &RepoObservation,
-    pr: &ObservedPr,
-    notice: String,
-) -> Outcome {
-    ledger.wake_records.insert(
-        format!(
-            "{NOTICE_PREFIX}{}#{}",
-            observation.repo.to_ascii_lowercase(),
-            pr.fact.number
-        ),
-        notice.clone(),
-    );
-    Outcome::Admit(Some(notice))
+    ledger: &mut StewardLedger,
+    deadline: Option<std::time::Instant>,
+) {
+    let repo = &observation.repo;
+    let prefix = format!("{STATE_PREFIX}{}#", repo.to_ascii_lowercase());
+    let actions = &actions.clone().with_repo_override(repo);
+    ledger.wake_records.retain(|key, _| {
+        if super::pass_budget::deadline_passed(deadline) {
+            return true;
+        }
+        let Some(number) = key
+            .strip_prefix(&prefix)
+            .and_then(|n| n.parse::<u64>().ok())
+        else {
+            return true;
+        };
+        observation.prs.iter().any(|pr| pr.fact.number == number)
+            || !matches!(
+                gh_json(
+                    actions,
+                    &["api".to_owned(), format!("repos/{repo}/pulls/{number}")],
+                    "record pull request state",
+                )
+                .ok()
+                .as_ref()
+                .and_then(|row| row.get("state"))
+                .and_then(Value::as_str),
+                Some("closed")
+            )
+    });
 }
 
-fn below(path: &str, root: &str) -> bool {
-    if path.split('/').any(|part| part == "." || part == "..") {
-        return false;
+fn safe_path(path: &str) -> bool {
+    !path.split('/').any(|part| matches!(part, "" | "." | ".."))
+}
+
+struct PullDetail {
+    changed_files: u64,
+    release_label: bool,
+}
+
+fn pull_detail(
+    actions: &GitHubActions,
+    repo: &str,
+    number: u64,
+    head: &str,
+) -> Result<PullDetail, &'static str> {
+    let row = gh_json(
+        actions,
+        &["api".to_owned(), format!("repos/{repo}/pulls/{number}")],
+        "record pull request",
+    )
+    .map_err(|_| "pull_request")?;
+    if row.pointer("/head/sha").and_then(Value::as_str) != Some(head)
+        || row.get("state").and_then(Value::as_str) != Some("open")
+    {
+        return Err("pull_request");
     }
-    path.starts_with(root)
-        && path.len() > root.len()
-        && path.as_bytes().get(root.len() - 1) == Some(&b'/')
+    let changed_files = row
+        .get("changed_files")
+        .and_then(Value::as_u64)
+        .ok_or("files")?;
+    let labels = row
+        .get("labels")
+        .and_then(Value::as_array)
+        .ok_or("labels")?;
+    let mut release_label = false;
+    for label in labels {
+        let name = label.get("name").and_then(Value::as_str).ok_or("labels")?;
+        release_label |= name.eq_ignore_ascii_case("release-needs-records");
+    }
+    Ok(PullDetail {
+        changed_files,
+        release_label,
+    })
 }
 
-fn changed_files(actions: &GitHubActions, repo: &str, number: u64) -> Result<Vec<String>, String> {
-    let mut result = Vec::new();
-    for page in 1..=10 {
+fn ledger_only(
+    actions: &GitHubActions,
+    repo: &str,
+    number: u64,
+    expected: u64,
+    paths: &[String],
+) -> Result<bool, ()> {
+    if expected == 0 {
+        return Ok(false);
+    }
+    if expected > u64::from(MAX_PAGES) * 100 {
+        return Err(());
+    }
+    let below = |path: &str| safe_path(path) && paths.iter().any(|root| path.starts_with(root));
+    let mut seen = std::collections::BTreeSet::new();
+    for page in 1..=MAX_PAGES {
         let value = gh_json(
             actions,
             &[
@@ -293,57 +282,59 @@ fn changed_files(actions: &GitHubActions, repo: &str, number: u64) -> Result<Vec
                 format!("repos/{repo}/pulls/{number}/files?per_page=100&page={page}"),
             ],
             "record pull request files",
-        )?;
-        let Some(rows) = value.as_array() else {
-            return Err("file list was not an array".to_owned());
-        };
+        )
+        .map_err(|_| ())?;
+        let rows = value.as_array().ok_or(())?;
         for row in rows {
-            let Some(name) = row.get("filename").and_then(Value::as_str) else {
-                return Err("file row missing filename".to_owned());
+            let name = row.get("filename").and_then(Value::as_str).ok_or(())?;
+            if !seen.insert(name.to_owned()) {
+                return Err(());
+            }
+            let status = row.get("status").and_then(Value::as_str).ok_or(())?;
+            let old = match row.get("previous_filename") {
+                Some(value) => Some(value.as_str().ok_or(())?),
+                None if status == "renamed" => return Err(()),
+                None => None,
             };
-            result.push(name.to_owned());
-            if let Some(old) = row.get("previous_filename").and_then(Value::as_str) {
-                result.push(old.to_owned());
+            if !below(name) || old.is_some_and(|old| !below(old)) {
+                return Ok(false);
+            }
+        }
+        let read = seen.len() as u64;
+        if read > expected || rows.len() > 100 {
+            return Err(());
+        }
+        if read == expected {
+            return Ok(true);
+        }
+        if rows.len() < 100 {
+            return Err(());
+        }
+    }
+    Err(())
+}
+
+fn open_release(actions: &GitHubActions, repo: &str, branches: &[String]) -> Result<bool, ()> {
+    for page in 1..=MAX_PAGES {
+        let value = gh_json(
+            actions,
+            &[
+                "api".to_owned(),
+                format!("repos/{repo}/pulls?state=open&per_page=100&page={page}"),
+            ],
+            "open release pull requests",
+        )
+        .map_err(|_| ())?;
+        let rows = value.as_array().ok_or(())?;
+        for row in rows {
+            let branch = row.pointer("/head/ref").and_then(Value::as_str).ok_or(())?;
+            if branches.iter().any(|release| release == branch) {
+                return Ok(true);
             }
         }
         if rows.len() < 100 {
-            return Ok(result);
+            return Ok(false);
         }
     }
-    Err("file list was truncated".to_owned())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{Settings, below};
-    #[test]
-    fn paths_are_component_bounded() {
-        assert!(below("records/ledger/x", "records/ledger/"));
-        assert!(!below("records/ledger-old/x", "records/ledger/"));
-        assert!(!below("records/ledger/../x", "records/ledger/"));
-    }
-
-    #[test]
-    fn absent_and_disabled_settings_are_inert() {
-        assert_eq!(Settings::from_value(None), Settings::default());
-        let value: toml::Value = toml::from_str(
-            "[\"acme/app\"]\nenabled = false\nbranches = [\"automation/ledger\"]\npaths = [\"records/ledger/\"]\nrelease_branches = [\"automation/version-bump\"]\n",
-        )
-        .unwrap();
-        let settings = Settings::from_value(Some(&value));
-        assert!(settings.for_repo("acme/app").unwrap().unwrap().enabled == false);
-    }
-
-    #[test]
-    fn malformed_configuration_is_represented_as_an_error() {
-        let value: toml::Value = toml::from_str("[\"acme/app\"]\nenabled = true\n").unwrap();
-        assert!(settings_error(&value));
-    }
-
-    fn settings_error(value: &toml::Value) -> bool {
-        Settings::from_value(Some(value))
-            .for_repo("acme/app")
-            .unwrap()
-            .is_err()
-    }
+    Err(())
 }

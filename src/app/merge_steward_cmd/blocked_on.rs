@@ -629,6 +629,12 @@ fn arm_candidate(facts: &RowFacts<'_>, policy: &StewardPolicy) -> (Stall, SinceH
         .mutation
         .map(|mutation| mutation.split(',').collect())
         .unwrap_or_default();
+    if let Some(part) = parts
+        .iter()
+        .find(|part| part.starts_with(super::record_hold::HELD_PREFIX))
+    {
+        return undated((*part).to_owned(), None, SinceHint::Known);
+    }
     if let Some(row) = ejection_row(facts, &parts, green_since) {
         return row;
     }

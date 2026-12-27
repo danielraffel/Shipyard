@@ -7898,12 +7898,14 @@ Kept-repair tests pass the explicit retry count to `keep_and_announce`. Replacem
 
 ## Record pull requests wait for an empty queue
 
-The machine-global `[merge_steward.record_hold."owner/name"]` table can enable a
-ledger-only hold with `enabled`, exact `branches`, ledger `paths`,
-`release_branches`, and `max_wait_minutes`. An approved same-repository head
-whose complete changed-file list, including rename origins, is below those
-folders waits when another queue entry exists. Rows use
-`held_record_pr:queue_has:#<n>:until:<time>`, with `record_hold_release`,
-`record_hold_max_wait`, or `record_hold_unreadable:<what>` for other outcomes.
-Unreadable or malformed inputs fail open. The rule applies to the tick and
-`steward-admit-ready`.
+For an approved ledger-only pull request, configure the machine-global
+`[merge_steward.record_hold."acme/app"]` table with `enabled`, exact
+`branches`, ledger folders in `paths`, `release_branches`, and
+`max_wait_minutes`. The steward waits for other queue entries to leave
+unless a release needs the records or the wait expires. It keeps the first
+hold time until closure or merge. Dry runs never start the clock.
+
+The tick, `steward-admit-ready`, same-head retries, solo entry and the
+native-arm backstop check the hold. Confirmed base fixes can still jump.
+For configuration and row reasons, see [Record pull requests wait for an
+empty queue](../../docs/automated-draining.md#record-pull-requests-wait-for-an-empty-queue).

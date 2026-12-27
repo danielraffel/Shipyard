@@ -93,26 +93,6 @@ pub(super) fn mutate_pr_with_recovery(
             );
         }
     }
-    if matches!(decision, StewardDecision::ArmMergeQueue) {
-        match super::record_hold::check(
-            context.actions,
-            context.observation,
-            pr,
-            ledger,
-            &context.mutation_control.global_dir,
-            chrono::Utc::now(),
-        ) {
-            super::record_hold::Outcome::Hold(reason) => return (Some(reason), None),
-            super::record_hold::Outcome::Admit(Some(notice))
-                if notice.starts_with("record_hold_") =>
-            {
-                // The notice is carried on the row while the normal path
-                // continues. A read failure never changes today's admission.
-                let _ = notice;
-            }
-            super::record_hold::Outcome::Admit(_) => {}
-        }
-    }
     let queue_positions = match merge_queue_snapshot(
         context.actions,
         &context.observation.repo,
@@ -562,7 +542,6 @@ pub(super) fn enqueue_pull_request(
     enqueue_pull_request_with_recovery(context, pr, policy, ledger, false)
 }
 
-#[allow(clippy::too_many_lines)]
 fn enqueue_pull_request_with_recovery(
     context: &MutationApplyContext<'_>,
     pr: &ObservedPr,
@@ -595,6 +574,7 @@ fn enqueue_pull_request_with_recovery(
         Ok(cache) => cache,
         Err(error) => return (None, Some(error)),
     };
+    let mut notice = None;
     let (mutation, error) = cache.ask_with_repair(
         || {
             enqueue_admitted_pull_request(
@@ -604,6 +584,7 @@ fn enqueue_pull_request_with_recovery(
                 ledger,
                 recover_hosted_setup_eviction_priority,
                 fast_track_jump,
+                &mut notice,
             )
         },
         |(_, error)| error.as_mut(),
@@ -638,6 +619,10 @@ fn enqueue_pull_request_with_recovery(
         &pr.fact.head_sha,
         mutation.as_deref(),
     );
+    let mutation = match notice {
+        Some(notice) => Some(super::record_hold::with_notice(mutation, notice)),
+        None => mutation,
+    };
     match admission.token() {
         Some(token) => (
             Some(mutation.map_or(token.clone(), |mutation| format!("{token},{mutation}"))),
@@ -696,6 +681,7 @@ fn enqueue_admitted_pull_request(
     ledger: &mut StewardLedger,
     recover_hosted_setup_eviction_priority: bool,
     fast_track_jump: bool,
+    record_notice: &mut Option<String>,
 ) -> (Option<String>, Option<String>) {
     // B1: when the protected base requires head approval, re-read the
     // reviewer policy and the live review/comment records immediately before
@@ -792,6 +778,7 @@ fn enqueue_admitted_pull_request(
                     recovery.as_ref(),
                     Some((approval_comment_id, approval_app_id, verdict_audit_events)),
                     fast_track_jump,
+                    record_notice,
                 );
             };
             let audit_error = guard.finish("rejected_stacked_pull_request").err();
@@ -824,6 +811,7 @@ fn enqueue_unstacked_pull_request(
     recovery: Option<&QueueRecoveryEvidence>,
     approval_evidence: Option<(Option<u64>, Option<u64>, Vec<String>)>,
     fast_track_jump: bool,
+    record_notice: &mut Option<String>,
 ) -> (Option<String>, Option<String>) {
     let mut guard = guard;
     let (approval_comment_id, approval_app_id, verdict_audit_events) =
@@ -860,6 +848,12 @@ fn enqueue_unstacked_pull_request(
             );
         }
     };
+    let flake_key = super::flake_requeue::receipt_key(
+        &context.observation.repo,
+        pr.fact.number,
+        &pr.fact.head_sha,
+    );
+    let prior_flake_receipt = ledger.flake_requeue.requeued.get(&flake_key).cloned();
     // Hosted-setup recovery deliberately re-enqueues the same head: its
     // evidence attributes the removal to infrastructure, not to the head.
     if recovery.is_none()
@@ -1031,6 +1025,37 @@ fn enqueue_unstacked_pull_request(
             let outcome = "waiting_base_mergeability";
             let audit_error = guard.finish(outcome).err();
             return (Some(outcome.to_owned()), audit_error.or(Some(error)));
+        }
+    }
+    // An approved fix for a poisoned base must be able to jump the queue.
+    if !fast_track_jump {
+        // A planned retry spends an attempt only if this gate lets it through.
+        let reserved = ledger.flake_requeue.requeued.remove(&flake_key);
+        ledger
+            .flake_requeue
+            .requeued
+            .extend(prior_flake_receipt.map(|receipt| (flake_key.clone(), receipt)));
+        match super::record_hold::check(
+            context.actions,
+            context.observation,
+            &pr,
+            ledger,
+            &context.mutation_control.global_dir,
+            Some(context.ledger_path),
+            chrono::Utc::now(),
+        ) {
+            super::record_hold::Outcome::Hold(reason) => {
+                let audit_error = guard.finish(&reason).err();
+                return (Some(reason), audit_error);
+            }
+            super::record_hold::Outcome::Admit(notice) => {
+                ledger.flake_requeue.requeued.remove(&flake_key);
+                ledger
+                    .flake_requeue
+                    .requeued
+                    .extend(reserved.map(|receipt| (flake_key, receipt)));
+                *record_notice = notice;
+            }
         }
     }
     if let Some(recovery) = recovery {

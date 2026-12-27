@@ -1988,6 +1988,7 @@ fn excluded(token: &str, pr: &StewardPullRequest) -> bool {
     pr.queue_position.is_some()
         || pr.draft
         || matches!(token, "queued" | "admitted" | "draft" | "owner_decision")
+        || token.starts_with(super::record_hold::HELD_PREFIX)
         || token.starts_with("excluded_label:")
         || token.starts_with("provenance_blocked")
 }

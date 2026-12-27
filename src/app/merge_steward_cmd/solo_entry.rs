@@ -1677,9 +1677,9 @@ pub(super) fn settle(
     let mutation = report.mutation.as_deref();
     let waited = super::pass_budget::is_deferred(report)
         || mutation.is_some_and(|mutation| {
-            mutation
-                .split(',')
-                .any(|part| part.starts_with("solo_entry_"))
+            mutation.split(',').any(|part| {
+                part.starts_with("solo_entry_") || part.starts_with(super::record_hold::HELD_PREFIX)
+            })
         })
         // No token: nothing judged this head. A central HOLD, the wrong
         // mutation machine and a failed read all end here; only a refusal

@@ -367,3 +367,6 @@ fn ci_health_probe_timestamp_waits_for_feed_commit() {
     assert!(ledger.ci_health_probed.is_empty());
     assert!(ledger.ci_health_seen.is_empty());
 }
+
+#[cfg(unix)]
+mod record_hold;

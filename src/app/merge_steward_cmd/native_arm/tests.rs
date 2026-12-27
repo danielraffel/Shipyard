@@ -1574,6 +1574,7 @@ fn run_backstop_on_8678_under(
         true,
         no_authority_needed,
         Some(autonomy),
+        &mut |_| None,
     );
     status.results[0].clone()
 }

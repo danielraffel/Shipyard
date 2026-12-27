@@ -307,6 +307,7 @@ pub(crate) fn state_for(
     if matches!(
         kind,
         "draft"
+            | "held_record_pr"
             | "unmanaged"
             | "handoff_missing"
             | "owner_decision"
