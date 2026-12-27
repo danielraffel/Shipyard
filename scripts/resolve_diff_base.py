@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 """Print the base the versioning gates diff a change against.
 
-A `pull_request` run checks out GitHub's merge of the head into the base,
-so `origin/<base>` is exact. Any other run (a `workflow_dispatch` on a
-branch, which App-opened pull requests need) checks out the bare branch
-head. Diffed two-dot against `origin/main`, that head reports every commit
-main gained since the branch was cut as the branch's own change: once
-version-at-land bumps `Cargo.toml` on main, every such run fails with
-"Version files are owned by version-at-land". The base for those runs is
-where the branch left main.
+The gates diff two-dot, so the base must be a commit HEAD contains. Diffed
+against a newer `origin/main`, HEAD reports every commit main gained since as
+its own change: once version-at-land bumps `Cargo.toml` on main, the gates
+fail with "Version files are owned by version-at-land" or ask for a skill
+update. The other way round, a skill update on main hides a missing one.
+
+So the base is the merge base with `origin/<base>`. A `workflow_dispatch` or
+the pre-push hook has the bare branch head, and that is where it left main. A
+`pull_request` run has GitHub's merge of the head into the base, and that is
+the base's tip at the time of the merge; main can move on before the run
+fetches it.
 
 usage: resolve_diff_base.py --event EVENT [--base-ref REF] [--default-branch main]
 """
@@ -20,17 +23,16 @@ import sys
 
 
 def resolve(event: str, base_ref: str, default_branch: str, cwd: str | None = None) -> str:
-    if event == "pull_request":
-        return f"origin/{base_ref or default_branch}"
+    branch = (base_ref if event == "pull_request" else "") or default_branch
     result = subprocess.run(
-        ["git", "merge-base", f"origin/{default_branch}", "HEAD"],
+        ["git", "merge-base", f"origin/{branch}", "HEAD"],
         cwd=cwd,
         capture_output=True,
         text=True,
     )
     if result.returncode != 0 or not result.stdout.strip():
         raise SystemExit(
-            f"cannot find where HEAD left origin/{default_branch}: {result.stderr.strip()}"
+            f"cannot find where HEAD left origin/{branch}: {result.stderr.strip()}"
         )
     return result.stdout.strip()
 

@@ -33,9 +33,8 @@ jobs:
 
       - name: Resolve diff base
         id: base
-        # A pull_request run checks out the merge, so origin/<base> is exact;
-        # any other run checks out the bare branch head, whose base is where
-        # it left main (scripts/resolve_diff_base.py).
+        # Where HEAD left its base branch, not the branch's tip: main can move
+        # on between GitHub's merge and this fetch (scripts/resolve_diff_base.py).
         env:
           EVENT_NAME: ${{ github.event_name }}
           BASE_REF: ${{ github.base_ref }}
