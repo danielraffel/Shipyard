@@ -47,7 +47,6 @@ zstd = { version = "0.13.3", default-features = false }
 ureq = { version = "3.3.0", default-features = false, features = ["rustls"] }
 ring = "0.17.14"
 zeroize = "1.8.1"
-macos-acl = { path = "macos-acl" }
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.31.3", features = ["fs", "signal", "user"] }
@@ -57,6 +56,9 @@ rustix = { version = "1.1.4", features = ["fs", "net", "pipe", "process", "threa
 known-folders = "1.4.2"
 process-wrap = { version = "9.1.0", default-features = false, features = ["std", "job-object"] }
 winapi-util = "0.1.11"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+macos-acl = { path = "macos-acl" }
 
 [lints.clippy]
 all = { level = "warn", priority = -1 }
