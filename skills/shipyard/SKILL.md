@@ -4049,15 +4049,18 @@ fixtures cannot become protected writes accidentally. Do not relax the writer
 domain predicate to accommodate fixtures, and do not replace an explicitly
 configured trusted validation `TMPDIR`.
 
-`src/pr_fold.rs` owns the same-session fold suggestion `shipyard pr` prints
-before its gates: the current session comes from the variables `whence` stamps
-from (`WHENCE_SESSION_ID`, then `CLAUDE_CODE_SESSION_ID`, `CODEX_SESSION_ID`,
-`CODEX_ROLLOUT_ID`; a blank value is skipped), a sibling's session from the
-`prov.session` of its `<!-- whence {...} -->` body block, and relatedness from
-shared first-two-component directory families with `pr.fold.noise_paths`
+`src/pr_fold.rs` owns the one line of fold advice `shipyard pr` prints
+before its gates: the current session comes from `WHENCE_SESSION_ID`, then
+`CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`, `CODEX_SESSION_ID`,
+`CODEX_ROLLOUT_ID` (a blank value is skipped), a sibling's session from the
+`prov.session` of its `<!-- whence {...} -->` body block, else from its owner
+marker, and relatedness from shared first-two-component directory families with `pr.fold.noise_paths`
 removed (default `.claude-plugin`, `.agents/skills`, `skills`, `planning`,
-because the version and skill gates force every change to touch them). It is
-advisory and reports when it cannot start or complete the scan.
+because the version and skill gates force every change to touch them). Both
+changes must fit the size policy together. A draft, or an approved, queued,
+armed or held sibling is never named, nor one with a fact that was not read.
+`Ledger` counts the advice and each later `--fold` of it. It is advisory and
+reports when it cannot start or complete the scan.
 `src/app/pr_cmd/fold.rs` owns `shipyard pr --fold <branch>`: it runs before
 trailers and gates, requires a clean tracked tree, resolves a local branch or
 fetches `origin/<branch>`, and cherry-picks (`-x`) the non-merge commits of

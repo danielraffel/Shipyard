@@ -336,9 +336,12 @@ shipyard pr --body @PR-BODY.md                      # open the PR with this body
                                                     #   is refused
 shipyard pr --body-append "Proxy: ..."              # add text to the PR body once, after the attribution line and before the
 shipyard ship --pr 123 --body-append @notes.md      #   whence block; @path reads a file; repeating the same text changes nothing
-                                                    # `shipyard pr` first prints a fold suggestion (advisory) when open PRs from the
-                                                    #   same whence session, opened in the last 6 h, share a directory family
-                                                    #   (first two path components; pr.fold.noise_paths excluded) with this branch
+                                                    # `shipyard pr` first prints one line of advice when an open PR from the same
+                                                    #   session (whence stamp or owner marker), opened in the last 6 h, shares a
+                                                    #   directory family (first two path components; pr.fold.noise_paths excluded)
+                                                    #   and both fit into one PR; never a draft, or an approved, queued, armed or
+                                                    #   held PR, or one it could not read in full. It counts the advice and each
+                                                    #   later --fold of it in fold-advice.jsonl in the state directory
 shipyard pr --fold feat/a --fold feat/b             # first cherry-pick each branch's own commits over origin/<base> onto this branch
                                                     #   (merges, version bumps and patches already here skipped); clean tree required;
                                                     #   a conflict resets the branch to where it started
