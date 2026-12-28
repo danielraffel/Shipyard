@@ -743,6 +743,10 @@ impl ExecutionSupervisor {
         pending: Vec<AlreadyMergedCancellation>,
         running: Vec<AlreadyMergedCancellation>,
     ) -> Result<(), SupervisorError> {
+        // The drain lock is a file that is written to disk each time.
+        if pending.is_empty() && running.is_empty() {
+            return Ok(());
+        }
         let mut queue = Queue::new(&self.state_dir)?;
         if let Some(lock) = queue.acquire_drain_lock()? {
             let pending = pending
@@ -3505,9 +3509,12 @@ mod tests {
         assert_eq!(supervisor.daemon_looks.len(), 6);
         let first = starts() - before;
         assert!(first >= 6, "{first}: every checkout is looked at once");
+        let drain_lock = temp.path().join("state/queue.lock");
+        let _ = fs::remove_file(&drain_lock);
         for _ in 0..50 {
             supervisor.observe_merged_ship_jobs().expect("idle");
         }
+        assert!(!drain_lock.exists(), "nor does it take the drain lock");
         assert_eq!(starts() - before, first, "an idle queue starts nothing");
         // Two hours of waiting: looks after 1, 3, 7 and 15 minutes, then every 10.
         for _ in 0..120 {
