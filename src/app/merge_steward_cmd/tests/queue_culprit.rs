@@ -369,11 +369,7 @@ fn a_queue_not_seen_in_full_blames_nobody() {
     assert_eq!(report(&whole), Report::default());
     let mut unbuilt = whole.clone();
     unbuilt.merge_group_heads.remove(&26);
-    assert_eq!(
-        report(&unbuilt).suspects.len(),
-        1,
-        "GitHub has not built #26 yet"
-    );
+    assert_eq!(report(&unbuilt).suspects.len(), 1, "#26 is not built");
     for (what, observation) in [
         ("queue", headless),
         ("queue", gap),
@@ -419,39 +415,25 @@ fn an_environment_failure_on_either_entry_blames_nobody() {
 fn an_answer_that_is_unread_or_malformed_blames_nobody_and_is_reported() {
     let mut queue = Queue::recorded();
     queue.end(23, Some("timed_out"), BROWSER, Some("failure"));
-    assert_eq!(
-        queue.report(),
-        Report::default(),
-        "a timeout is no answer missed"
-    );
+    assert_eq!(queue.report(), Report::default(), "a timeout was read");
     let bad_step = Ok(r#"{"steps": [{"name": "Test", "conclusion": 1}]}"#);
     let mut answers = vec![
         ("a5a5a5/check-runs", Err("unreadable")),
         ("jobs/9003/logs", Ok("no step here")),
     ];
-    for of in [
-        "jobs/9001",
-        "jobs/9003",
-        "jobs/9004",
-        "jobs/9005",
-        "jobs/9004/logs",
-        "/git/commits/",
-    ] {
-        answers.push((of, Err("unreadable")));
-        answers.push((of, Ok("{}")));
-        if of.starts_with("jobs/900") && !of.ends_with("logs") {
-            answers.push((of, bad_step));
-        }
+    for job in ["jobs/9001", "jobs/9003", "jobs/9004", "jobs/9005"] {
+        answers.push((job, bad_step));
+        answers.extend([(job, Err("unreadable")), (job, Ok("{}"))]);
+    }
+    for of in ["jobs/9004/logs", "/git/commits/"] {
+        answers.extend([(of, Err("unreadable")), (of, Ok("{}"))]);
     }
     for broken in answers {
         let mut queue = Queue::recorded();
         queue.broken = Some(broken);
         let report = queue.report();
-        assert_eq!(
-            (report.suspects.len(), report.errors.len()),
-            (0, 1),
-            "{broken:?}"
-        );
+        let found = (report.suspects.len(), report.errors.len());
+        assert_eq!(found, (0, 1), "{broken:?}");
         assert!(report.lines()[0].starts_with("merge-group-suspect: nobody named for `proof`: "));
     }
     let mut queue = Queue::recorded().front(23);
