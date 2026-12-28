@@ -1877,6 +1877,24 @@ These came from running it for real:
   leases and runner lifecycle.
 - The scheduled reviewer, repair and operator pass-runner lives in fleet-handbook `scripts/pass-runner/` and is installed on a host with fleet-handbook's `scripts/install-pass-runner.sh`.
 
+## One proof for a chain of queue entries
+
+Under `HEADGREEN` GitHub lands an entry as soon as a later group that contains it is green. A slow proof on every entry then
+repeats much of the same work. `scripts/queue_cover.py` holds the rule for leaving an entry's own proof to one behind it.
+`decide(queue, head, now, limit)` is a pure function that answers `hold` or `release`. Nothing calls it yet.
+
+It holds only while an entry behind, built on this one through an unbroken chain, has its own proof queued, running or
+green. It releases when:
+
+- no entry behind has such a proof: it left the queue, only reports, has not decided yet, or waits itself;
+- any entry behind failed a required check, or its proof failed, ended without a result or was rerun. Every entry ahead sees
+  this at the same time, so all of them start together;
+- the limit is reached, counted from the admission to the queue, so that a rebuilt group does not start it again;
+- the queue is being rebuilt, or something is missing or malformed.
+
+There is no answer that passes a check. A held check stays pending until GitHub lands the entry: a green cover can still be
+removed for another reason, and the held entry would then land without any proof.
+
 ## Record pull requests wait for an empty queue
 
 `[merge_steward.record_hold."acme/app"]` in the steward host's machine-global config: `enabled = true` and the lists `branches`, `paths` and `release_branches`.
