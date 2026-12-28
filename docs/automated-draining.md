@@ -554,7 +554,7 @@ close anything. See [superseded-close.md](superseded-close.md).
 | `ejected_same_head:<cause>` | The queue ejected this exact head and the steward will not re-enqueue it: the failure is the head's, could not be placed, or the head's one retry is spent. `blocked_detail` carries the classifier's reason (the failing job and whether the retry was spent). Read from the same queue state in a dry run and an apply pass; `since` is the removal | repair lane |
 | `ejected_same_head:<cause>:needs_new_head` | The same, under the retry discipline ([Ejection guards](#ejection-guards)): `<cause>` is `failed_checks` with no infrastructure signature, `merge_conflict`, or `invalid_merge_commit`. Only a new head moves it; for `invalid_merge_commit` or `merge_conflict`, merge the base once and push once | author or repair lane |
 | `must_not_be_red:<checks>` | Approved, but a check the base names in `[auto_merge] must_not_be_red` is red on this head. It is not required, yet it keeps the head out of the merge queue. `blocked_detail` names it and its run, `next_action` links the job. See [Named checks](#named-checks-that-are-not-required) | repair lane: fix it and push once, or rerun it; a pass clears it |
-| `must_not_be_red_running:<checks>` | Approved, and a named check has not finished. The steward waits `must_not_be_red_wait_minutes` (default 30), then enqueues the head anyway | CI (nothing to do) |
+| `must_not_be_red_running:<checks>` | Approved, and a named check has not finished and has no uncleared failure. The steward waits `must_not_be_red_wait_minutes` (default 30), then enqueues the head anyway | CI (nothing to do) |
 | `generated_path_batch:#<n>` | Approved and green, but this head changes a generated path (`[auto_merge] generated_paths`) that queued entry `#<n>` also changes; `blocked_detail` names the shared paths. Not an error: the steward admits it on the first pass after `#<n>` leaves the queue | steward (nothing to do) |
 | `waiting_full_test_tier`, `waiting_enqueue_requirements` | Admission waits on a deferred check tier or a GitHub requirement | CI |
 | `carries_unapproved_commits:#Q` | Approved and green, but carries commits of open pull request #Q, whose head is not approved; `blocked_detail` names the commits | Q's reviewer, or the author: drop Q's commits, or, when this head replaces Q, [close Q into it](superseded-close.md#closing-into-an-approved-open-successor-shipped-guard-only) |
@@ -844,15 +844,18 @@ After the approval read, and again on the final live read, the steward looks at
 the newest run of each named check on the exact head:
 
 - **Failed:** the head is not enqueued. It reads `must_not_be_red:<checks>` and
-  goes to the repair lane.
-- **Queued, running or cancelled:** the head waits as
+  goes to the repair lane. A failure stands until a rerun has passed.
+- **Queued, running or cancelled, with no such failure before it:** the head waits as
   `must_not_be_red_running:<checks>`. When every such check has been unfinished
   for the limit, the head is enqueued and its mutation reads
   `enqueued,unfinished_not_waited_for:<checks>`, which the tick's summary line
   repeats. The time counts from the first apply pass that found the approved
-  head waiting, per run, so a rerun starts a new wait.
+  head waiting, per run, so a rerun starts a new wait. GitHub lists only the
+  latest attempt of a job, so a failure rerun in the same workflow run first
+  reads as running. Before the limit lets the head go, the steward reads the
+  run's earlier attempts, and an uncleared failure reads `must_not_be_red:<checks>`.
 - **Passed, neutral, skipped or absent:** no effect. A rerun that passes clears
-  a red; one that is cancelled does not.
+  a red; one that is queued, running or cancelled does not.
 
 Names compare exactly, and only the newest run of a name counts, so give the
 jobs unique names. The setting is read from the base branch, never from the
