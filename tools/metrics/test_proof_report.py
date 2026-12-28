@@ -1,5 +1,7 @@
+import contextlib
 import copy
 import datetime as dt
+import io
 import sys
 import tempfile
 import unittest
@@ -30,24 +32,29 @@ class World:
     """Runs, jobs and pull requests of one window, in the form `collect` returns."""
 
     def __init__(self):
-        self.d = {"since": at(0), "runs": {e: [] for e in pr.EVENTS}, "landed": {sha(10), sha(20)}, "jobs": {}, "pulls": {},
-                  "partial": [], "reads": 0}
+        self.d = {"since": at(0), "runs": {e: [] for e in pr.EVENTS}, "whole": dict.fromkeys(pr.EVENTS, True),
+                  "landed": {sha(10), sha(20)}, "attempts": {}, "pulls": {}, "partial": [], "reads": 0}
 
-    def job(self, name="proof", conclusion="success", start=0, minutes=20, labels=MAC, step="", steps=None, attempt=1,
-            attempt_conclusion=None):
-        return {"id": attempt, "name": name, "status": "completed" if conclusion else "in_progress", "conclusion": conclusion,
+    def job(self, name="proof", conclusion="success", start=0, minutes=20, labels=MAC, step="", steps=None):
+        return {"id": 1, "name": name, "status": "completed" if conclusion else "in_progress", "conclusion": conclusion,
                 "labels": labels, "runner_name": "r", "created_at": at(start), "started_at": at(start),
-                "completed_at": at(start + minutes) if conclusion else None, "run_attempt": attempt,
-                "attempt_conclusion": attempt_conclusion or conclusion,
+                "completed_at": at(start + minutes) if conclusion else None,
                 "steps": steps if steps is not None else [{"name": step, "conclusion": "failure"}] if step else []}
 
     def run(self, event, head, conclusion="success", minutes=20, labels=MAC, step="", job="proof", path=WF, branch="main",
-            status="completed", start=0, jobs=None):
-        i = len(self.d["jobs"]) + 1
+            status="completed", start=0, tries=None):
+        """`tries` are the attempts before the last one and the last one's jobs: [(conclusion, jobs), ..., jobs]."""
+        i = len(self.d["attempts"]) + 1
         self.d["runs"][event].append({"id": i, "event": event, "head_sha": sha(head), "head_branch": branch, "path": path,
                                       "conclusion": conclusion, "status": status, "created_at": at(start), "run_attempt": 1})
-        self.d["jobs"][i] = jobs if jobs is not None else [self.job(job, conclusion, start, minutes, labels, step)]
+        *before, last = tries or [[self.job(job, conclusion, start, minutes, labels, step)]]
+        self.d["attempts"][i] = [{"conclusion": c, "jobs": jobs, "ended": max((j["completed_at"] or "" for j in jobs), default=at(start))}
+                                 for c, jobs in [*before, (conclusion, last)]]
         return i
+
+    def side(self, number, head, base, conclusion="success", **kw):
+        """A run of another workflow on a queue entry."""
+        return self.run("merge_group", head, conclusion, path=LINT, job="lint", branch=f"gh-readonly-queue/main/pr-{number}-{sha(base)}", **kw)
 
     def group(self, number, head, base, conclusion="success", checks=None, landed=False, start=0, revision="a", merged=60, **kw):
         i = self.run("merge_group", head, conclusion, branch=f"gh-readonly-queue/main/pr-{number}-{sha(base)}", start=start, **kw)
@@ -77,7 +84,7 @@ class Proofs(unittest.TestCase):
 
     def test_an_unread_run_is_named_and_never_counted_as_a_result(self):
         w = World()
-        w.d["jobs"][w.run("push", 1)] = None
+        w.d["attempts"][w.run("push", 1)] = None
         p = w.report()["proofs"]["push"]
         self.assertEqual((p["unread"], p["proof_ran"], p["passed_without_proof"]), (1, 0, 0))
 
@@ -94,13 +101,13 @@ class Proofs(unittest.TestCase):
     def test_every_attempt_of_a_run_counts(self):
         w = World()
         w.run("push", 1, labels=LINUX)
-        w.run("push", 1, jobs=[w.job(conclusion="failure", step="Test"), w.job(attempt=2, start=30)])
+        w.run("push", 1, tries=[("failure", [w.job(conclusion="failure", step="Test")]), [w.job(start=30)]])
         r = w.report()
         self.assertEqual((r["proofs"]["push"]["proof_ran"], r["wrong_reuse"]), (2, [sha(1)]))
 
     def test_a_finished_proof_job_counts_while_a_sibling_still_runs(self):
         w = World()
-        w.run("push", 1, None, status="in_progress", jobs=[w.job(), w.job("lint", None)])
+        w.run("push", 1, None, status="in_progress", tries=[[w.job(), w.job("lint", None)]])
         p = w.report()["proofs"]["push"]
         self.assertEqual((p["proof_ran"], p["unfinished"]), (1, 0))
 
@@ -135,16 +142,16 @@ class Queue(unittest.TestCase):
 
     def test_a_different_failure_on_top_is_its_own_culprit(self):
         w = self.broken_chain()
-        w.group(4, 14, 13, "failure", jobs=[w.job(conclusion="failure", steps=[
-            {"name": "Test", "conclusion": "success"}, {"name": "Package", "conclusion": "failure"}])])
-        w.d["jobs"][3][0]["steps"].insert(0, {"name": "Package", "conclusion": "success"})
+        w.group(4, 14, 13, "failure", tries=[[w.job(conclusion="failure", steps=[
+            {"name": "Test", "conclusion": "success"}, {"name": "Package", "conclusion": "failure"}])]])
+        w.d["attempts"][3][0]["jobs"][0]["steps"].insert(0, {"name": "Package", "conclusion": "success"})
         self.assertEqual(w.culprits(), [(1, 3), (4, 1)])
 
     def between(self, *steps):
         w = World()
         w.group(1, 11, 10, "failure", step="Test")
-        w.group(2, 12, 11, "failure", jobs=[w.job(conclusion="failure", steps=[
-            {"name": n, "conclusion": c} for n, c in steps])])
+        w.group(2, 12, 11, "failure", tries=[[w.job(conclusion="failure", steps=[
+            {"name": n, "conclusion": c} for n, c in steps])]])
         w.group(3, 13, 12, "failure", step="Test")
         return w
 
@@ -157,9 +164,9 @@ class Queue(unittest.TestCase):
     def test_a_second_failure_is_not_hidden_by_a_shared_one(self):
         w = World()
         w.group(1, 11, 10, "failure", step="Test")
-        w.run("merge_group", 11, path=LINT, job="lint", branch=f"gh-readonly-queue/main/pr-1-{sha(10)}")
+        w.side(1, 11, 10)
         w.group(2, 12, 11, "failure", step="Test")
-        w.run("merge_group", 12, "failure", path=LINT, job="lint", step="Lint", branch=f"gh-readonly-queue/main/pr-2-{sha(11)}")
+        w.side(2, 12, 11, "failure", step="Lint")
         self.assertEqual(w.culprits(), [(1, 2), (2, 1)])
 
     def test_equal_job_names_in_two_workflows_are_two_failures(self):
@@ -187,9 +194,42 @@ class Queue(unittest.TestCase):
 
     def test_a_pass_on_rerun_is_a_failed_entry_without_a_culprit(self):
         w = World()
-        w.group(1, 11, 10, jobs=[w.job(conclusion="failure", step="Test"), w.job(attempt=2, start=30)])
+        w.group(1, 11, 10, tries=[("failure", [w.job(conclusion="failure", step="Test")]), [w.job(start=30)]])
+        w.group(2, 12, 11, tries=[("startup_failure", []), [w.job(start=30)]])
+        w.group(3, 13, 12, "failure", step="Test")
         q = w.report()["queue"]
-        self.assertEqual((q["failed_entries"], q["failed_entries_passed_on_rerun"], q["culprits"]), (1, 1, []))
+        self.assertEqual((q["failed_entries"], q["failed_entries_passed_on_rerun"], q["culprits"]), (3, 2, [
+            {"pr": 3, "failed_entries": 1, "red": ["proof / Test"], "flagged": "never", "red_checks": []}]))
+
+    def test_only_a_cancelled_entry_inherits_a_failure(self):
+        for conclusion, status, expected in (("cancelled", "completed", "behind"), (None, "in_progress", "unknown")):
+            w = self.broken_chain()
+            w.group(1, 21, 10, conclusion, status=status, start=30)
+            w.group(2, 22, 21, "failure", step="Test", start=30)
+            self.assertEqual(w.report()["queue"]["failures"][-1]["kind"], expected)
+
+    def test_a_pass_of_a_workflow_whose_jobs_were_not_read_ends_the_chain(self):
+        w = World()
+        w.group(1, 11, 10)
+        del w.d["attempts"][w.side(1, 11, 10)]
+        w.group(2, 12, 11)
+        w.side(2, 12, 11, "failure", step="Lint")
+        self.assertEqual(w.culprits(), [(2, 1)])
+
+    def test_a_job_that_passed_on_a_rerun_ends_the_chain_though_its_run_failed(self):
+        w = World()
+        w.group(1, 11, 10, "failure", tries=[("failure", [w.job(conclusion="failure", step="Test")]),
+                                             [w.job(start=30), w.job("lint", "failure", start=30, step="Lint")]])
+        w.group(2, 12, 11, "failure", step="Test")
+        self.assertEqual(w.culprits(), [(1, 1), (2, 1)])
+
+    def test_an_unresolved_failure_shows_beside_a_known_one(self):
+        w = self.broken_chain()
+        w.side(2, 12, 11, "failure", step="Lint")
+        w.side(1, 11, 10, None, status="in_progress")
+        f = w.report()["queue"]["failures"][1]
+        self.assertEqual((f["kind"], f["behind"], f["unresolved"]), ("behind", [1], ["lint / Lint"]))
+        self.assertEqual(w.report()["queue"]["failed_entries_unknown"], 1)
 
     def test_flags_are_kept_apart(self):
         w = World()
@@ -212,13 +252,14 @@ class Queue(unittest.TestCase):
 
     def test_an_unread_failure_names_no_culprit(self):
         w = World()
-        w.d["jobs"][w.group(1, 11, 10, "failure")] = None
+        w.d["attempts"][w.group(1, 11, 10, "failure")] = None
+        w.d["attempts"][w.group(2, 12, 10)] = None  # it passed, but perhaps not at once
         q = w.report()["queue"]
-        self.assertEqual((q["failed_entries"], q["failed_entries_unknown"], q["culprits"]), (1, 1, []))
+        self.assertEqual((q["failed_entries"], q["failed_entries_unknown"], q["culprits"], q["entries_unread"]), (1, 1, [], 1))
 
     def test_a_workflow_that_failed_without_a_job_names_no_culprit(self):
         w = World()
-        w.group(1, 11, 10, "startup_failure", jobs=[])
+        w.group(1, 11, 10, "startup_failure", tries=[[]])
         q = w.report()["queue"]
         self.assertEqual(([f["kind"] for f in q["failures"]], q["culprits"]), (["unknown"], []))
 
@@ -226,6 +267,9 @@ class Queue(unittest.TestCase):
         w = self.broken_chain()
         w.d["pulls"][sha(11)] = None  # the culprit's
         self.assertEqual([f["kind"] for f in w.report()["queue"]["failures"]], ["unknown"] * 3)
+        w = self.broken_chain()
+        w.d["pulls"][sha(12)] = None  # the one between
+        self.assertEqual([f["kind"] for f in w.report()["queue"]["failures"]], ["culprit", "unknown", "unknown"])
         w = self.broken_chain()
         w.d["pulls"][sha(13)] = None  # the last entry's
         self.assertEqual([f["kind"] for f in w.report()["queue"]["failures"]], ["culprit", "behind", "unknown"])
@@ -251,31 +295,42 @@ class Queue(unittest.TestCase):
         w.group(1, 11, 10, "failure", step="Test", landed=True)
         w.group(2, 12, 11, "cancelled", landed=True)
         w.group(3, 13, 12, landed=True)
-        w.run("merge_group", 13, "failure", path=LINT, job="lint", branch=f"gh-readonly-queue/main/pr-3-{sha(12)}")
+        w.side(3, 13, 12, "failure")
         q = w.report()["queue"]
         self.assertEqual({k: [x["pr"] for x in v] for k, v in q["landed_own_proof"].items()},
                          {"red": [1], "unfinished": [2], "unknown": []})
-        self.assertEqual([x["pr"] for x in q["landed_other_check_red"]], [3])
+        self.assertEqual([x["pr"] for x in q["landed_other_check"]["red"]], [3])
         self.assertEqual((q["culprits"], q["merged_pull_requests"]), ([], 3))
         self.assertEqual(q["approval_to_merge_minutes"]["median"], 60.0)
 
     def test_the_proof_job_decides_the_proof_and_a_sibling_is_another_check(self):
         w = World()
-        w.group(1, 11, 10, "failure", landed=True, jobs=[w.job(attempt_conclusion="failure"), w.job("lint", "failure", start=5, step="Lint")])
+        w.group(1, 11, 10, "failure", landed=True, tries=[[w.job(), w.job("lint", "failure", start=5, step="Lint")]])
         q = w.report()["queue"]
-        self.assertEqual((q["landed_own_proof"]["red"], [x["pr"] for x in q["landed_other_check_red"]]), ([], [1]))
+        self.assertEqual((q["landed_own_proof"]["red"], [x["pr"] for x in q["landed_other_check"]["red"]]), ([], [1]))
+
+    def test_another_check_counts_only_when_it_was_red_at_the_landing(self):
+        w = World()
+        w.group(1, 11, 10, landed=True)
+        w.side(1, 11, 10, "failure", tries=[("cancelled", []), [w.job("lint", "failure", start=90, step="Lint")]])
+        w.group(2, 12, 11, landed=True)
+        w.d["attempts"][w.side(2, 12, 11, "failure")] = None
+        w.group(3, 13, 12, landed=True)
+        w.side(3, 13, 12, tries=[("startup_failure", []), [w.job("lint", start=90)]])
+        other = w.report()["queue"]["landed_other_check"]
+        self.assertEqual({k: [x["pr"] for x in v] for k, v in other.items()}, {"red": [3], "unknown": [2]})
 
     def test_an_attempt_after_the_landing_does_not_replace_the_result(self):
         w = World()
-        w.group(1, 11, 10, landed=True, jobs=[w.job(conclusion="failure", step="Test"), w.job(attempt=2, start=90)])
+        w.group(1, 11, 10, landed=True, tries=[("failure", [w.job(conclusion="failure", step="Test")]), [w.job(start=90)]])
         w.group(2, 12, 11, landed=True, merged=10)  # its proof ended ten minutes after the merge
-        w.group(3, 13, 12, landed=True, jobs=[])
+        w.group(3, 13, 12, landed=True, tries=[[]])
         own = w.report()["queue"]["landed_own_proof"]
         self.assertEqual({k: [x["pr"] for x in v] for k, v in own.items()}, {"red": [1], "unfinished": [2], "unknown": [3]})
 
 
 class Reading(unittest.TestCase):
-    branch, dated, attempts, compare = "main", 9, 1, "ahead"
+    branch, dated, attempts, compare, jobless = "main", 9, 1, "ahead", False
 
     def fetch(self, path):
         path = path.split("repos/acme/app/")[1]
@@ -287,12 +342,12 @@ class Reading(unittest.TestCase):
         if path.startswith("actions/workflows/build.yml/runs"):
             return {"total_count": 0, "workflow_runs": []}
         if path.startswith("actions/runs/7/jobs?filter=all"):
-            return {"jobs": [{"id": n, "name": "proof", "status": "completed", "conclusion": "failure", "labels": MAC,
+            return {"jobs": [] if self.jobless else [{"id": n, "name": "proof", "status": "completed", "conclusion": "failure", "labels": MAC,
                               "runner_name": "r", "created_at": at(50 + n), "started_at": at(50 + n), "completed_at": at(60 + n),
                               "steps": [{"name": "Test", "conclusion": "failure"}], "run_attempt": n}
                              for n in range(1, self.attempts + 1)]}
         if path.startswith("actions/runs/7/attempts/"):
-            return {"conclusion": "failure"}
+            return {"conclusion": "startup_failure" if self.jobless else "failure", "updated_at": at(58)}
         if path.startswith("git/commits/"):
             return {"parents": [{"sha": sha(10)}, {"sha": sha(5)}], "committer": {"date": at(self.dated)}}
         if path.startswith("issues/5/timeline"):
@@ -357,7 +412,32 @@ class Reading(unittest.TestCase):
 
     def test_every_attempt_is_read(self):
         self.attempts = 2
-        self.assertEqual([(j["run_attempt"], j["attempt_conclusion"]) for j in self.collect()["jobs"][7]], [(1, "failure"), (2, "failure")])
+        self.assertEqual([(a["conclusion"], [j["id"] for j in a["jobs"]]) for a in self.collect()["attempts"][7]], [("failure", [1]), ("failure", [2])])
+        self.jobless = True
+        self.assertEqual([(a["conclusion"], a["ended"]) for a in self.collect()["attempts"][7]], [("startup_failure", at(58))] * 2)
+
+    def test_an_unread_listing_leaves_no_figure_behind(self):
+        for event in pr.EVENTS:
+            def fetch(path, event=event):
+                if f"event={event}&" in path:
+                    raise pr.pm.ReadError(path)
+                return self.fetch(path)
+            rep = self.report(fetch)
+            self.assertEqual((rep["proofs"][event], rep["wrong_reuse"], rep["queue"] is None), (None, None, event == "merge_group"))
+            text = pr.render_md(rep, "acme/app", T0, T0)
+            self.assertIn(f"| {event} | not read |", text)
+            self.assertEqual("The merge queue was not read." in text, event == "merge_group")
+
+    def test_a_time_with_an_offset_is_read_as_utc(self):
+        asked = []
+
+        def fetch(path):
+            asked.append(path)
+            raise pr.pm.ReadError(path)
+        with tempfile.TemporaryDirectory() as cache, contextlib.redirect_stdout(io.StringIO()):
+            pr.main(["--repo", "acme/app", "--workflow", "build.yml", "--proof-job", "proof", "--since", "2026-01-05T12:00+02:00",
+                     "--until", "2026-01-05T14:00+02:00", "--cache", cache], fetch=fetch)
+        self.assertTrue(any(f"created={at(0)}..{at(120)}" in x for x in asked), asked)
 
     def test_a_listing_over_the_search_limit_is_split(self):
         asked = []
