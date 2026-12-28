@@ -33,6 +33,7 @@ use crate::queue_request::{
 };
 use crate::queue_scheduler::{AlreadyMergedCancellation, AlreadyMergedObserver};
 
+use crate::checkout_schedule::{CheckoutSchedule, Jobs};
 use crate::ship::persist_terminal_outcome;
 use crate::worker_process_custody::{
     ProcessLiveness, related_process_inventory, terminate_child_tree as terminate_owned_child_tree,
@@ -188,6 +189,9 @@ pub struct ExecutionSupervisor {
     /// job ids whose checkout provenance already validated for this cwd.
     foreground_observers: BTreeMap<PathBuf, (AlreadyMergedObserver, BTreeSet<String>)>,
     merge_observer_cwd_cursor: Option<PathBuf>,
+    /// When to look at the checkouts of daemon jobs and of cancelled foreground jobs again.
+    daemon_looks: CheckoutSchedule,
+    foreground_looks: CheckoutSchedule,
     next_queue_absent_recovery: std::time::Instant,
     queue_absent_recovery_in_flight: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// This host's current boot ([`crate::boot_identity::current`]).
@@ -232,6 +236,8 @@ impl ExecutionSupervisor {
             merge_observers: BTreeMap::new(),
             foreground_observers: BTreeMap::new(),
             merge_observer_cwd_cursor: None,
+            daemon_looks: CheckoutSchedule::default(),
+            foreground_looks: CheckoutSchedule::default(),
             next_queue_absent_recovery: std::time::Instant::now(),
             queue_absent_recovery_in_flight: std::sync::Arc::new(
                 std::sync::atomic::AtomicBool::new(false),
@@ -413,8 +419,14 @@ impl ExecutionSupervisor {
         let deadline = Instant::now() + MERGED_OBSERVATION_TICK_BUDGET;
         let request_store = QueueRequestStore::new(&self.state_dir)?;
         let mut queue = Queue::new(&self.state_dir)?;
-        let (jobs_by_cwd, foreground_jobs_by_cwd, collection_complete) =
+        let (mut jobs_by_cwd, mut foreground_jobs_by_cwd, collection_complete) =
             Self::collect_merged_ship_jobs(&mut queue, &request_store, deadline)?;
+        if collection_complete {
+            self.daemon_looks
+                .retain(|cwd| jobs_by_cwd.contains_key(cwd));
+            self.foreground_looks
+                .retain(|cwd| foreground_jobs_by_cwd.contains_key(cwd));
+        }
         if jobs_by_cwd.is_empty() && foreground_jobs_by_cwd.is_empty() {
             if collection_complete {
                 self.merge_observers.clear();
@@ -430,6 +442,10 @@ impl ExecutionSupervisor {
             self.foreground_observers
                 .retain(|cwd, _| foreground_jobs_by_cwd.contains_key(cwd));
         }
+        let now = Instant::now();
+        jobs_by_cwd.retain(|cwd, jobs| self.daemon_looks.due(cwd, &looked_for(jobs), now));
+        foreground_jobs_by_cwd
+            .retain(|cwd, jobs| self.foreground_looks.due(cwd, &looked_for(jobs), now));
         let mut cwd_entries = jobs_by_cwd.into_iter().collect::<Vec<_>>();
         if let Some(cursor) = self.merge_observer_cwd_cursor.as_ref()
             && let Some(index) = cwd_entries.iter().position(|(cwd, _)| cwd > cursor)
@@ -443,11 +459,13 @@ impl ExecutionSupervisor {
                 break;
             }
             self.merge_observer_cwd_cursor = Some(cwd.clone());
+            let jobs = looked_for(&scoped_entries);
             let Ok(config) = crate::config::LoadedConfig::load_from_cwd_with_global_dir(
                 self.mode,
                 &cwd,
                 self.global_dir.clone(),
             ) else {
+                self.daemon_looks.looked(&cwd, jobs, Instant::now());
                 continue;
             };
             let Some(trusted_provenance) = scoped_entries.iter().find_map(|(_, provenance)| {
@@ -456,6 +474,7 @@ impl ExecutionSupervisor {
                     .ok()
                     .map(|()| provenance.clone())
             }) else {
+                self.daemon_looks.looked(&cwd, jobs, Instant::now());
                 continue;
             };
             let signature = trusted_provenance
@@ -503,12 +522,25 @@ impl ExecutionSupervisor {
                 None,
                 deadline,
             ));
+            // Past the deadline the provider was not asked, so this look is not finished.
+            if Instant::now() < deadline {
+                self.daemon_looks.looked(&cwd, jobs, Instant::now());
+            }
         }
+        let foreground_looks: Vec<_> = foreground_jobs_by_cwd
+            .iter()
+            .map(|(cwd, jobs)| (cwd.clone(), looked_for(jobs)))
+            .collect();
         let (foreground_pending, foreground_running) = self.observe_foreground_merged_ship_jobs(
             foreground_jobs_by_cwd,
             &request_store,
             deadline,
         );
+        if Instant::now() < deadline {
+            for (cwd, jobs) in foreground_looks {
+                self.foreground_looks.looked(&cwd, jobs, Instant::now());
+            }
+        }
         pending.extend(foreground_pending);
         running.extend(foreground_running);
         self.apply_merge_cancellations(pending, running)
@@ -1022,6 +1054,10 @@ impl ExecutionSupervisor {
     #[allow(clippy::too_many_lines)] // One scan owns cancellation, resource, and controller capacity decisions.
     fn admit_pending(&mut self) -> Result<(), SupervisorError> {
         let mut queue = Queue::new(&self.state_dir)?;
+        // Taking the lock flushes it to disk, ten times a second on an idle host.
+        if queue.get_pending()?.is_empty() {
+            return Ok(());
+        }
         let Some(lock) = queue.acquire_drain_lock()? else {
             return Ok(());
         };
@@ -1115,6 +1151,20 @@ impl ExecutionSupervisor {
                 continue;
             }
             if !admissible(&envelope, &occupied) {
+                continue;
+            }
+            // The pull request may have merged since the last look; the next tick looks first.
+            if envelope.provenance.as_ref().is_some_and(|provenance| {
+                !self
+                    .daemon_looks
+                    .may_start(&provenance.canonical_cwd, Instant::now())
+            }) {
+                if metadata_controller {
+                    selected_metadata_count += 1;
+                } else {
+                    selected_native_count += 1;
+                }
+                occupied.extend(resource_claims(&envelope));
                 continue;
             }
             if !metadata_controller {
@@ -1675,6 +1725,15 @@ fn running_resource_claims(
     Ok(RunningResourceClaims { claims, errors })
 }
 
+/// The jobs of one checkout, as the schedule compares them.
+fn looked_for(entries: &[(Job, crate::queue_request::ExecutionProvenance)]) -> Jobs {
+    let key = |job: &Job| {
+        let running = job.status == JobStatus::Running;
+        (job.id.clone(), running, job.cancel_requested_at.is_some())
+    };
+    entries.iter().map(|(job, _)| key(job)).collect()
+}
+
 fn requires_merged_ship_observation(job: &Job) -> bool {
     // A cancellation request is not a terminal disposition.  We still need
     // to reconcile a running job against GitHub so an already-merged proof can
@@ -2054,9 +2113,13 @@ mod tests {
     }
 
     fn queued_ship_job(state_dir: &Path, job_id: &str, sha: &str) -> Job {
+        queued_ship_job_on(state_dir, job_id, sha, "feature/durable")
+    }
+
+    fn queued_ship_job_on(state_dir: &Path, job_id: &str, sha: &str, branch: &str) -> Job {
         let mut job = Job::create(
             sha,
-            "feature/durable",
+            branch,
             vec!["local".to_owned()],
             ValidationMode::Full,
             Priority::Normal,
@@ -2074,7 +2137,7 @@ mod tests {
         request.request = QueuedExecutionRequest::Ship(QueuedShipRequest {
             pr: 438,
             repo: "owner/repo".to_owned(),
-            branch: "feature/durable".to_owned(),
+            branch: branch.to_owned(),
             base_branch: "main".to_owned(),
             sha: sha.to_owned(),
             commit_subject: "durable execution".to_owned(),
@@ -3310,6 +3373,163 @@ mod tests {
         );
         assert!(p.is_empty() && r.is_empty());
         assert_eq!(calls, 0);
+    }
+
+    /// A queue that waits behind a job which never ends: one checkout per waiting job, and
+    /// every second one is no longer at the submitted commit.
+    #[cfg(unix)]
+    fn waiting_ships(root: &Path, count: usize) -> ExecutionSupervisor {
+        let global = root.join("global");
+        fs::create_dir_all(&global).expect("global");
+        let config = crate::test_support::refusing_gh_config();
+        fs::write(global.join("config.toml"), config).expect("config");
+        let state = root.join("state");
+        fs::create_dir_all(&state).expect("state");
+        for index in 0..count {
+            let repo = root.join(format!("repo{index}"));
+            fs::create_dir_all(&repo).expect("repo");
+            let git = |args: &[&str]| {
+                let output = Command::new("git")
+                    .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                    .args(["-c", "commit.gpgsign=false"])
+                    .args(args)
+                    .current_dir(&repo)
+                    .output()
+                    .expect("git");
+                assert!(output.status.success(), "git {args:?}");
+                String::from_utf8_lossy(&output.stdout).trim().to_owned()
+            };
+            git(&["init", "-q"]);
+            git(&[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/owner/repo.git",
+            ]);
+            git(&["commit", "-q", "--allow-empty", "-m", "submitted"]);
+            let head = git(&["rev-parse", "HEAD"]);
+            let id = format!("ship{index}");
+            // A new job for a branch takes the place of the one that waits for it.
+            queued_ship_job_on(&state, &id, &head, &id);
+            let config = crate::config::LoadedConfig::load_from_cwd_with_global_dir(
+                RuntimeMode::Isolated,
+                &repo,
+                global.clone(),
+            )
+            .expect("config");
+            let provenance = crate::queue_request::ExecutionProvenance::capture_with_config(
+                &repo,
+                Some("owner/repo"),
+                &head,
+                &config,
+            )
+            .expect("provenance");
+            let store = QueueRequestStore::new(&state).expect("store");
+            let mut envelope = store.load(&id).expect("load").expect("request");
+            envelope.cwd.clone_from(&provenance.canonical_cwd);
+            envelope.provenance = Some(provenance);
+            store.save(&envelope).expect("save");
+            if index % 2 == 1 {
+                git(&["commit", "-q", "--allow-empty", "-m", "later"]);
+            }
+        }
+        ExecutionSupervisor::new(
+            PathBuf::from("/does/not/exist"),
+            RuntimeMode::Isolated,
+            global,
+            state,
+        )
+    }
+
+    /// Runs itself again with a `git` that counts its starts.
+    #[cfg(unix)]
+    #[test]
+    fn an_idle_daemon_starts_no_git_for_jobs_that_only_wait() {
+        const LOG: &str = "SHIPYARD_TEST_STARTS";
+        const NAME: &str =
+            "execution_supervisor::tests::an_idle_daemon_starts_no_git_for_jobs_that_only_wait";
+        let temp = tempfile::tempdir().expect("tempdir");
+        let Some(log) = std::env::var_os(LOG) else {
+            let git = String::from_utf8(
+                Command::new("sh")
+                    .args(["-c", "command -v git"])
+                    .output()
+                    .expect("git path")
+                    .stdout,
+            )
+            .expect("utf8");
+            let log = temp.path().join("starts");
+            crate::test_support::write_executable_script(
+                &temp.path().join("git"),
+                &format!(
+                    "#!/bin/sh\necho git >> \"${LOG}\"\nexec {} \"$@\"\n",
+                    git.trim()
+                ),
+            );
+            let path = std::env::var("PATH").unwrap_or_default();
+            let output = Command::new(std::env::current_exe().expect("test binary"))
+                .args(["--exact", NAME, "--nocapture"])
+                .env(LOG, &log)
+                .env("PATH", format!("{}:{path}", temp.path().display()))
+                .output()
+                .expect("run");
+            let text =
+                String::from_utf8_lossy(&output.stdout) + String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{text}");
+            assert!(text.contains("1 passed"), "{text}");
+            return;
+        };
+        let starts = || fs::read_to_string(&log).map_or(0, |text| text.lines().count());
+        let mut supervisor = waiting_ships(temp.path(), 6);
+        let before = starts();
+        for _ in 0..3 {
+            supervisor
+                .observe_merged_ship_jobs()
+                .expect("first look at all");
+        }
+        let first = starts() - before;
+        assert!(first >= 6, "{first}: every checkout is looked at once");
+        for _ in 0..50 {
+            supervisor.observe_merged_ship_jobs().expect("idle");
+        }
+        assert_eq!(starts() - before, first, "an idle queue starts nothing");
+        // Two hours of waiting: the first looks come after 1, 3, 7, 15, 31 and then every 30 minutes.
+        for _ in 0..120 {
+            supervisor.daemon_looks.age(StdDuration::from_mins(1));
+            supervisor.observe_merged_ship_jobs().expect("two hours");
+        }
+        let looks = (starts() - before - first).div_ceil(first);
+        assert!((1..=8).contains(&looks), "{looks} looks in two hours");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_job_that_waited_long_is_looked_at_again_before_it_starts() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        // The checkout moved on, so the look asks no provider.
+        let mut supervisor = waiting_ships(temp.path(), 2);
+        let state = temp.path().join("state");
+        Queue::new(&state)
+            .expect("queue")
+            .request_cancel("ship0", None)
+            .expect("only the second one");
+        supervisor.observe_merged_ship_jobs().expect("look");
+        supervisor.daemon_looks.age(StdDuration::from_secs(61));
+        let deferred = || {
+            let job = Queue::new(&state).expect("queue").get("ship1");
+            job.expect("read")
+                .expect("job")
+                .scheduler_defer_until
+                .is_some()
+        };
+        supervisor.admit_pending().expect("admit");
+        assert!(!deferred(), "not started on an old look");
+        supervisor.observe_merged_ship_jobs().expect("look again");
+        supervisor.admit_pending().expect("admit");
+        assert!(
+            deferred(),
+            "the start was tried: this worker does not exist"
+        );
     }
 
     #[cfg(unix)]
