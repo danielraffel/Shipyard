@@ -16,7 +16,7 @@
 //! * neither log shows a known environment failure, service outage or step
 //!   timeout, which can hit two groups in a row.
 //!
-//! It needs the whole queue, each group built on the one ahead of it and the
+//! It needs every group of the queue, each built on the one ahead of it and the
 //! front one on the branch as observed. An answer that was not read, or not
 //! understood, names nobody and is reported.
 //!
@@ -40,7 +40,8 @@ use crate::merge_steward::RequiredCheck;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Queue {
     groups: Vec<Group>,
-    /// Whether every entry has a place, a group and a reading.
+    /// Whether every group of the queue is among them. An entry that GitHub has
+    /// not built a group for yet, at the end of a long queue, shows nothing.
     complete: bool,
 }
 
@@ -71,7 +72,7 @@ impl Queue {
                 })
             })
             .collect::<Vec<_>>();
-        let complete = groups.len() == queued.len() && groups.len() == heads.len();
+        let complete = groups.len() == heads.len();
         Self { groups, complete }
     }
 }

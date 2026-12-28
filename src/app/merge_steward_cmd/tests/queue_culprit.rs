@@ -367,6 +367,13 @@ fn a_queue_not_seen_in_full_blames_nobody() {
         queue.report_of(observation, PoisonHold::DryRun, false)
     };
     assert_eq!(report(&whole), Report::default());
+    let mut unbuilt = whole.clone();
+    unbuilt.merge_group_heads.remove(&26);
+    assert_eq!(
+        report(&unbuilt).suspects.len(),
+        1,
+        "GitHub has not built #26 yet"
+    );
     for (what, observation) in [
         ("queue", headless),
         ("queue", gap),
