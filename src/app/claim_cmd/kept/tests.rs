@@ -574,6 +574,27 @@ fn a_repair_of_a_replaced_head_is_kept_with_that_head() {
     assert_eq!(git(&next, &["rev-parse", "HEAD"]), fix);
 }
 
+/// The author replaces the head after the repair was kept, and GitHub drops the old one.
+#[test]
+fn a_kept_repair_outlives_the_head_it_was_made_on() {
+    let world = World::new();
+    let fix = commit(&world.lane(), "fix");
+    world.keep_from(&world.lane(), Blocker::NeedsHost, "gates");
+    let next = world.next_lane();
+    git(&next, &["checkout", "-q", "main"]);
+    git(&next, &["push", "-q", "-f", "origin", "main:fix"]);
+    git(&next, &["branch", "-q", "-D", "fix"]);
+    for repository in [world.remote(), next.clone()] {
+        git(&repository, &["reflog", "expire", "--expire=now", "--all"]);
+    }
+    git(&next, &["remote", "remove", "origin"]);
+    git(&next, &["update-ref", "-d", "ORIG_HEAD"]);
+    git(&next, &["gc", "-q", "--prune=now"]);
+    git(&world.remote(), &["gc", "-q", "--prune=now"]);
+    world.resume(&next, &mut Vec::new());
+    assert_eq!(git(&next, &["rev-parse", "HEAD"]), fix);
+}
+
 /// During an outage of GitHub the commit is kept all the same.
 #[test]
 fn an_unreachable_github_does_not_lose_the_repair() {

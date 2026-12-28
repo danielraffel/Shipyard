@@ -90,32 +90,46 @@ impl Git for RealGit<'_> {
             &["update-ref", "--no-deref", "HEAD", &record.commit],
             "git update-ref",
         )?;
+        // Without an answer only a repair that merged nothing the clone lacks can be kept.
         let mut range = vec!["HEAD".to_owned()];
-        // Without an answer only a repair that merged nothing the clone lacks can be kept. A
-        // head that the author replaced goes into the bundle: GitHub may drop it.
-        if pull.is_err() || is_ancestor(&live, &record.base_head, "refs/kept/pull")? {
-            range.push(format!("^{}", record.base_head));
-        }
         if main.is_ok() {
             range.push(format!(
                 "^{}",
                 git_ok(git_here(&live).args(["rev-parse", "refs/kept/main"]))?
             ));
         }
-        let range: Vec<&str> = range.iter().map(String::as_str).collect();
         let path = bundle.to_string_lossy();
-        git(
-            &[&["bundle", "create", "--quiet", &path], &range[..]].concat(),
-            "git bundle create",
-        )
-        .map_err(|error| match &main {
-            Ok(_) => error,
-            Err(why) => format!("{error} (the default branch could not be read: {why})"),
-        })?;
-        let needed = git(
-            &[&["rev-list", "--objects"], &range[..]].concat(),
-            "git rev-list",
-        )?;
+        let write = |range: &[String]| {
+            let range: Vec<&str> = range.iter().map(String::as_str).collect();
+            git(
+                &[&["bundle", "create", "--quiet", &path], &range[..]].concat(),
+                "git bundle create",
+            )?;
+            git(
+                &[&["rev-list", "--objects"], &range[..]].concat(),
+                "git rev-list",
+            )
+        };
+        // With the pull request's own commits if the clone has all of them: its author may
+        // replace them, and GitHub may drop them then.
+        let complete = if main.is_ok() {
+            write(&range)
+        } else {
+            Err("not tried".to_owned())
+        };
+        let needed = match complete {
+            Ok(needed) => needed,
+            // Otherwise from the head on, while the pull request has it.
+            Err(_) if pull.is_err() || is_ancestor(&live, &record.base_head, "refs/kept/pull")? => {
+                range.push(format!("^{}", record.base_head));
+                write(&range).map_err(|error| match &main {
+                    Ok(_) => error,
+                    Err(why) => format!("{error} (the default branch could not be read: {why})"),
+                })?
+            }
+            Err(_) if main.is_err() => write(&range)?,
+            Err(error) => return Err(error),
+        };
         let held = objects_in(&whole, bundle)?;
         first_missing(&needed, &held).map_or(Ok(()), |object| {
             Err(format!("the bundle does not hold {object}"))
