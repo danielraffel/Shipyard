@@ -859,8 +859,9 @@ the newest run of each named check on the exact head:
 
 Names compare exactly, and only the newest run of a name counts, so give the
 jobs unique names. The setting is read from the base branch, never from the
-pull request. A value that does not parse is reported in the pass's errors. A
-bad limit keeps 30 minutes. With a bad list, or a base config that cannot be
+pull request. The pass's JSON report shows what it read as
+`repos[].must_not_be_red`. A value that does not parse is also in the pass's
+errors. A bad limit keeps 30 minutes. With a bad list, or a base config that cannot be
 read, the steward enqueues nothing, the pull request that corrects the list
 included: an operator enqueues that one.
 

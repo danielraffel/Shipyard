@@ -302,6 +302,10 @@ struct RepoReport {
     /// repository with no setting.
     #[serde(skip_serializing_if = "Option::is_none")]
     solo_entry: Option<String>,
+    /// The `[auto_merge] must_not_be_red` setting this pass read from the
+    /// base. Absent when the base names no check or could not be read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    must_not_be_red: Option<crate::merge_steward::must_not_be_red::MustNotBeRed>,
     /// The recovery store's fill after this pass pruned dead requests.
     /// Absent when recovery publication is off or the pass did not apply.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2153,6 +2157,7 @@ fn deferred_rate_limit_repo_report(
         flake_requeue: None,
         invariants: Vec::new(),
         solo_entry: None,
+        must_not_be_red: None,
         recovery_store: None,
     }
 }
@@ -2192,6 +2197,7 @@ fn unreadable_repo_report(
         flake_requeue: None,
         invariants: Vec::new(),
         solo_entry: None,
+        must_not_be_red: None,
         recovery_store: None,
     }
 }
@@ -2281,6 +2287,7 @@ fn append_unmatched_recovery_errors(
             flake_requeue: None,
             invariants: Vec::new(),
             solo_entry: None,
+            must_not_be_red: None,
             recovery_store: None,
         });
     }
@@ -2330,6 +2337,7 @@ fn persist_final_ledger(
             flake_requeue: None,
             invariants: Vec::new(),
             solo_entry: None,
+            must_not_be_red: None,
             recovery_store: None,
         });
     }

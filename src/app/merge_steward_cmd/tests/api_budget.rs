@@ -102,7 +102,7 @@ esac
     )
 }
 
-fn apply_args() -> StewardCommandArgs {
+pub(super) fn apply_args() -> StewardCommandArgs {
     StewardCommandArgs {
         autonomy: crate::app::merge_steward_cmd::autonomy_pass::Control::default(),
         repos: vec!["owner/repo".to_owned()],
