@@ -68,13 +68,20 @@ impl Git for RealGit<'_> {
         ]))?;
         // The filter makes this one a partial clone too, so it is only a source of objects.
         let live = beside(&scratch.join("live.git"), &[&objects])?;
-        let fetched = git_until(
-            git_here(&live)
-                .args(["fetch", "--quiet", "--no-tags", "--filter=blob:none"])
-                .arg((self.remote)(&record.repo))
-                .arg("HEAD:refs/kept/main")
-                .arg(format!("refs/pull/{}/head:refs/kept/pull", record.pr)),
-            "git fetch the default branch and the pull request",
+        // One by one: when one cannot be read, the other still counts.
+        let fetch = |refs: &str, what: &str| {
+            git_until(
+                git_here(&live)
+                    .args(["fetch", "--quiet", "--no-tags", "--filter=blob:none"])
+                    .arg((self.remote)(&record.repo))
+                    .arg(refs),
+                what,
+            )
+        };
+        let main = fetch("HEAD:refs/kept/main", "git fetch the default branch");
+        let pull = fetch(
+            &format!("refs/pull/{}/head:refs/kept/pull", record.pr),
+            "git fetch the pull request",
         );
         let live_objects = live.join("objects").to_string_lossy().into_owned();
         let whole = beside(&scratch.join("whole.git"), &[&objects, &live_objects])?;
@@ -86,10 +93,10 @@ impl Git for RealGit<'_> {
         let mut range = vec!["HEAD".to_owned()];
         // Without an answer only a repair that merged nothing the clone lacks can be kept. A
         // head that the author replaced goes into the bundle: GitHub may drop it.
-        if fetched.is_err() || is_ancestor(&live, &record.base_head, "refs/kept/pull")? {
+        if pull.is_err() || is_ancestor(&live, &record.base_head, "refs/kept/pull")? {
             range.push(format!("^{}", record.base_head));
         }
-        if fetched.is_ok() {
+        if main.is_ok() {
             range.push(format!(
                 "^{}",
                 git_ok(git_here(&live).args(["rev-parse", "refs/kept/main"]))?
@@ -101,9 +108,9 @@ impl Git for RealGit<'_> {
             &[&["bundle", "create", "--quiet", &path], &range[..]].concat(),
             "git bundle create",
         )
-        .map_err(|error| match &fetched {
+        .map_err(|error| match &main {
             Ok(_) => error,
-            Err(why) => format!("{error} (GitHub could not be read: {why})"),
+            Err(why) => format!("{error} (the default branch could not be read: {why})"),
         })?;
         let needed = git(
             &[&["rev-list", "--objects"], &range[..]].concat(),
@@ -368,10 +375,12 @@ fn check_bundle(record: &Record, bundle: &Path) -> Result<(), String> {
 }
 
 fn is_ancestor(dir: &Path, base: &str, commit: &str) -> Result<bool, String> {
-    let output = git_here(dir)
-        .args(["merge-base", "--is-ancestor", base, commit])
-        .output()
-        .map_err(|error| format!("git could not run: {error}"))?;
+    let output = crate::process::run_output_until(
+        git_here(dir).args(["merge-base", "--is-ancestor", base, commit]),
+        Instant::now() + GIT_TIMEOUT,
+        "git merge-base".to_owned(),
+    )
+    .map_err(|error| error.to_string())?;
     match output.status.code() {
         Some(0) => Ok(true),
         Some(1) => Ok(false),

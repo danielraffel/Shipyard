@@ -445,6 +445,9 @@ fn a_repair_that_merged_main_in_a_partial_clone_is_kept_and_restored() {
     let merged = git(&author, &["rev-parse", "main"]);
     commit(&author, "newer");
     git(&author, &["push", "-q", "origin", "main"]);
+    // GitHub does not answer for the pull request; main is enough to leave out what is missing.
+    let pull = format!("refs/pull/{PR}/head");
+    git(&world.remote(), &["symbolic-ref", "--delete", &pull]);
     let record = world.keep_from(&lane, Blocker::PushCheck, "gates");
     let bundle = std::fs::read(world.store().bundle(&record)).expect("bundle");
     let header = String::from_utf8_lossy(&bundle);
