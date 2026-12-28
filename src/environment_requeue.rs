@@ -1027,6 +1027,45 @@ pub fn live_failure_environment(
     job_id: u64,
     conclusion: &str,
 ) -> Result<Option<String>, String> {
+    Ok(live_evidence(run_gh, repo, check, job_id, conclusion)?
+        .iter()
+        .find(|step| reads_as_environment(step))
+        .map(StepEvidence::render))
+}
+
+/// [`live_failure_environment`], and an [`INFRA_STEP_SIGNATURES`] line too: a
+/// service outage or a step timeout can fail two merge groups at one step.
+///
+/// # Errors
+///
+/// As [`live_failure_environment`].
+pub fn live_failure_outside_change(
+    run_gh: RunGh<'_>,
+    repo: &str,
+    check: &str,
+    job_id: u64,
+    conclusion: &str,
+) -> Result<bool, String> {
+    Ok(live_evidence(run_gh, repo, check, job_id, conclusion)?
+        .iter()
+        .any(|step| reads_as_environment(step) || step.infra.is_some()))
+}
+
+fn reads_as_environment(step: &StepEvidence) -> bool {
+    matches!(
+        step.reading,
+        StepReading::Environment(_) | StepReading::Interruption(_)
+    )
+}
+
+/// Every failing step of one job, each located in its log.
+fn live_evidence(
+    run_gh: RunGh<'_>,
+    repo: &str,
+    check: &str,
+    job_id: u64,
+    conclusion: &str,
+) -> Result<Vec<StepEvidence>, String> {
     let failed = [FailedCheck {
         name: check.to_owned(),
         id: Some(job_id),
@@ -1047,15 +1086,7 @@ pub fn live_failure_environment(
             step.step
         ));
     }
-    Ok(evidence
-        .iter()
-        .find(|step| {
-            matches!(
-                step.reading,
-                StepReading::Environment(_) | StepReading::Interruption(_)
-            )
-        })
-        .map(StepEvidence::render))
+    Ok(evidence)
 }
 
 /// Read every failing required check's signature evidence into `evidence`,

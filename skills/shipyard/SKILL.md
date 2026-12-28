@@ -7228,7 +7228,14 @@ group of every entry ahead (positions 1..n-1 all visible and read; the front
 entry is never doomed this way); otherwise
 `waits_on` names the earliest entry ahead that failed it, has not passed it,
 or could not be read, the row keeps its token and gets a next action that is
-not "Nothing to do", and the line reads `merge-group-failed ...`. Doomed and
+not "Nothing to do", and the line reads `merge-group-failed ...`. In a
+`HEADGREEN` queue `queue_culprit::find` names a possible culprit at the end of
+the pass, report only, under `dry-run` and `on`
+(`merge-group-suspect ...`, `possible_culprits`): the
+entry built on it failed the same context at the same step, the step succeeded
+on every entry ahead (a skipped step does not count), no entry further back
+satisfied the context or got past it, neither log shows a known outage, and
+every entry and answer was read. Do not act on it: its module names the gaps to close first. Doomed and
 stalled rows' next action names who removes the entry in this mode (the
 steward only under `on`) and never says to push while it is queued (GH006).
 A doomed reported failure reads `merge_group_failed:<context>` (loop state
