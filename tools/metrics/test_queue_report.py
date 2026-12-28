@@ -59,8 +59,7 @@ class World:
         i = self.run(head, conclusion, branch=f"gh-readonly-queue/main/pr-{number}-{sha(base)}", start=start, **kw)
         self.d["pulls"][sha(head)] = {"head": f"h{number}{revision}", "merged": at(start + merged), "approved": [at(start)],
                                       "admitted": at(start), "checks": {} if checks is None else checks}
-        if landed:
-            self.d["landed"].add(sha(head))
+        self.d["landed"] |= {sha(head)} if landed else set()
         return i
 
     def report(self, **kw):
@@ -178,6 +177,10 @@ class Queue(unittest.TestCase):
                 ("rerun failed without a job", "failure", [("failure", [red]), []], ["unknown", "unknown"]),
                 ("rerun green without the job", "success", [("failure", [red]), [late("success")]], ["unknown", "unknown"]),
                 ("rerun green, no job", "success", [("failure", [red]), []], ["unknown", "unknown"]),
+                ("no job, then green without one", "success", [("failure", []), []], ["unknown", "unknown"]),
+                ("no job, then green with skipped jobs", "success", [("failure", []), [job(conclusion="skipped")]], ["unknown", "unknown"]),
+                ("no job, then red beside a green job", "failure", [("failure", []), [late("success")]], ["unknown", "unknown"]),
+                ("no job, then green", "success", [("failure", []), [job()]], ["passed_on_rerun", "culprit"]),
                 ("rerun settled nothing", "cancelled", [("failure", [red]), []], ["culprit", "behind"]),
                 ("step skipped", "success", [("failure", [red]), [ended("skipped")]], ["unknown", "unknown"]),
                 ("step passed", "success", [("failure", [red]), [ended("success")]], ["passed_on_rerun", "culprit"])):
@@ -323,8 +326,10 @@ class Queue(unittest.TestCase):
         w.d["attempts"][w.side(6, 16, 15)] = None  # green now, but perhaps not at once
         w.group(7, 17, 16, landed=True)
         w.d["attempts"][w.side(7, 17, 16, "failure", step="Lint")][0]["ended"] = at(90)  # its red job had ended by the merge
+        w.group(8, 18, 17, landed=True)
+        w.side(8, 18, 17, tries=[("startup_failure", []), []])  # green now, but no job ever ran
         other = w.report()["queue"]["landed_other_check"]
-        self.assertEqual({k: [x["pr"] for x in v] for k, v in other.items()}, {"red": [3, 7], "unknown": [2, 5, 6]})
+        self.assertEqual({k: [x["pr"] for x in v] for k, v in other.items()}, {"red": [3, 7], "unknown": [2, 5, 6, 8]})
 
     def test_an_attempt_after_the_landing_does_not_replace_the_result(self):
         w = World()
@@ -333,7 +338,6 @@ class Queue(unittest.TestCase):
         w.group(3, 13, 12, landed=True, tries=[[]])
         own = w.report()["queue"]["landed_own_proof"]
         self.assertEqual({k: [x["pr"] for x in v] for k, v in own.items()}, {"red": [1], "unfinished": [2], "unknown": [3]})
-
 
     def test_a_rerun_without_the_job_leaves_the_landing_unknown(self):
         for conclusion, other in (("success", False), ("success", True), ("failure", True)):

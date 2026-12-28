@@ -241,8 +241,9 @@ def result_of(g, failure):
     if path in g["unread"]:
         return "open"
     tries = [a for a in g["tries"].get(path, []) if settled(a["conclusion"])]
-    if not job:
-        return "open" if not tries else "passed" if tries[-1]["conclusion"] == "success" else "red"
+    if not job:  # a green attempt that ran no job either shows no more than the failed one did
+        end, jobs = (tries[-1]["conclusion"], tries[-1]["jobs"]) if tries else (None, [])
+        return "red" if end in RED else "passed" if end and any(j["conclusion"] == "success" for j in jobs) else "open"
     rows = newest_rows(g["tries"].get(path, []), job)
     if not rows:
         return "open"
