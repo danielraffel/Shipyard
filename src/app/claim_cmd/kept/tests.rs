@@ -81,6 +81,9 @@ impl World {
         let url = format!("file://{}", temp.path().join("remote.git").display());
         git(&lane, &["remote", "add", "origin", &url]);
         git(&lane, &["push", "-q", "origin", "main", "fix"]);
+        // As on GitHub, this one follows the branch.
+        let pull = format!("refs/pull/{PR}/head");
+        git(&remote, &["symbolic-ref", &pull, "refs/heads/fix"]);
         Self {
             temp,
             base,
@@ -260,6 +263,13 @@ impl World {
         (code, posted.into_inner())
     }
 
+    /// `claim resume` in the worktree `lane`.
+    fn resume(&self, lane: &Path, out: &mut Vec<u8>) {
+        let remote = |_: &str| format!("file://{}", self.remote().display());
+        let repo = Some(REPO.to_owned());
+        resume_command(PR, repo, lane, &self.state(), &remote, out).expect("resumed");
+    }
+
     fn store(&self) -> Store {
         Store::new(&self.state())
     }
@@ -388,7 +398,7 @@ fn a_repair_lane_resumes_the_kept_commit() {
     world.keep(Blocker::NeedsHost);
     let next = world.next_lane();
     let mut out = Vec::new();
-    resume_command(PR, Some(REPO.to_owned()), &next, &world.state(), &mut out).expect("resumed");
+    world.resume(&next, &mut out);
     assert_eq!(git(&next, &["rev-parse", "HEAD"]), fix);
     let open = serde_json::json!({});
     assert_eq!(world.kept(&open), (ExitCode::SUCCESS, Vec::new()));
@@ -445,14 +455,12 @@ fn a_repair_that_merged_main_in_a_partial_clone_is_kept_and_restored() {
     git(&single, &["remote", "add", "origin", &url]);
     git(&single, &["fetch", "-q", "origin", "refs/heads/fix"]);
     git(&single, &["checkout", "-q", "--detach", "FETCH_HEAD"]);
-    resume_command(
-        PR,
-        Some(REPO.to_owned()),
-        &single,
-        &world.state(),
-        &mut Vec::new(),
-    )
-    .expect("resumed");
+    // Its `origin` is a fork that has the pull request branch and an older main.
+    git(world.temp.path(), &["init", "-q", "--bare", "fork.git"]);
+    let fork = world.temp.path().join("fork.git").display().to_string();
+    git(&single, &["push", "-q", &fork, "HEAD:refs/heads/fix"]);
+    git(&single, &["remote", "set-url", "origin", &fork]);
+    world.resume(&single, &mut Vec::new());
     assert_eq!(git(&single, &["rev-parse", "HEAD"]), record.commit);
     assert_eq!(world.retry_at(now()), Outcome::Pushed);
     assert_eq!(world.live_head(), record.commit);
@@ -541,6 +549,33 @@ fn a_repair_that_cannot_be_restored_is_refused_and_not_announced() {
     refused(&world, &lane);
 }
 
+/// The author replaced the head and GitHub dropped it: the bundle has to hold it.
+#[test]
+fn a_repair_of_a_replaced_head_is_kept_with_that_head() {
+    let world = World::new();
+    let lane = world.lane();
+    let fix = commit(&lane, "fix");
+    git(&lane, &["push", "-q", "-f", "origin", "main:fix"]);
+    git(&world.remote(), &["prune", "--expire=now"]);
+    world.keep(Blocker::NeedsHost);
+    let next = world.next_lane();
+    world.resume(&next, &mut Vec::new());
+    assert_eq!(git(&next, &["rev-parse", "HEAD"]), fix);
+}
+
+/// During an outage of GitHub the commit is kept all the same.
+#[test]
+fn an_unreachable_github_does_not_lose_the_repair() {
+    let world = World::new();
+    let fix = commit(&world.lane(), "fix");
+    let away = world.temp.path().join("away.git");
+    std::fs::rename(world.remote(), &away).expect("offline");
+    let record = world.keep(Blocker::PushCheck);
+    assert_eq!(record.commit, fix);
+    std::fs::rename(&away, world.remote()).expect("back");
+    assert_eq!(world.retry_at(now()), Outcome::Pushed);
+}
+
 #[test]
 fn a_try_that_was_killed_does_not_refuse_the_next_one() {
     let world = World::new();
@@ -551,8 +586,12 @@ fn a_try_that_was_killed_does_not_refuse_the_next_one() {
     std::fs::write(left.join(format!("{repair}.partial.lock")), "").expect("lock");
     let record = world.keep(Blocker::PushCheck);
     assert_eq!(world.store().bundle(&record).parent(), Some(left.as_path()));
-    let scratch =
-        |entry: &std::fs::DirEntry| entry.file_name().to_string_lossy().starts_with(SCRATCH);
+    let scratch = |entry: &std::fs::DirEntry| {
+        entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(KEEP_SCRATCH)
+    };
     let entries = std::fs::read_dir(world.store().root()).expect("store");
     assert_eq!(entries.flatten().filter(scratch).count(), 0);
 }
@@ -617,14 +656,7 @@ fn keep_announces_under_the_lock_and_replaces_what_the_commit_contains() {
     commit(&world.lane(), "fix");
     world.keep(Blocker::NeedsHost);
     let next = world.next_lane();
-    let resumed = resume_command(
-        PR,
-        Some(REPO.to_owned()),
-        &next,
-        &world.state(),
-        &mut Vec::new(),
-    );
-    resumed.expect("resumed");
+    world.resume(&next, &mut Vec::new());
     let more = commit(&next, "more");
     let store = world.store();
     let posted = RefCell::new(0);
@@ -1383,6 +1415,17 @@ fn one_pass_runs_at_a_time_and_clears_what_a_killed_one_left() {
     assert!(pass().contains("skipped=busy"));
     assert!(left.exists(), "it may be the running pass's own");
     drop(held);
+    // A `keep` works without the lock, so only one that is over for certain is cleared.
+    let keeping = world.store().root().join(".keep-running");
+    let killed = world.store().root().join(".keep-killed");
+    for path in [&keeping, &killed] {
+        std::fs::create_dir(path).expect("scratch");
+    }
+    let old = std::time::SystemTime::now() - KEEP_SCRATCH_AGE - Duration::from_mins(1);
+    let killed_dir = std::fs::File::open(&killed).expect("open");
+    killed_dir.set_modified(old).expect("age");
     assert_eq!(pass(), "");
     assert!(!left.exists());
+    assert!(keeping.exists());
+    assert!(!killed.exists());
 }

@@ -48,6 +48,8 @@ const CLOSED_DAYS: i64 = 30;
 const QUOTED_GATE_CHARS: usize = 200;
 /// Names a scratch directory in the store, so that a later pass can remove it.
 pub(crate) const SCRATCH: &str = ".push-";
+/// The same for one `keep`, which may run beside a retry pass: only an old one is removed.
+pub(crate) const KEEP_SCRATCH: &str = ".keep-";
 const READ_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// What stopped the lane from pushing.
@@ -369,10 +371,9 @@ pub(crate) fn keep(
     if let Some(parent) = bundle.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     }
-    // A directory of its own: a killed git leaves `<name>.lock`, which refused every later
-    // try. `claim retry` removes what is left under this prefix.
+    // A directory of its own: a killed git leaves `<name>.lock`, which refused every later try.
     let scratch = tempfile::Builder::new()
-        .prefix(SCRATCH)
+        .prefix(KEEP_SCRATCH)
         .tempdir_in(store.root())
         .map_err(|error| format!("{}: {error}", store.root().display()))?;
     let partial = scratch.path().join("repair.bundle");

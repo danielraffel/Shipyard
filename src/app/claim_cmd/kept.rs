@@ -13,13 +13,15 @@ use super::super::CliFailure;
 use super::{WRITE_TIMEOUT, fleet_gh, git_here, git_ok, repo_or_origin, run_tool};
 use crate::claim_fence::{FenceIo, Read, Write as Post};
 use crate::kept_repair::{
-    Blocker, Git, KeepRequest, OWNER, Outcome, Record, SCRATCH, Store, finish, finish_current,
-    keep_and_announce, over, read_pull, retry, sha256,
+    Blocker, Git, KEEP_SCRATCH, KeepRequest, OWNER, Outcome, Record, SCRATCH, Store, finish,
+    finish_current, keep_and_announce, over, read_pull, retry, sha256,
 };
 use crate::process::run_output_with_input_until;
 
 /// One git transfer may not hang longer than this.
 const GIT_TIMEOUT: Duration = Duration::from_mins(10);
+/// Longer than every git step of one `keep` together.
+const KEEP_SCRATCH_AGE: Duration = Duration::from_hours(2);
 /// How often `keep` tries a busy lock again, a second each time.
 const LOCK_TRIES: u32 = 60;
 /// Tracked hooks a push from a bare repository would not run.
@@ -70,8 +72,9 @@ impl Git for RealGit<'_> {
             git_here(&live)
                 .args(["fetch", "--quiet", "--no-tags", "--filter=blob:none"])
                 .arg((self.remote)(&record.repo))
-                .arg("HEAD:refs/kept/main"),
-            "git fetch the default branch",
+                .arg("HEAD:refs/kept/main")
+                .arg(format!("refs/pull/{}/head:refs/kept/pull", record.pr)),
+            "git fetch the default branch and the pull request",
         );
         let live_objects = live.join("objects").to_string_lossy().into_owned();
         let whole = beside(&scratch.join("whole.git"), &[&objects, &live_objects])?;
@@ -80,8 +83,12 @@ impl Git for RealGit<'_> {
             &["update-ref", "--no-deref", "HEAD", &record.commit],
             "git update-ref",
         )?;
-        let mut range = vec!["HEAD".to_owned(), format!("^{}", record.base_head)];
-        // Without an answer only a repair that merged nothing the clone lacks can be kept.
+        let mut range = vec!["HEAD".to_owned()];
+        // Without an answer only a repair that merged nothing the clone lacks can be kept. A
+        // head that the author replaced goes into the bundle: GitHub may drop it.
+        if fetched.is_err() || is_ancestor(&live, &record.base_head, "refs/kept/pull")? {
+            range.push(format!("^{}", record.base_head));
+        }
         if fetched.is_ok() {
             range.push(format!(
                 "^{}",
@@ -96,7 +103,7 @@ impl Git for RealGit<'_> {
         )
         .map_err(|error| match &fetched {
             Ok(_) => error,
-            Err(why) => format!("{error} (the default branch could not be read: {why})"),
+            Err(why) => format!("{error} (GitHub could not be read: {why})"),
         })?;
         let needed = git(
             &[&["rev-list", "--objects"], &range[..]].concat(),
@@ -162,7 +169,7 @@ impl Git for RealGit<'_> {
                 record.base_head
             ));
         }
-        fetch_prerequisites(dir, bundle)?;
+        fetch_prerequisites(dir, bundle, "origin")?;
         git(
             &[
                 "fetch",
@@ -271,9 +278,9 @@ fn objects_in(dir: &Path, bundle: &Path) -> Result<BTreeSet<String>, String> {
         .collect())
 }
 
-/// Fetch from `origin` the commits that the bundle builds on and `dir` lacks. No filter: a
-/// partial clone uses its own, and a full one must stay full.
-fn fetch_prerequisites(dir: &Path, bundle: &Path) -> Result<(), String> {
+/// Fetch from `remote` the commits that the bundle builds on and `dir` lacks. No filter: a
+/// full clone must stay full.
+fn fetch_prerequisites(dir: &Path, bundle: &Path, remote: &str) -> Result<(), String> {
     let bytes = std::fs::read(bundle).map_err(|error| format!("{}: {error}", bundle.display()))?;
     // The header is text and ends at the first empty line; `-<commit> <subject>` is one of these.
     for line in bytes.split(|byte| *byte == b'\n') {
@@ -298,7 +305,7 @@ fn fetch_prerequisites(dir: &Path, bundle: &Path) -> Result<(), String> {
             .is_ok_and(|output| output.status.success());
         if !has {
             git_until(
-                git_here(dir).args(["fetch", "--quiet", "--no-tags", "origin", &commit]),
+                git_here(dir).args(["fetch", "--quiet", "--no-tags", remote, &commit]),
                 "git fetch what the kept commit builds on",
             )?;
         }
@@ -327,7 +334,7 @@ fn is_ancestor(dir: &Path, base: &str, commit: &str) -> Result<bool, String> {
     }
 }
 
-fn github_remote(repo: &str) -> String {
+pub(super) fn github_remote(repo: &str) -> String {
     format!("git@github.com:{repo}.git")
 }
 
@@ -490,6 +497,7 @@ pub(super) fn resume_command<W: Write>(
     repo: Option<String>,
     cwd: &Path,
     state_dir: &Path,
+    remote: &dyn Fn(&str) -> String,
     stdout: &mut W,
 ) -> Result<ExitCode, CliFailure> {
     let repo = repo_or_origin(cwd, repo)?;
@@ -502,7 +510,8 @@ pub(super) fn resume_command<W: Write>(
     let bundle = store.bundle(&record);
     let refused = |error: String| failed(format!("claim resume: {error}"));
     check_bundle(&record, &bundle).map_err(refused)?;
-    fetch_prerequisites(cwd, &bundle).map_err(refused)?;
+    // From the repository of the pull request: `origin` may be a fork that lags behind it.
+    fetch_prerequisites(cwd, &bundle, &remote(&record.repo)).map_err(refused)?;
     git_until(
         git_here(cwd)
             .args(["fetch", "--quiet", "--no-tags"])
@@ -547,7 +556,12 @@ pub(super) fn retry_command<W: Write>(
     };
     // What a killed pass left behind.
     for entry in std::fs::read_dir(store.root()).map_err(failed)?.flatten() {
-        if entry.file_name().to_string_lossy().starts_with(SCRATCH) {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let old = || {
+            let changed = entry.metadata().and_then(|data| data.modified()).ok();
+            changed.and_then(|at| at.elapsed().ok()) > Some(KEEP_SCRATCH_AGE)
+        };
+        if name.starts_with(SCRATCH) || (name.starts_with(KEEP_SCRATCH) && old()) {
             let _ = std::fs::remove_dir_all(entry.path());
         }
     }

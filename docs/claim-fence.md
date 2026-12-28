@@ -420,8 +420,9 @@ synced to disk, and only then comments on the pull request. A failed comment
 does not lose the commit. It refuses a commit that does not descend from
 `--base-head`, and keeps nothing when `HEAD` is that head.
 
-The bundle leaves out what GitHub's default branch has at that moment.
-`resume` and `retry` fetch those commits from `origin`. `keep` then reads the
+The bundle leaves out what GitHub's default branch has at that moment, and the
+head the repair started from while the pull request still has it.
+`resume` and `retry` fetch those commits from that repository. `keep` then reads the
 bundle back. It refuses the commit, without a record or a comment, when the
 bundle lacks something that neither branch on GitHub has.
 
