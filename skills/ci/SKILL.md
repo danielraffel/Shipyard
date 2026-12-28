@@ -1140,7 +1140,7 @@ such run failed with "Version files are owned by version-at-land" while the
 pull request's own run passed (#795, #799). A skill update on main hides a
 missing one the same way. Every run diffs from
 `git merge-base origin/<base> HEAD` (`scripts/resolve_diff_base.py`), and so
-does `shipyard pr` when it runs both gates before it pushes. Before
+does `shipyard pr` when it runs both gates before it pushes, provided they use the same base ref. Before
 calling such a failure the pull request's, diff the branch from its merge base.
 
 ## A file existing is not the file written
