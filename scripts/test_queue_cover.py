@@ -84,11 +84,20 @@ class Cover(unittest.TestCase):
         self.released(queue(qc.HELD, qc.RUNNING, p1={"red": True}), "own check failed")
 
     def test_anything_unexpected_releases(self):
-        for change in ({"proof": "skipped"}, {"base": "main"}, {"head": sha(1)}, {"attempt": "1"}):
-            self.released(queue(qc.HELD, qc.RUNNING, p2=change), "malformed queue")
-        for change in ({"head": None}, {"proof": []}):
-            self.released(queue(qc.HELD, qc.RUNNING, p2=change), "unreadable: TypeError")
-        self.released(queue(qc.HELD, qc.RUNNING, p1={"admitted": "2026-01-05"}), "unreadable: TypeError")
+        malformed = {"pr": (None, 0, "2", True), "head": (None, "main", sha(2) + "\n"), "base": (None, "main"),
+                     "proof": (None, "skipped", []), "red": (None, 0, "", [], 1, "false"), "attempt": (None, 0, "1", True),
+                     "admitted": (0, "", "2026-01-05", NOW.replace(tzinfo=None))}
+        self.assertEqual(set(malformed), {f.name for f in dataclasses.fields(qc.Entry)})
+        for name, values in malformed.items():
+            for value in values:
+                for place in ("p1", "p2", "p3"):  # the entry, its cover, and one behind the cover
+                    entries = queue(qc.HELD, qc.RUNNING, qc.QUEUED, **{place: {name: value}})
+                    got = qc.decide(entries, sha(1), NOW, LIMIT)
+                    self.assertEqual(got, qc.release("malformed queue"), (name, value, place))
+        for twice in ({"pr": 1}, {"head": sha(1)}):
+            self.released(queue(qc.HELD, qc.RUNNING, p2=twice), "malformed queue")
+        self.assertTrue(ask(queue(qc.HELD, qc.RUNNING, p2={"admitted": None})).hold, "only its own admission counts")
+        self.released(queue(qc.HELD, qc.RUNNING), "unreadable: TypeError", now=None)
         self.assertFalse(qc.decide(None, sha(1), NOW, LIMIT).hold)
 
 

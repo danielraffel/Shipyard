@@ -47,6 +47,13 @@ class Decision:
     cover: int | None = None  # the pull request whose proof is waited for
 
 
+def well_formed(e):
+    """Every field, also of the entries behind: a field that reads as "no trouble" by accident must not keep a hold."""
+    return (type(e.pr) is int and e.pr > 0 and all(type(x) is str and SHA.fullmatch(x) for x in (e.head, e.base))
+            and type(e.proof) is str and e.proof in PROOFS and type(e.attempt) is int and e.attempt > 0 and type(e.red) is bool
+            and (e.admitted is None or isinstance(e.admitted, dt.datetime) and e.admitted.tzinfo is not None))
+
+
 def release(reason):
     return Decision(False, reason)
 
@@ -61,9 +68,7 @@ def decide(queue, head, now, limit):
 
 
 def _decide(queue, head, now, limit):
-    if not all(SHA.fullmatch(e.head) and SHA.fullmatch(e.base) and e.proof in PROOFS and type(e.attempt) is int for e in queue):
-        return release("malformed queue")
-    if len({e.head for e in queue}) != len(queue):
+    if not all(map(well_formed, queue)) or any(len({pick(e) for e in queue}) != len(queue) for pick in (lambda e: e.head, lambda e: e.pr)):
         return release("malformed queue")
     place = next((i for i, e in enumerate(queue) if e.head == head), None)
     if place is None:
