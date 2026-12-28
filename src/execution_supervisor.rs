@@ -26,7 +26,7 @@ use crate::identity::RuntimeMode;
 use crate::job::{
     CancellationCause, CancellationProof, DEFAULT_RUNNING_JOB_STALE_SECONDS, Job, JobStatus,
 };
-use crate::queue::{Queue, QueueDeferredRequeue, QueueError, QueuePendingCancellation};
+use crate::queue::{DrainLock, Queue, QueueDeferredRequeue, QueueError, QueuePendingCancellation};
 use crate::queue_request::{
     QueueOutcomeStore, QueueRequestError, QueueRequestStore, QueuedExecutionEnvelope,
     QueuedExecutionKind, QueuedExecutionOutcome, QueuedExecutionOwner, QueuedExecutionRequest,
@@ -47,6 +47,8 @@ use crate::worker_process_custody::{
 pub(crate) const MERGED_OBSERVATION_TICK_BUDGET: StdDuration = StdDuration::from_secs(10);
 const RUNNING_OBSERVATION_RESERVE: StdDuration = StdDuration::from_secs(2);
 const MAX_WORKERS: usize = 1;
+/// A live foreground job reports every 15 seconds.
+const FOREGROUND_SILENT_HOURS: i64 = 1;
 const MAX_METADATA_CONTROLLERS: usize = 4;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1063,6 +1065,38 @@ impl ExecutionSupervisor {
         Ok(())
     }
 
+    /// End foreground jobs whose process is gone. One of them would hold the only worker slot
+    /// for ever, and every waiting job behind it.
+    ///
+    /// The process of a foreground job keeps the drain lock while the job runs. So whoever has
+    /// the lock knows that no such process is left; the next foreground drain relies on the same.
+    fn end_dead_foreground_jobs(
+        &self,
+        queue: &mut Queue,
+        lock: &DrainLock,
+        request_store: &QueueRequestStore,
+    ) -> Result<(), SupervisorError> {
+        let (now, silent) = (Utc::now(), Duration::hours(FOREGROUND_SILENT_HOURS));
+        let dead: Vec<String> = queue
+            .get_running()?
+            .into_iter()
+            .filter(|job| job.is_stale_running(now, silent))
+            .filter(|job| {
+                matches!(request_store.load(&job.id), Ok(Some(envelope))
+                    if envelope.job_id == job.id && envelope.is_foreground_owned())
+            })
+            .map(|job| job.id)
+            .collect();
+        if dead.is_empty() {
+            return Ok(());
+        }
+        for job in queue.recover_selected_running_jobs_for_drain(lock, &dead)? {
+            persist_terminal_outcome(&job, &self.state_dir)
+                .map_err(|error| SupervisorError::Outcome(error.to_string()))?;
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_lines)] // One scan owns cancellation, resource, and controller capacity decisions.
     fn admit_pending(&mut self) -> Result<(), SupervisorError> {
         let mut queue = Queue::new(&self.state_dir)?;
@@ -1074,6 +1108,7 @@ impl ExecutionSupervisor {
             return Ok(());
         };
         let request_store = QueueRequestStore::new(&self.state_dir)?;
+        self.end_dead_foreground_jobs(&mut queue, &lock, &request_store)?;
         let running = queue.get_running()?;
         let running_resources = running_resource_claims(&running, &request_store)?;
         let mut occupied = running_resources.claims;
@@ -3637,43 +3672,47 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn no_waiting_job_starts_while_a_running_one_holds_the_slot() {
+    fn a_foreground_job_holds_the_slot_until_its_process_is_gone() {
         let temp = tempfile::tempdir().expect("tempdir");
         let state = temp.path().join("state");
         let mut supervisor = waiting_ships(temp.path(), 2);
-        // A foreground job whose process is long gone.
         let old = queued_ship_job_on(&state, "old", "gone", "old");
         let store = QueueRequestStore::new(&state).expect("store");
         let mut request = store.load("old").expect("load").expect("request");
         request.execution_owner = QueuedExecutionOwner::Foreground;
         store.save(&request).expect("save");
-        let mut running = old.start().expect("start");
-        running.started_at = Some(Utc::now() - Duration::days(40));
-        Queue::new(&state)
-            .expect("queue")
-            .update(&running)
-            .expect("running");
+        let silent_for = |minutes: i64, cancelled: bool| {
+            let mut running = old.start().expect("start");
+            running.started_at = Some(Utc::now() - Duration::minutes(minutes));
+            running.cancel_requested_at = cancelled.then(Utc::now);
+            let mut queue = Queue::new(&state).expect("queue");
+            queue.update(&running).expect("running");
+        };
         let started = || {
             ["ship0", "ship1"].iter().any(|id| {
                 let job = job_named(temp.path(), id);
                 job.status != JobStatus::Pending || job.scheduler_defer_until.is_some()
             })
         };
-        for _ in 0..5 {
-            supervisor.tick().expect("tick");
-            supervisor.daemon_looks.age(StdDuration::from_mins(10));
-        }
-        assert!(!started());
+        let mut round = || {
+            supervisor.observe_merged_ship_jobs().expect("look");
+            supervisor.admit_pending().expect("admit");
+            supervisor.observe_merged_ship_jobs().expect("look");
+            supervisor.admit_pending().expect("admit");
+        };
+        silent_for(50, false);
+        round();
+        assert!(!started(), "it may still be alive");
         assert_eq!(job_named(temp.path(), "old").status, JobStatus::Running);
-        // Without the old job the first one is tried, so the test can see a start.
-        Queue::new(&state)
-            .expect("queue")
-            .update(&running.complete().expect("complete"))
-            .expect("completed");
-        supervisor.observe_merged_ship_jobs().expect("look");
-        supervisor.admit_pending().expect("admit");
-        supervisor.observe_merged_ship_jobs().expect("look");
-        supervisor.admit_pending().expect("admit");
+        silent_for(60 * 24 * 40, true);
+        let live = Queue::new(&state).expect("queue").acquire_drain_lock();
+        round();
+        assert!(!started(), "a foreground process has the drain lock");
+        assert_eq!(job_named(temp.path(), "old").status, JobStatus::Running);
+        drop(live);
+        round();
+        assert_eq!(job_named(temp.path(), "old").status, JobStatus::Completed);
+        assert!(!job_named(temp.path(), "old").passed());
         assert!(started());
     }
 
