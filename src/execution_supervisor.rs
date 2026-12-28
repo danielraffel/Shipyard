@@ -421,9 +421,7 @@ impl ExecutionSupervisor {
         let mut queue = Queue::new(&self.state_dir)?;
         let (mut jobs_by_cwd, mut foreground_jobs_by_cwd, collection_complete) =
             Self::collect_merged_ship_jobs(&mut queue, &request_store, deadline)?;
-        if collection_complete {
-            self.forget_checkouts_except(&jobs_by_cwd, &foreground_jobs_by_cwd);
-        }
+        self.forget_checkouts_except(&jobs_by_cwd, &foreground_jobs_by_cwd, collection_complete);
         if jobs_by_cwd.is_empty() && foreground_jobs_by_cwd.is_empty() {
             return Ok(());
         }
@@ -508,7 +506,8 @@ impl ExecutionSupervisor {
                 deadline,
             ));
             let now = Instant::now();
-            self.daemon_looks.looked(&cwd, jobs, now, now >= deadline);
+            self.daemon_looks
+                .looked(&cwd, jobs, now, cut_short(now, deadline));
         }
         let (foreground_pending, foreground_running) = self.observe_foreground_merged_ship_jobs(
             foreground_jobs_by_cwd,
@@ -520,19 +519,24 @@ impl ExecutionSupervisor {
         self.apply_merge_cancellations(pending, running)
     }
 
-    /// Drop what was remembered about checkouts that have no job any more.
+    /// Drop what was remembered about checkouts that have no job any more. When the time ran out
+    /// before every job was read, drop the looks at least: an old look at a checkout that was not
+    /// reached would keep its job from starting for as long as the reading stays slow.
     fn forget_checkouts_except(
         &mut self,
         daemon: &MergedShipJobsByCwd,
         foreground: &ForegroundMergedShipJobsByCwd,
+        complete: bool,
     ) {
-        self.merge_observers
-            .retain(|cwd, _| daemon.contains_key(cwd));
-        self.foreground_observers
-            .retain(|cwd, _| foreground.contains_key(cwd));
         self.daemon_looks.retain(|cwd| daemon.contains_key(cwd));
         self.foreground_looks
             .retain(|cwd| foreground.contains_key(cwd));
+        if complete {
+            self.merge_observers
+                .retain(|cwd, _| daemon.contains_key(cwd));
+            self.foreground_observers
+                .retain(|cwd, _| foreground.contains_key(cwd));
+        }
     }
 
     fn observe_foreground_merged_ship_jobs(
@@ -544,23 +548,28 @@ impl ExecutionSupervisor {
         Vec<AlreadyMergedCancellation>,
         Vec<AlreadyMergedCancellation>,
     ) {
-        let looks: Vec<_> = foreground_jobs_by_cwd
-            .iter()
-            .map(|(cwd, jobs)| (cwd.clone(), looked_for(jobs)))
-            .collect();
-        let observed = self.observe_foreground_with(
-            foreground_jobs_by_cwd,
-            request_store,
-            deadline,
-            |provenance, cwd| provenance.validate(cwd).is_ok(),
-            None,
-        );
-        let now = Instant::now();
-        for (cwd, jobs) in looks {
+        let mut pending = Vec::new();
+        let mut running = Vec::new();
+        for (cwd, jobs) in foreground_jobs_by_cwd {
+            // Only a checkout that was reached counts as looked at.
+            if Instant::now() >= deadline {
+                break;
+            }
+            let look = looked_for(&jobs);
+            let observed = self.observe_foreground_with(
+                ForegroundMergedShipJobsByCwd::from([(cwd.clone(), jobs)]),
+                request_store,
+                deadline,
+                |provenance, cwd| provenance.validate(cwd).is_ok(),
+                None,
+            );
+            pending.extend(observed.0);
+            running.extend(observed.1);
+            let now = Instant::now();
             self.foreground_looks
-                .looked(&cwd, jobs, now, now >= deadline);
+                .looked(&cwd, look, now, cut_short(now, deadline));
         }
-        observed
+        (pending, running)
     }
 
     /// Observe foreground cancel-requested ships with a per-cwd observer that
@@ -1731,6 +1740,12 @@ fn looked_for(entries: &[(Job, crate::queue_request::ExecutionProvenance)]) -> J
         (job.id.clone(), running, job.cancel_requested_at.is_some())
     };
     entries.iter().map(|(job, _)| key(job)).collect()
+}
+
+/// Whether a look that ended `now` may have left out a question to the provider: waiting jobs
+/// are asked about only until the time that is kept for running ones begins.
+fn cut_short(now: Instant, deadline: Instant) -> bool {
+    now + RUNNING_OBSERVATION_RESERVE >= deadline
 }
 
 fn requires_merged_ship_observation(job: &Job) -> bool {
@@ -3503,6 +3518,27 @@ mod tests {
         assert!((1..=15).contains(&looks), "{looks} looks in two hours");
     }
 
+    #[test]
+    fn a_cancelled_job_that_was_not_reached_does_not_count_as_looked_at() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let jobs = running_foreground_cancelled_ship(temp.path(), "fg", "exact-head");
+        let (cwd, entries) = jobs.first_key_value().expect("one checkout");
+        let (cwd, look) = (cwd.clone(), looked_for(entries));
+        let mut supervisor = ExecutionSupervisor::new(
+            PathBuf::from("/does/not/exist"),
+            RuntimeMode::Isolated,
+            temp.path().into(),
+            temp.path().into(),
+        );
+        let store = QueueRequestStore::new(temp.path()).expect("store");
+        for (seconds, due) in [(0, true), (10, false)] {
+            let deadline = Instant::now() + StdDuration::from_secs(seconds);
+            supervisor.observe_foreground_merged_ship_jobs(jobs.clone(), &store, deadline);
+            let now = Instant::now();
+            assert_eq!(supervisor.foreground_looks.due(&cwd, &look, now), due);
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_job_that_waited_long_is_looked_at_again_before_it_starts() {
@@ -3525,6 +3561,14 @@ mod tests {
         };
         supervisor.admit_pending().expect("admit");
         assert!(!deferred(), "not started on an old look");
+        // The reading of the queue ran out of time before it came to this job.
+        let none = (BTreeMap::new(), BTreeMap::new());
+        supervisor.forget_checkouts_except(&none.0, &none.1, false);
+        assert_eq!(
+            supervisor.daemon_looks.len(),
+            0,
+            "an old look holds no job back"
+        );
         supervisor.observe_merged_ship_jobs().expect("look again");
         supervisor.admit_pending().expect("admit");
         assert!(
