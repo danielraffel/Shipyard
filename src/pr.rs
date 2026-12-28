@@ -413,6 +413,12 @@ fn excluded_size_path_with_policy(
     path: &str,
     policy: &PrSizePolicy,
 ) -> bool {
+    excluded_by_name(path, policy)
+        || is_generated_file(cwd, base_ref, head, &path.replace('\\', "/"))
+}
+
+/// Whether the size count leaves `path` out for its name alone.
+pub(crate) fn excluded_by_name(path: &str, policy: &PrSizePolicy) -> bool {
     let normalized = path.replace('\\', "/");
     let lower = normalized.to_ascii_lowercase();
     policy
@@ -437,7 +443,6 @@ fn excluded_size_path_with_policy(
         || lower.split('/').any(|part| {
             part == "generated" || part.ends_with(".generated") || part.contains(".generated.")
         })
-        || is_generated_file(cwd, base_ref, head, &normalized)
         || matches!(
             lower.rsplit('/').next().unwrap_or(""),
             "version" | "version.txt" | "version.json"

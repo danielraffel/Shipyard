@@ -334,22 +334,24 @@ eligibility and the reviewer's exact-head proof checks.
 
 ## `shipyard pr` suggests folding same-session siblings
 
-Before the skill-sync and version gates, `shipyard pr` reads the current agent
-session (`WHENCE_SESSION_ID`, else `CLAUDE_CODE_SESSION_ID`, `CODEX_SESSION_ID`,
-`CODEX_ROLLOUT_ID` — the variables `whence` stamps from) and lists open pull
-requests whose `whence` block carries the same `prov.session`, opened in the
-last 6 h, that share a directory family (first two path components, minus
-gate-forced paths in `pr.fold.noise_paths`) with this branch. It is advisory
-and reports when it cannot start or complete the scan. Each separate PR
-pays its own PR-head and merge-group gate run; over one measured week, 85 of
-177 session-stamped Pulp PRs had such a sibling open.
+Before the skill-sync and version gates, `shipyard pr` names at most one open
+pull request that this branch could join, in one line of advice. It must come
+from the same agent session (its `whence` stamp or its owner marker), be opened
+in the last 6 h, share a directory family (first two path components, minus
+gate-forced paths in `pr.fold.noise_paths`) and fit with this branch into the
+refusal limit of the size policy. A draft, or an approved, queued, armed or held pull request is never
+named, nor one with a fact that was not read. A branch opened without a session
+in its environment gets no advice. The state directory's `fold-advice.jsonl`
+counts each advice and each later `--fold` of it. It is advisory and reports
+when it cannot start or complete the scan. Each separate PR pays its own
+PR-head and merge-group gate run.
 
 `shipyard pr --fold <branch>` (repeatable) acts on the suggestion: before any
 gate, it cherry-picks each branch's own commits over `origin/<base>` onto the
 current branch, skipping merges, `chore: bump versions` commits (this PR
 computes its own bump) and patches already present. It needs a clean tracked
 tree and is all-or-nothing: a conflict aborts and resets the branch to its
-starting commit. Close the folded PRs once the combined one merges. Do not fold
+starting commit. Make the folded PRs drafts, and close them once the combined one merges. Do not fold
 an urgent fix, an unfinished branch, or one that may need reverting alone.
 
 ## `shipyard pr` titles and describes the whole branch
