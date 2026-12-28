@@ -36,8 +36,8 @@ class Entry:
     base: str  # the commit the group is built on
     proof: str  # one of PROOFS
     admitted: dt.datetime | None = None  # added_to_merge_queue in UTC, which a rebuild does not move
-    attempt: int = 1  # of the run that holds the proof
-    red: bool = False  # another required check failed on the group
+    attempt: int | None = None  # of the run that holds the proof
+    red: bool | None = None  # another required check failed on the group
 
 
 @dataclasses.dataclass(frozen=True)
@@ -47,11 +47,12 @@ class Decision:
     cover: int | None = None  # the pull request whose proof is waited for
 
 
-def well_formed(e):
+def well_formed(e, now):
     """Every field, also of the entries behind: a field that reads as "no trouble" by accident must not keep a hold."""
     return (type(e.pr) is int and e.pr > 0 and all(type(x) is str and SHA.fullmatch(x) for x in (e.head, e.base))
             and type(e.proof) is str and e.proof in PROOFS and type(e.attempt) is int and e.attempt > 0 and type(e.red) is bool
-            and (e.admitted is None or type(e.admitted) is dt.datetime and e.admitted.tzinfo is dt.timezone.utc))
+            and (e.admitted is None or (type(e.admitted) is dt.datetime and e.admitted.tzinfo is dt.timezone.utc
+                                       and e.admitted <= now)))
 
 
 def release(reason):
@@ -68,7 +69,7 @@ def decide(queue, head, now, limit):
 
 
 def _decide(queue, head, now, limit):
-    if not all(map(well_formed, queue)) or any(len({pick(e) for e in queue}) != len(queue) for pick in (lambda e: e.head, lambda e: e.pr)):
+    if not all(well_formed(e, now) for e in queue) or any(len({pick(e) for e in queue}) != len(queue) for pick in (lambda e: e.head, lambda e: e.pr)):
         return release("malformed queue")
     place = next((i for i, e in enumerate(queue) if e.head == head), None)
     if place is None:
@@ -80,6 +81,8 @@ def _decide(queue, head, now, limit):
         return release("time limit")
     if own.red:
         return release("own check failed")
+    if any(entry.base != previous.head for previous, entry in zip(queue, queue[1:])):
+        return release("chain broken")  # the queue is being rebuilt
     behind, below = [], head
     for entry in queue[place + 1:]:
         if entry.base != below:

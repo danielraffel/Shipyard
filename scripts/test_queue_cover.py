@@ -23,7 +23,8 @@ def sha(n):
 
 def queue(*proofs, **changes):
     """#1, #2, ... from the front, each built on the one ahead and admitted ten minutes ago. `p2={...}` changes #2."""
-    entries = [qc.Entry(n, sha(n), sha(n - 1), proof, NOW - dt.timedelta(minutes=10)) for n, proof in enumerate(proofs, 1)]
+    entries = [qc.Entry(n, sha(n), sha(n - 1), proof, NOW - dt.timedelta(minutes=10), attempt=1, red=False)
+               for n, proof in enumerate(proofs, 1)]
     return [dataclasses.replace(e, **changes.get(f"p{e.pr}", {})) for e in entries]
 
 
@@ -76,6 +77,21 @@ class Cover(unittest.TestCase):
         self.released(queue(qc.HELD, qc.RUNNING), "not in the queue", pr=9)
         self.released(queue(qc.HELD, qc.RUNNING, p2={"base": sha(8)}), "chain broken")
         self.released(queue(qc.HELD, qc.RUNNING, qc.RUNNING, p3={"base": sha(8)}), "chain broken")
+        self.released(queue(qc.HELD, qc.RUNNING, qc.RUNNING, p2={"base": sha(8)}), "chain broken", pr=2)
+
+    def test_omitted_attempt_or_required_check_state_releases(self):
+        target = [qc.Entry(1, sha(1), sha(0), qc.HELD, NOW - dt.timedelta(minutes=10)),
+                  qc.Entry(2, sha(2), sha(1), qc.RUNNING, NOW - dt.timedelta(minutes=10), attempt=1, red=False)]
+        self.assertEqual(ask(target), qc.release("malformed queue"))
+        behind = [qc.Entry(1, sha(1), sha(0), qc.HELD, NOW - dt.timedelta(minutes=10), attempt=1, red=False),
+                  qc.Entry(2, sha(2), sha(1), qc.RUNNING, NOW - dt.timedelta(minutes=10))]
+        self.assertEqual(ask(behind), qc.release("malformed queue"))
+
+    def test_future_admission_releases_for_the_target_and_entries_behind(self):
+        for place in ("p1", "p2", "p3"):
+            entries = queue(qc.HELD, qc.RUNNING, qc.QUEUED,
+                            **{place: {"admitted": NOW + dt.timedelta(seconds=1)}})
+            self.assertEqual(ask(entries), qc.release("malformed queue"), place)
 
     def test_the_limit_counts_from_the_admission(self):
         entries = queue(qc.HELD, qc.RUNNING)
