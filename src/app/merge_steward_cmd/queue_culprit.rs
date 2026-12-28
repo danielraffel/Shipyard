@@ -12,7 +12,7 @@
 //! * the group directly behind it, which contains it, failed at the same step;
 //! * that step succeeded on every entry ahead, or on the branch commit beneath
 //!   the front entry. A green job that skipped the step shows nothing;
-//! * no read entry further back is green or got past the step;
+//! * no entry further back is green or got past the step, and each was read;
 //! * neither log shows a known environment failure, service outage or step
 //!   timeout, which can hit two groups in a row.
 //!
@@ -136,15 +136,16 @@ impl Search<'_> {
                 let results =
                     merge_group_stall::read_results(self.run_gh, self.repo, &base, self.required)
                         .ok()?;
-                self.got_past(&results, rule, &step)
+                self.got_past(&results, rule, &step) == Some(true)
             } else {
                 self.queue[..index]
                     .iter()
-                    .all(|ahead| self.got_past(ahead.results, rule, &step))
+                    .all(|ahead| self.got_past(ahead.results, rule, &step) == Some(true))
             };
+            // An unread job behind the pair could clear it.
             let green_behind = self.queue[index + 2..].iter().any(|behind| {
                 merge_group_stall::passed_context(behind.results, rule)
-                    || self.got_past(behind.results, rule, &step)
+                    || self.got_past(behind.results, rule, &step) != Some(false)
             });
             let own_failure = |job| {
                 crate::environment_requeue::live_failure_outside_change(
@@ -188,15 +189,24 @@ impl Search<'_> {
     }
 
     /// Whether the newest job of `rule`, finished or not, completed `step`.
-    fn got_past(&self, results: &[ContextResult], rule: &RequiredCheck, step: &Step) -> bool {
-        merge_group_stall::newest_result(results, rule)
-            .filter(|result| !result.status)
-            .and_then(|result| self.steps(result.id))
-            .is_some_and(|steps| {
-                steps
-                    .iter()
-                    .any(|(seen, conclusion)| seen == step && conclusion == "success")
-            })
+    /// `None` when that job could not be read.
+    fn got_past(
+        &self,
+        results: &[ContextResult],
+        rule: &RequiredCheck,
+        step: &Step,
+    ) -> Option<bool> {
+        let newest =
+            merge_group_stall::newest_result(results, rule).filter(|result| !result.status);
+        let Some(result) = newest else {
+            return Some(false);
+        };
+        let steps = self.steps(result.id)?;
+        Some(
+            steps
+                .iter()
+                .any(|(seen, conclusion)| seen == step && conclusion == "success"),
+        )
     }
 
     /// A job's steps in order, with an empty conclusion while one still runs.

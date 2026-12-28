@@ -353,6 +353,9 @@ fn a_queue_that_is_being_rebuilt_blames_nobody() {
 fn a_front_entry_is_blamed_only_when_the_branch_beneath_it_passed() {
     let mut queue = Queue::recorded().front(23);
     assert_eq!(queue.named(), [(23, 24)]);
+    queue.broken = Some("jobs/8000".to_owned());
+    assert_eq!(queue.named(), [], "unread");
+    queue.broken = None;
     for base in [
         json!([check(8002, "completed", Some("failure"))]),
         json!([]),
@@ -375,6 +378,20 @@ fn a_green_entry_further_back_clears_the_two_ahead_of_it() {
     let mut queue = Queue::recorded();
     queue.end(26, Some("success"), BROWSER, Some("skipped"));
     assert_eq!(queue.named(), [], "it lands all of them without the step");
+}
+
+/// Without that entry's answer the pair could be cleared, so nobody is named.
+#[test]
+fn an_unread_entry_further_back_blames_nobody() {
+    for broken in ["jobs/9005", "a5a5a5/check-runs"] {
+        let mut queue = Queue::recorded();
+        queue.end(25, None, BROWSER, Some("success"));
+        queue.broken = Some(broken.to_owned());
+        assert_eq!(queue.named(), [], "{broken}");
+    }
+    let mut queue = Queue::recorded();
+    queue.end(25, None, BROWSER, None);
+    assert_eq!(queue.named(), [(23, 24)], "#25 has not reached the step");
 }
 
 /// A green job can have skipped the step: it says nothing about it.
@@ -485,6 +502,60 @@ fn a_required_context_without_a_result_hides_no_other() {
         .iter()
         .map(|suspect| suspect.context.as_str());
     assert_eq!(contexts.collect::<Vec<_>>(), ["proof"]);
+}
+
+#[test]
+fn each_required_context_has_its_own_culprit() {
+    let queue = Queue::recorded();
+    let mut observation = queue.observation();
+    observation.required_checks.push(RequiredCheck {
+        context: "lint".to_owned(),
+        app_id: Some(15_368),
+    });
+    // `lint` passed on #21 and failed on every entry from #22 on.
+    let read = |argv: &[String]| {
+        let path = argv.last().expect("path");
+        if let Some((_, id)) = path.split_once("/actions/jobs/70") {
+            if id.ends_with("/logs") {
+                let stamp = "2026-12-27T15:01:00";
+                return Ok(format!(
+                    "{stamp}.1000000Z ##[group]Run ./lint\n{stamp}.1100000Z ##[endgroup]\n{stamp}.2000000Z unused variable\n{stamp}.3000000Z ##[error]Process completed with exit code 1.\n"
+                ));
+            }
+            let conclusion = if id == "21" { "success" } else { "failure" };
+            return Ok(json!({"steps": [{"name": "Lint", "conclusion": conclusion,
+                "started_at": "2026-12-27T15:01:00Z", "completed_at": "2026-12-27T15:02:00Z"}]})
+            .to_string());
+        }
+        let mut answer: Value = match serde_json::from_str(&queue.answer(argv)?) {
+            Ok(answer) => answer,
+            Err(_) => return queue.answer(argv),
+        };
+        let entry = queue
+            .entries
+            .iter()
+            .find(|entry| path.contains(entry["group_sha"].as_str().expect("sha")));
+        if let (Some(entry), true) = (entry, path.contains("/check-runs")) {
+            let pr = entry["pr"].as_u64().expect("pr");
+            let conclusion = if pr == 21 { "success" } else { "failure" };
+            let mut lint = check(7000 + pr, "completed", Some(conclusion));
+            lint["name"] = json!("lint");
+            answer["check_runs"]
+                .as_array_mut()
+                .expect("runs")
+                .push(lint);
+            answer["total_count"] = json!(2);
+        }
+        Ok(answer.to_string())
+    };
+    let mode = PoisonHold::DryRun;
+    let pass = merge_group_stall::observe(&read, &observation, mode, &BTreeMap::new(), now());
+    let named = pass
+        .possible_culprits
+        .iter()
+        .map(|suspect| (suspect.context.as_str(), suspect.pr, suspect.next_pr))
+        .collect::<Vec<_>>();
+    assert_eq!(named, [("proof", 23, 24), ("lint", 22, 23)]);
 }
 
 #[test]

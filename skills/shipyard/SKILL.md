@@ -7228,9 +7228,9 @@ not "Nothing to do", and the line reads `merge-group-failed ...`. In a
 `HEADGREEN` queue `queue_culprit::find` names a possible culprit, report only
 in every mode (`merge-group-suspect ...`, `StallPass::possible_culprits`): the
 entry built on it failed the same context at the same step, the step succeeded
-on every entry ahead (a skipped step does not count), no read entry further
-back is green, and neither log shows a known outage. Do not act on it: its
-module names the gaps to close first. Doomed and
+on every entry ahead (a skipped step does not count), no entry further back
+is green or got past it, neither log shows a known outage, and every answer
+was read. Do not act on it: its module names the gaps to close first. Doomed and
 stalled rows' next action names who removes the entry in this mode (the
 steward only under `on`) and never says to push while it is queued (GH006).
 A doomed reported failure reads `merge_group_failed:<context>` (loop state

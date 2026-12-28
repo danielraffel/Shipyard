@@ -1221,8 +1221,11 @@ pub(super) fn observe_until(
             }
         }
     }
-    (pass.possible_culprits, pass.culprit_error) =
-        possible_culprits(run_gh, observation, mode, &queued, &results, deadline);
+    // An unread group could clear the pair ahead of it.
+    if pass.unread.is_empty() {
+        (pass.possible_culprits, pass.culprit_error) =
+            possible_culprits(run_gh, observation, mode, &queued, &results, deadline);
+    }
     pass
 }
 
