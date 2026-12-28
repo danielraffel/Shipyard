@@ -114,8 +114,13 @@ mod tests {
     fn a_change_of_the_jobs_is_seen_at_once_and_a_running_one_every_30_seconds() {
         let (cwd, now) = (Path::new("/checkout"), Instant::now());
         let mut schedule = CheckoutSchedule::default();
-        schedule.looked(cwd, jobs("a", false, false), now, false);
+        for _ in 0..6 {
+            schedule.looked(cwd, jobs("a", false, false), now, false);
+        }
+        // The first one is a job added to a checkout that already has one.
+        let both = &jobs("a", false, false) | &jobs("b", false, false);
         for changed in [
+            both,
             jobs("b", false, false),
             jobs("a", true, false),
             jobs("a", false, true),

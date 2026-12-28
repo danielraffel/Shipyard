@@ -3399,7 +3399,12 @@ mod tests {
     fn waiting_ships(root: &Path, count: usize) -> ExecutionSupervisor {
         let global = root.join("global");
         fs::create_dir_all(&global).expect("global");
-        let config = crate::test_support::refusing_gh_config();
+        let gh = root.join("gh");
+        let config = if gh.exists() {
+            format!("[github.auth]\nambient_gh_binary = \"{}\"\n", gh.display())
+        } else {
+            crate::test_support::refusing_gh_config()
+        };
         fs::write(global.join("config.toml"), config).expect("config");
         let state = root.join("state");
         fs::create_dir_all(&state).expect("state");
@@ -3544,6 +3549,132 @@ mod tests {
             let now = Instant::now();
             assert_eq!(supervisor.foreground_looks.due(&cwd, &look, now), due);
         }
+    }
+
+    /// A native `gh` that answers with the file `merged`, and fails without it.
+    #[cfg(unix)]
+    fn gh_that_reads_a_file(root: &Path) {
+        let answer = root.join("merged");
+        let source = format!(
+            "fn main() {{ print!(\"{{}}\", std::fs::read_to_string({answer:?}).unwrap()); }}"
+        );
+        crate::test_support::compile_native_test_program(root, "gh", &source);
+    }
+
+    /// A waiting job at the longest wait: its checkout was read again and again.
+    #[cfg(unix)]
+    fn waits_longest(supervisor: &mut ExecutionSupervisor) {
+        for _ in 0..6 {
+            supervisor.observe_merged_ship_jobs().expect("look");
+            supervisor.daemon_looks.age(StdDuration::from_mins(10));
+        }
+        supervisor.observe_merged_ship_jobs().expect("look");
+    }
+
+    #[cfg(unix)]
+    fn job_named(root: &Path, id: &str) -> Job {
+        let job = Queue::new(root.join("state")).expect("queue").get(id);
+        job.expect("read").expect("job")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_merge_is_noticed_within_the_longest_wait() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        gh_that_reads_a_file(temp.path());
+        let mut supervisor = waiting_ships(temp.path(), 1);
+        waits_longest(&mut supervisor);
+        let job = job_named(temp.path(), "ship0");
+        assert_eq!(job.status, JobStatus::Pending);
+        let answer = format!("{{\"state\":\"MERGED\",\"headRefOid\":\"{}\"}}", job.sha);
+        fs::write(temp.path().join("merged"), answer).expect("merged");
+        // The observer reuses an answer for less than a minute.
+        supervisor.merge_observers.clear();
+        supervisor.daemon_looks.age(StdDuration::from_mins(9));
+        supervisor.observe_merged_ship_jobs().expect("too early");
+        assert_eq!(
+            job_named(temp.path(), "ship0").status,
+            JobStatus::Pending,
+            "this test needs the longest wait"
+        );
+        supervisor.daemon_looks.age(StdDuration::from_mins(1));
+        supervisor.observe_merged_ship_jobs().expect("look");
+        let job = job_named(temp.path(), "ship0");
+        assert_eq!(job.status, JobStatus::Cancelled);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_checkout_deleted_while_its_job_waits_holds_nothing_up() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        gh_that_reads_a_file(temp.path());
+        let mut supervisor = waiting_ships(temp.path(), 3);
+        waits_longest(&mut supervisor);
+        fs::remove_dir_all(temp.path().join("repo0")).expect("delete");
+        let merged = job_named(temp.path(), "ship2");
+        let answer = format!("{{\"state\":\"MERGED\",\"headRefOid\":\"{}\"}}", merged.sha);
+        fs::write(temp.path().join("merged"), answer).expect("merged");
+        supervisor.merge_observers.clear();
+        supervisor.daemon_looks.age(StdDuration::from_mins(10));
+        supervisor.observe_merged_ship_jobs().expect("look");
+        let status = |id: &str| job_named(temp.path(), id).status;
+        assert_eq!(
+            status("ship0"),
+            JobStatus::Pending,
+            "nothing proves a merge"
+        );
+        assert_eq!(status("ship2"), JobStatus::Cancelled, "the others go on");
+        // The missing checkout keeps its wait: it is not read on every tick.
+        let store = QueueRequestStore::new(temp.path().join("state")).expect("store");
+        let request = store.load("ship0").expect("load").expect("request");
+        let jobs = Jobs::from([("ship0".to_owned(), false, false)]);
+        assert!(
+            !supervisor
+                .daemon_looks
+                .due(&request.cwd, &jobs, Instant::now())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_waiting_job_starts_while_a_running_one_holds_the_slot() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let state = temp.path().join("state");
+        let mut supervisor = waiting_ships(temp.path(), 2);
+        // A foreground job whose process is long gone.
+        let old = queued_ship_job_on(&state, "old", "gone", "old");
+        let store = QueueRequestStore::new(&state).expect("store");
+        let mut request = store.load("old").expect("load").expect("request");
+        request.execution_owner = QueuedExecutionOwner::Foreground;
+        store.save(&request).expect("save");
+        let mut running = old.start().expect("start");
+        running.started_at = Some(Utc::now() - Duration::days(40));
+        Queue::new(&state)
+            .expect("queue")
+            .update(&running)
+            .expect("running");
+        let started = || {
+            ["ship0", "ship1"].iter().any(|id| {
+                let job = job_named(temp.path(), id);
+                job.status != JobStatus::Pending || job.scheduler_defer_until.is_some()
+            })
+        };
+        for _ in 0..5 {
+            supervisor.tick().expect("tick");
+            supervisor.daemon_looks.age(StdDuration::from_mins(10));
+        }
+        assert!(!started());
+        assert_eq!(job_named(temp.path(), "old").status, JobStatus::Running);
+        // Without the old job the first one is tried, so the test can see a start.
+        Queue::new(&state)
+            .expect("queue")
+            .update(&running.complete().expect("complete"))
+            .expect("completed");
+        supervisor.observe_merged_ship_jobs().expect("look");
+        supervisor.admit_pending().expect("admit");
+        supervisor.observe_merged_ship_jobs().expect("look");
+        supervisor.admit_pending().expect("admit");
+        assert!(started());
     }
 
     #[cfg(unix)]
