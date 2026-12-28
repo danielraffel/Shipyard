@@ -337,3 +337,26 @@ records: an attempt that created no proof job, because it failed at startup or h
 `partial` lists what was not read in full. A run with unread jobs counts as unread, and its Mac hours are missing. An
 unread run listing leaves all figures of its event out: `null` in the JSON and "not read" in the table. Either one
 leaves contradicted reuse out.
+
+## Queue report
+
+`tools/metrics/queue_report.py` says, for one repository and any UTC window, what the merge queue did with failed
+entries, and what landed or was admitted while a check was red. It is read-only and nothing calls it.
+
+```
+python3 -I tools/metrics/queue_report.py --repo acme/app --workflow build.yml --proof-job macos \
+  --since 2026-01-01T10:00Z --until 2026-01-02T10:00Z --json-out queue.json --md-out queue.md
+```
+
+| Figure | Definition |
+| --- | --- |
+| Failed entry | A merge-group commit for `--branch` on which a run of any workflow failed, in any attempt. |
+| Culprit | The lowest pull request in an unbroken chain of queue entries that failed at the same workflow, job and step. An entry that got past the step, at once or on a rerun, ends the chain. A cancelled entry belongs to it when another entry of the same revision failed that way. An entry that landed is not a culprit. Entries built up to 6 hours before the window are read, so that the start of the window does not move the culprit. |
+| Cause unknown | A failed entry with unread jobs or an unread pull request, one whose workflow failed without starting a job, or one above an entry that shows neither a pass nor the same failure. It names no culprit for that failure. |
+| Flagged | A check run on the culprit's own head was red when it entered the queue: at every admission, at some, or at none. Checks that finished later do not count. `--ignore-check` leaves a check out. An unread head is unknown, not unflagged. |
+| Landed with own proof red or unfinished | The entry's commit is on the branch, and when it merged its own proof job had failed, or was cancelled or still running. A later entry that contains it was green. Another queue check counts in the same way: only when it was red by then. |
+| Approval to merge | First approval marker for the merged head to the merge. The report reads the marker and does not check who signed it. Not read when a landed pull request could not be read. |
+
+`--branch` (default `main`) picks the queue. Commit statuses are not read, only check runs. `partial` lists everything
+that was not read in full. Those counts are incomplete, never zero, and a figure that needs an unread listing is
+`null` in the JSON and "not read" in the table.
