@@ -28,7 +28,7 @@ use crate::structured_hold::{
 };
 
 /// The pull request's live state the hold is placed on.
-const PR_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){id number state headRefOid isInMergeQueue mergeQueueEntry{state} autoMergeRequest{enabledAt} labels(first:100){nodes{name}} timelineItems(last:20,itemTypes:[REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{... on RemovedFromMergeQueueEvent{id createdAt reason}}}}}}";
+const PR_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){id number state headRefOid baseRefName isInMergeQueue mergeQueueEntry{state} autoMergeRequest{enabledAt} labels(first:100){nodes{name}} timelineItems(last:20,itemTypes:[REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{... on RemovedFromMergeQueueEvent{id createdAt reason}}}}}}";
 
 const DISARM_MUTATION: &str = "mutation($id:ID!){disablePullRequestAutoMerge(input:{pullRequestId:$id}){pullRequest{number}}}";
 
@@ -57,6 +57,8 @@ pub(super) struct PrState {
     pub open: bool,
     pub merged: bool,
     pub head: String,
+    /// The base branch, whose config the steward follows.
+    pub base: String,
     pub labelled: bool,
     pub armed: bool,
     pub queued: bool,
@@ -118,8 +120,8 @@ pub(super) trait HoldGitHub {
     fn post_comment(&self, target: &Target, body: &str) -> Result<(), String>;
     fn disarm(&self, target: &Target, id: &str) -> Result<(), String>;
     fn dequeue(&self, target: &Target, id: &str) -> Result<(), String>;
-    /// The repository's `[auto_merge] structured_holds`.
-    fn mode(&self, target: &Target) -> Result<Mode, String>;
+    /// `[auto_merge] structured_holds` on the pull request's base branch.
+    fn mode(&self, target: &Target, base: &str) -> Result<Mode, String>;
     /// Wait before the next read.
     fn pause(&self);
 }
@@ -306,7 +308,7 @@ pub(super) fn place(
         placer: placer.to_owned(),
     };
     let line = marker.render();
-    let notes = placing_notes(&github.mode(target), &marker.condition);
+    let notes = placing_notes(&github.mode(target, &state.base), &marker.condition);
     let mut report = Report {
         pr: target.label(),
         label: HOLD_LABEL,
@@ -430,9 +432,12 @@ impl HoldGitHub for LiveGitHub {
         super::merge_steward_cmd::check_dequeue_response(&raw, target.pr, None)
     }
 
-    fn mode(&self, target: &Target) -> Result<Mode, String> {
+    fn mode(&self, target: &Target, base: &str) -> Result<Mode, String> {
+        if base.is_empty() {
+            return Err("GitHub named no base branch".to_owned());
+        }
         let run = |args: &[String]| self.actions.run_gh(args).map_err(|error| error.to_string());
-        let config = crate::rollup::base_config_text(&run, &target.repo, "HEAD")?;
+        let config = crate::rollup::base_config_text(&run, &target.repo, base)?;
         let table = config
             .unwrap_or_default()
             .parse::<toml::Table>()
@@ -531,6 +536,7 @@ fn parse_state(raw: &str, number: u64) -> Result<PrState, String> {
             .and_then(Value::as_str)
             .ok_or("no head in the answer")?
             .to_owned(),
+        base: text(pull, "baseRefName"),
         labelled: pull
             .pointer("/labels/nodes")
             .and_then(Value::as_array)
@@ -628,6 +634,7 @@ mod tests {
             id: "PR_7".to_owned(),
             open,
             head: HEAD.to_owned(),
+            base: "release".to_owned(),
             labelled,
             ..PrState::default()
         }
@@ -700,7 +707,8 @@ mod tests {
             }
         }
 
-        fn mode(&self, _: &Target) -> Result<Mode, String> {
+        fn mode(&self, _: &Target, base: &str) -> Result<Mode, String> {
+            assert_eq!(base, "release");
             self.mode.clone()
         }
 
@@ -756,7 +764,7 @@ mod tests {
             (
                 Ok(Mode::Shadow),
                 "merged:o/r#5",
-                "NOTHING LIFTS IT BY ITSELF: this repository has structured_holds = \"shadow\"",
+                "NOTHING LIFTS IT BY ITSELF: its base branch has structured_holds = \"shadow\"",
             ),
             (Ok(Mode::Off), "head-changed", "NOTHING LIFTS IT BY ITSELF"),
             (

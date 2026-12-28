@@ -90,11 +90,11 @@ pub fn placing_notes(mode: &Result<Mode, String>, condition: &Condition) -> Vec<
             "nothing closes it by itself: close it by hand once the condition is met".to_owned()
         }
         (Ok(Mode::Enforce), _) => format!(
-            "the merge steward removes `{HOLD_LABEL}` once the condition is met; the pull request \
-             can then merge"
+            "the merge steward removes `{HOLD_LABEL}` once the condition is met, unless its host \
+             has reduced its autonomy; the pull request can then merge"
         ),
         (Ok(mode), _) => format!(
-            "NOTHING LIFTS IT BY ITSELF: this repository has {MODE_KEY} = \"{}\". Remove \
+            "NOTHING LIFTS IT BY ITSELF: its base branch has {MODE_KEY} = \"{}\". Remove \
              `{HOLD_LABEL}` by hand once the condition is met; the pull request can then merge",
             mode.label()
         ),
@@ -108,7 +108,7 @@ pub fn placing_notes(mode: &Result<Mode, String>, condition: &Condition) -> Vec<
             "if that pull request replaces this one, use `superseded-by:` instead".to_owned(),
         ),
         Condition::Closed(_) => {
-            notes.push("only the fleet App's close of that issue counts, not a person's".to_owned());
+            notes.push("only an issue that the fleet App closes counts, not a person's close and not a pull request".to_owned());
         }
         _ => {}
     }

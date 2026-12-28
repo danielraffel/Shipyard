@@ -31,7 +31,7 @@ is refused, since the steward would lift that hold on its next pass. `--placer` 
 `$SHIPYARD_CLAIM_OWNER`, else `<user>@<host>`. `--dry-run` reads the pull
 request and prints what it would do; `--json` prints the report.
 
-The command also says how the hold ends. In a repository that is in `shadow`
+The command also says how the hold ends. When the base branch is in `shadow`
 or `off`, the output and the comment say that nothing lifts the hold by
 itself. Name one condition per hold: a second one written in the reason is not
 read, and the hold lifts without it. If the other pull request replaces this
