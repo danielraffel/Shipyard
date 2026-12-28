@@ -70,18 +70,34 @@ class Report(unittest.TestCase):
         self.run_of("d", self.job("skipped", minutes=0))
         self.run_of("e", self.job(name="lint"))
         self.run_of("f", self.job(labels=["macos-15"]))  # a hosted Mac
-        self.assertEqual(self.counts(), {"runs": 6, "proof_ran": 1, "passed_without_proof": 3, "no_result": 2})
-        self.assertIn("| push | 6 | 1 | 3 | 2 | 0 | 0 | 0.4 |", self.text)
+        self.assertEqual(self.counts(), {"runs": 6, "runs_without_proof_job": 1, "proof_ran": 1, "passed_without_proof": 3, "no_result": 1})
+        self.assertIn("| push | 6 | 1 | 0 | 0 | 1 | 3 | 1 | 0 | 0.4 |", self.text)
 
     def test_the_proof_job_counts_not_its_run(self):
         self.run_of("a", self.job(), self.job(None, name="lint"), status="in_progress")
         self.run_of("b", self.job(None), status="in_progress")
         self.run_of("c", status="queued")
-        self.assertEqual(self.counts(), {"runs": 3, "proof_ran": 1, "unfinished": 2})
+        self.assertEqual(self.counts(), {"runs": 3, "runs_without_proof_job": 1, "unfinished_runs": 3, "proof_ran": 1, "unfinished_jobs": 1})
 
-    def test_every_attempt_counts_and_a_job_listed_twice_counts_once(self):
+    def test_every_proof_job_counts_and_one_listed_twice_counts_once(self):
         self.run_of("a", self.job("failure"), self.job(start=40, attempt=2), self.job(start=40, attempt=3))
         self.assertEqual(self.counts(), {"runs": 1, "proof_ran": 2})
+
+    def test_an_attempt_without_a_proof_job_is_not_counted_and_the_report_says_so(self):
+        self.run_of("a", self.job(start=40, attempt=2))  # the first attempt failed at startup and created no job
+        self.run_of("b", self.job("failure", minutes=1), status="queued")  # its rerun has no job yet
+        self.run_of("c")  # no attempt created one
+        self.assertEqual(self.counts(), {"runs": 3, "runs_without_proof_job": 1, "unfinished_runs": 1, "proof_ran": 1,
+                                         "no_result": 1})
+        self.assertIn("An attempt that created no proof job is not counted.", self.text)
+
+    def test_the_proof_minutes_must_be_a_finite_number_above_zero(self):
+        for value in ("0", "-1", "nan", "inf", "x"):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()) as err:
+                pr.main(["--repo", "acme/app", "--workflow", "build.yml", "--proof-job", "proof", "--since", at(0), "--until", at(9),
+                         f"--proof-minutes={value}"], fetch=self.fetch)
+            self.assertIn("--proof-minutes", err.getvalue())
+        self.assertEqual(self.asked, [])
 
     def test_reuse_is_contradicted_only_by_a_red_proof_of_the_same_commit(self):
         self.run_of("a", self.job(labels=LINUX))
@@ -103,7 +119,7 @@ class Report(unittest.TestCase):
         self.run_of("a", self.job())
         n = self.run_of("b", self.job())
         self.broken = (f"runs/{n}/jobs",)
-        self.assertEqual(self.counts(), {"runs": 2, "proof_ran": 1, "unread": 1})
+        self.assertEqual(self.counts(), {"runs": 2, "proof_ran": 1, "unread_runs": 1})
         rep = self.report()
         self.assertEqual((rep["partial_reasons"], rep["contradicted_reuse"]), (["1 of 2 runs' jobs not read in full"], None))
         self.assertIn("PARTIAL", self.text)

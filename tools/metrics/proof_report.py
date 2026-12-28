@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Proof report: how often the full proof ran, was reused or gave no result, for one repository and any UTC window.
+"""Proof report: what the proof jobs of one repository did in any UTC window: ran in full, passed without it, no result.
 
   proof_report.py --repo OWNER/REPO --workflow build.yml --proof-job NAME --since 2026-01-01T10:00Z --until 2026-01-02T10:00Z
                   [--proof-minutes 5] [--branch main] [--cache DIR] [--read-cap N] [--json-out F] [--md-out F]
@@ -14,6 +14,7 @@ import argparse
 import collections
 import datetime as dt
 import json
+import math
 import os
 import pathlib
 import re
@@ -23,7 +24,8 @@ SCHEMA = "shipyard-proof-report/v1"
 EVENTS = ("pull_request", "merge_group", "push")
 GROUP_RE = re.compile(r"^gh-readonly-queue/(.+)/pr-\d+-[0-9a-f]{40}$")
 RED = {"failure", "timed_out", "startup_failure"}
-COUNTS = ("runs", "proof_ran", "passed_without_proof", "no_result", "unfinished", "unread")
+JOB_COUNTS = ("proof_ran", "passed_without_proof", "no_result", "unfinished_jobs")
+RUN_COUNTS = ("runs", "runs_without_proof_job", "unfinished_runs", "unread_runs")
 DEFAULT_READ_CAP = 3000
 
 
@@ -40,6 +42,14 @@ wc = _workflow_cost()
 pm = wc.pm
 
 
+def positive(text):
+    """A finite number above zero. At zero, a job on any other runner would count as a proof."""
+    value = float(text)
+    if not (math.isfinite(value) and value > 0):
+        raise argparse.ArgumentTypeError(f"{text} is not a finite number above zero")
+    return value
+
+
 def mac_minutes(job):
     """Minutes of a job on a self-hosted macOS runner, else 0."""
     labels = [str(x).lower() for x in job.get("labels") or []]
@@ -47,8 +57,8 @@ def mac_minutes(job):
 
 
 def read_proofs(rd, run, proof_job):
-    """The proof job of every attempt of a run, or None when not read in full. A rerun keeps the run's ID, and a rerun of
-    the failed jobs can list a finished job again."""
+    """The proof jobs of a run, reruns included, or None when not read in full. A rerun keeps the run's ID, and a rerun of
+    the failed jobs can list a finished job again. An attempt that created no proof job leaves no trace here."""
     try:
         items, complete = rd.pages(f"actions/runs/{run['id']}/jobs?filter=all", key="jobs", max_pages=wc.JOB_PAGES)
     except (pm.Truncated, pm.ReadError):
@@ -95,32 +105,34 @@ def compute(data, proof_minutes=5.0):
         n, minutes = collections.Counter(runs=len(rows)), 0.0
         for run, jobs in rows:
             if jobs is None:
-                n["unread"] += 1
+                n["unread_runs"] += 1
             elif not jobs:
-                n["no_result" if run["status"] == "completed" else "unfinished"] += 1
+                n["runs_without_proof_job"] += 1
+            n["unfinished_runs"] += run["status"] != "completed"
             for j in jobs or []:
                 mac = mac_minutes(j)
                 minutes += mac
-                kind = ("unfinished" if j["status"] != "completed" else "proof_ran" if mac >= proof_minutes
+                kind = ("unfinished_jobs" if j["status"] != "completed" else "proof_ran" if mac >= proof_minutes
                         else "passed_without_proof" if j["conclusion"] == "success" else "no_result")
                 n[kind] += 1
                 seen[run["head_sha"]].add("red proof" if kind == "proof_ran" and j["conclusion"] in RED else kind)
-        proofs[event] = dict({k: n[k] for k in COUNTS}, proof_job_mac_hours=round(minutes / 60, 1))
+        proofs[event] = dict({k: n[k] for k in RUN_COUNTS + JOB_COUNTS}, proof_job_mac_hours=round(minutes / 60, 1))
     wrong = sorted(sha for sha, kinds in seen.items() if {"passed_without_proof", "red proof"} <= kinds)
     return {"schema": SCHEMA, "partial": bool(data["partial"]), "partial_reasons": data["partial"], "reads": data["reads"],
-            "proofs": proofs, "contradicted_reuse": wrong if all(p and not p["unread"] for p in proofs.values()) else None}
+            "proofs": proofs, "contradicted_reuse": wrong if all(p and not p["unread_runs"] for p in proofs.values()) else None}
 
 
 def render_md(rep, repo, lo, hi):
     out = [f"# Proof report: {repo}, {lo:%Y-%m-%d %H:%MZ} to {hi:%Y-%m-%d %H:%MZ}", ""]
     if rep["partial"]:
         out += ["**PARTIAL.** These counts are incomplete:"] + [f"- {r}" for r in rep["partial_reasons"]] + [""]
-    out += ["| Event | Runs | Proof ran | Passed without proof | No result | Unfinished | Unread | Mac hours |",
-            "|---|---|---|---|---|---|---|---|"]
+    out += ["| Event | Runs | Without proof job | Unfinished runs | Unread runs | Proof ran | Passed without proof | No result "
+            "| Unfinished jobs | Mac hours |", "|---|---|---|---|---|---|---|---|---|---|"]
     for event, p in rep["proofs"].items():
-        out.append(f"| {event} | " + (" | ".join(map(str, p.values())) if p else " | ".join(["not read"] * 7)) + " |")
+        out.append(f"| {event} | " + (" | ".join(map(str, p.values())) if p else " | ".join(["not read"] * 9)) + " |")
     wrong = rep["contradicted_reuse"]
     return "\n".join(out + [
+        "", "The first four counts are runs, the others are proof jobs. An attempt that created no proof job is not counted.",
         "", "A proof ran when its job took the set minutes on a self-hosted Mac. A job that failed during a long setup counts too.",
         "", f"Reuse contradicted by a red proof of the same commit: {'not read' if wrong is None else len(wrong)}.", ""])
 
@@ -132,7 +144,7 @@ def main(argv=None, now=None, fetch=None):
     ap.add_argument("--proof-job", required=True)
     ap.add_argument("--since", required=True, type=wc.parse_time, help="UTC time, YYYY-MM-DDTHH:MMZ")
     ap.add_argument("--until", required=True, type=wc.parse_time)
-    ap.add_argument("--proof-minutes", type=float, default=5.0, help="a shorter macOS job is not a proof")
+    ap.add_argument("--proof-minutes", type=positive, default=5.0, help="a shorter macOS job is not a proof")
     ap.add_argument("--branch", default="main")
     ap.add_argument("--cache", default=os.path.join(os.path.expanduser("~"), ".cache", "shipyard-workflow-cost"))
     ap.add_argument("--read-cap", type=int, default=DEFAULT_READ_CAP)
