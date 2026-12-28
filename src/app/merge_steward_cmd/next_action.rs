@@ -641,6 +641,8 @@ fn named_check_links(kind: &str, context: &RowContext<'_>) -> Option<String> {
         &context.policy.ejection_guards.must_not_be_red,
     );
     let checks = match kind {
+        // A failure rerun in the same workflow run is listed as unfinished.
+        super::must_not_be_red::RED if judgement.red.is_empty() => judgement.unfinished,
         super::must_not_be_red::RED => judgement.red,
         super::must_not_be_red::RUNNING => judgement.unfinished,
         _ => return None,

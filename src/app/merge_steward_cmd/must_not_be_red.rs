@@ -8,7 +8,9 @@
 //! The wait is counted from the first apply pass that found the check
 //! unfinished on an approved head, per observation, in the ledger. A rerun is
 //! a new observation and starts a new wait, so a head whose red check is being
-//! rerun is not enqueued on the time its first run took.
+//! rerun is not enqueued on the time its first run took. Nor on the time the
+//! rerun takes: before a wait runs out, the earlier attempts of the job are
+//! read, and a failure no attempt has cleared since keeps the head red.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -16,7 +18,10 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 
 use super::{MutationApplyContext, ObservedPr, StewardLedger};
-use crate::merge_steward::must_not_be_red::{Judgement, MustNotBeRed, NamedCheck, judge};
+use crate::merge_steward::StewardJob;
+use crate::merge_steward::must_not_be_red::{
+    Judgement, MustNotBeRed, NamedCheck, is_failure, judge,
+};
 
 /// Mutation part and `blocked_on` kind of a head with a red named check.
 pub(super) const RED: &str = "must_not_be_red";
@@ -117,8 +122,31 @@ fn decide(
     }
 }
 
+/// The attempt of `check`'s job that failed and that no later attempt has
+/// cleared. `jobs` are all attempts in its run; a cancelled or unfinished one
+/// is no result.
+fn uncleared_failure(check: &NamedCheck, jobs: &[StewardJob]) -> Option<NamedCheck> {
+    let failed = |job: &StewardJob| is_failure(&job.status, job.conclusion.as_deref());
+    jobs.iter()
+        .filter(|job| job.name.trim() == check.name)
+        .filter(|job| {
+            failed(job)
+                || matches!(
+                    job.conclusion.as_deref(),
+                    Some("success" | "neutral" | "skipped")
+                )
+        })
+        .max_by_key(|job| job.id)
+        .filter(|job| failed(job))
+        .map(|job| NamedCheck {
+            check_id: Some(job.id),
+            ..check.clone()
+        })
+}
+
 /// Whether the base's named checks let `pr` be enqueued now. `Err` is a base
-/// config or a list in it that cannot be read, which never admits.
+/// config, a list in it or a job's earlier attempts that cannot be read, which
+/// never admits.
 pub(super) fn verdict(
     context: &MutationApplyContext<'_>,
     setting: &MustNotBeRed,
@@ -151,14 +179,38 @@ pub(super) fn verdict(
     if setting.checks.is_empty() {
         return Ok(Verdict::Clear);
     }
-    Ok(decide(
-        &judge(&pr.fact, setting),
+    let judgement = judge(&pr.fact, setting);
+    let repo = &context.observation.repo;
+    let verdict = decide(
+        &judgement,
         setting,
         &mut ledger.must_not_be_red_waits,
-        ledger_key(&context.observation.repo, pr.fact.number),
+        ledger_key(repo, pr.fact.number),
         &pr.fact.head_sha,
         now,
-    ))
+    );
+    if !matches!(verdict, Verdict::Overdue(_)) {
+        return Ok(verdict);
+    }
+    // Only now: until the wait runs out the head is held either way.
+    let mut red = Vec::new();
+    for check in &judgement.unfinished {
+        if let Some(run) = check.run_id {
+            let jobs = super::fetch_run_jobs(context.actions, repo, run).map_err(|error| {
+                format!(
+                    "the earlier attempts of {} are unreadable, so a failure cannot be ruled \
+                     out: {error}",
+                    check.describe()
+                )
+            })?;
+            red.extend(uncleared_failure(check, &jobs));
+        }
+    }
+    Ok(if red.is_empty() {
+        verdict
+    } else {
+        Verdict::Hold(part(RED, &red))
+    })
 }
 
 /// Whether the `--arm-unqueued` backstop may be offered pull request `number`:

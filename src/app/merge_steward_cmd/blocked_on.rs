@@ -776,7 +776,11 @@ fn named_check_row(
             token,
             since,
             "check_completed",
-            (!judgement.red.is_empty()).then(|| names(&judgement.red)),
+            // A failure rerun in the same workflow run is listed as unfinished.
+            [&judgement.red, &judgement.unfinished]
+                .into_iter()
+                .find(|checks| !checks.is_empty())
+                .map(|checks| names(checks)),
         ));
     }
     let token = held_as(RUNNING)?;
