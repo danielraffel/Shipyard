@@ -313,9 +313,14 @@ def queue_report(data, workflow, proof_job, ignore):
                 return sha
             sha = below
 
+    def identified(sha):
+        """Whether an entry's jobs and pull request were read and its failure names a job."""
+        g = entries[sha]
+        return not g["unread"] and bool(pull(sha)) and all(job for _, job, _ in g["red"])
+
     def recovered(g):
         """Every failed job passed in a later attempt."""
-        return all(job and g["last"][path, job]["conclusion"] in PASSED for path, job, _ in g["red"])
+        return all(g["last"][path, job]["conclusion"] in PASSED for path, job, _ in g["red"])
 
     def red_checks(sha):
         checks = pull(sha).get("checks")
@@ -331,7 +336,7 @@ def queue_report(data, workflow, proof_job, ignore):
         if not g["red"] and not failed:
             continue
         roots = {}
-        if landed_shas is None or g["unread"]:
+        if landed_shas is None or not identified(sha):
             kind = "unknown"
         elif sha in landed_shas:
             kind = "landed"
@@ -339,6 +344,7 @@ def queue_report(data, workflow, proof_job, ignore):
             kind = "passed_on_rerun"
         else:
             roots = {failure: first_with(sha, failure) for failure in g["red"]}
+            roots = {failure: root if root and identified(root) else None for failure, root in roots.items()}
             kind = "culprit" if sha in roots.values() else "unknown" if None in roots.values() else "behind"
         failures.append({"pr": g["pr"], "sha": sha, "at": g["at"], "kind": kind,
                          "behind": sorted({entries[x]["pr"] for x in roots.values() if x and x != sha}),
@@ -391,7 +397,7 @@ def queue_report(data, workflow, proof_job, ignore):
     return dict(out, merged_pull_requests=len({window[s]["pr"] for s in landed}), culprits=rows,
                 culprits_by_flag={k: sum(c["flagged"] == k for c in rows) for k in ("never", "sometimes", "always", "unknown")},
                 landed_own_proof=own, landed_other_check_red=[{"pr": window[s]["pr"], "sha": s} for s in other],
-                approval_to_merge_minutes=wc.stats(waits))
+                approval_to_merge_minutes=wc.stats(waits) if all(pull(s).get("merged") for s in landed) else None)
 
 
 # ------------------------------------------------------------------ output

@@ -195,7 +195,7 @@ class Queue(unittest.TestCase):
         w = World()
         w.group(1, 11, 10, "failure", step="Test", checks={"unit": "green"})
         w.group(2, 22, 20, "failure", step="Package")
-        w.d["pulls"][sha(22)] = None
+        w.d["pulls"][sha(22)]["checks"] = None
         w.group(3, 23, 20, "failure", step="Test", checks={"unit": "red"})
         w.group(3, 24, 20, "failure", step="Test", checks={"unit": "green"}, start=30, revision="b")
         self.assertEqual(w.report()["queue"]["culprits_by_flag"], {"never": 1, "sometimes": 1, "always": 0, "unknown": 1})
@@ -215,6 +215,29 @@ class Queue(unittest.TestCase):
         w.d["jobs"][w.group(1, 11, 10, "failure")] = None
         q = w.report()["queue"]
         self.assertEqual((q["failed_entries"], q["failed_entries_unknown"], q["culprits"]), (1, 1, []))
+
+    def test_a_workflow_that_failed_without_a_job_names_no_culprit(self):
+        w = World()
+        w.group(1, 11, 10, "startup_failure", jobs=[])
+        q = w.report()["queue"]
+        self.assertEqual(([f["kind"] for f in q["failures"]], q["culprits"]), (["unknown"], []))
+
+    def test_an_unread_pull_request_leaves_what_depends_on_it_unknown(self):
+        w = self.broken_chain()
+        w.d["pulls"][sha(11)] = None  # the culprit's
+        self.assertEqual([f["kind"] for f in w.report()["queue"]["failures"]], ["unknown"] * 3)
+        w = self.broken_chain()
+        w.d["pulls"][sha(13)] = None  # the last entry's
+        self.assertEqual([f["kind"] for f in w.report()["queue"]["failures"]], ["culprit", "behind", "unknown"])
+        w = World()
+        w.group(1, 11, 10, landed=True)
+        w.group(2, 12, 11, landed=True)
+        w.d["pulls"][sha(12)] = None
+        r = w.report()
+        q = r["queue"]
+        self.assertEqual((q["merged_pull_requests"], q["approval_to_merge_minutes"], [x["pr"] for x in q["landed_own_proof"]["unknown"]]),
+                         (2, None, [2]))
+        self.assertIn("median, p90 | not read |", pr.render_md(r, "acme/app", T0, T0))
 
     def test_an_unread_branch_gives_no_landing_and_no_culprit(self):
         w = self.broken_chain()

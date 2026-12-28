@@ -328,11 +328,11 @@ python3 -I tools/metrics/proof_report.py --repo acme/app --workflow build.yml --
 | Passed without proof | The proof job succeeded in less: it reused an earlier proof, found the change unaffected, or left the proof to the queue. |
 | Failed entry | A merge-group commit for `--branch` on which a run of any workflow failed, in any attempt. |
 | Culprit | The lowest pull request in an unbroken chain of queue entries that failed at the same workflow, job and step. An entry that got past the step ends the chain. A cancelled entry belongs to it when another entry of the same revision failed that way. An entry that landed or passed on a rerun is not a culprit. Entries built up to 6 hours before the window are read, so that the start of the window does not move the culprit. |
-| Cause unknown | A failed entry with unread jobs, or one above an entry that shows neither a pass nor the same failure. It names no culprit. |
+| Cause unknown | A failed entry with unread jobs or an unread pull request, one whose workflow failed without starting a job, or one above an entry that shows neither a pass nor the same failure. It names no culprit. |
 | Flagged | A check run on the culprit's own head was red when it entered the queue: at every admission, at some, or at none. Checks that finished later do not count. `--ignore-check` leaves a check out. An unread head is unknown, not unflagged. |
 | Landed with own proof red or unfinished | The entry's commit is on the branch, and when it merged its own proof job had failed, or was cancelled or still running. A later entry that contains it was green. |
 | Contradicted reuse | One commit both passed without a proof and failed a proof that ran. Most reused results are never proved again, so zero does not show that every reuse was right. |
-| Approval to merge | First approval marker for the merged head to the merge. The report reads the marker and does not check who signed it. |
+| Approval to merge | First approval marker for the merged head to the merge. The report reads the marker and does not check who signed it. Not read when a landed pull request could not be read. |
 
 Pull-request runs of every base branch are counted. `--branch` limits pushes and queue entries.
 Commit statuses are not read, only check runs. `partial` lists everything that was not read in full; those counts are
