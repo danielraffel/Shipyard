@@ -462,6 +462,14 @@ fn a_repair_that_merged_main_in_a_partial_clone_is_kept_and_restored() {
     git(&single, &["remote", "set-url", "origin", &fork]);
     world.resume(&single, &mut Vec::new());
     assert_eq!(git(&single, &["rev-parse", "HEAD"]), record.commit);
+    // Or it is a partial clone that knows main's commits and none of their files.
+    let args = ["clone", "-q", "--filter=tree:0", "-b", "fix", &url, "bare"];
+    git(world.temp.path(), &args);
+    let bare = world.temp.path().join("bare");
+    git(&bare, &["cat-file", "-e", &merged]);
+    git(&bare, &["remote", "set-url", "origin", &fork]);
+    world.resume(&bare, &mut Vec::new());
+    assert_eq!(git(&bare, &["rev-parse", "HEAD"]), record.commit);
     assert_eq!(world.retry_at(now()), Outcome::Pushed);
     assert_eq!(world.live_head(), record.commit);
 }

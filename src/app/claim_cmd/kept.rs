@@ -279,9 +279,10 @@ fn objects_in(dir: &Path, bundle: &Path) -> Result<BTreeSet<String>, String> {
 }
 
 /// Fetch from `remote` the commits that the bundle builds on and `dir` lacks. No filter: a
-/// full clone must stay full.
-fn fetch_prerequisites(dir: &Path, bundle: &Path, remote: &str) -> Result<(), String> {
+/// full clone must stay full. Returns every commit the bundle builds on.
+fn fetch_prerequisites(dir: &Path, bundle: &Path, remote: &str) -> Result<Vec<String>, String> {
     let bytes = std::fs::read(bundle).map_err(|error| format!("{}: {error}", bundle.display()))?;
+    let mut commits = Vec::new();
     // The header is text and ends at the first empty line; `-<commit> <subject>` is one of these.
     for line in bytes.split(|byte| *byte == b'\n') {
         if line.is_empty() {
@@ -297,20 +298,64 @@ fn fetch_prerequisites(dir: &Path, bundle: &Path, remote: &str) -> Result<(), St
         if !matches!(commit.len(), 40 | 64) || !commit.iter().all(u8::is_ascii_hexdigit) {
             return Err(format!("{} has an unreadable header", bundle.display()));
         }
-        let commit = String::from_utf8_lossy(commit);
-        let has = git_here(dir)
-            .env("GIT_NO_LAZY_FETCH", "1")
-            .args(["cat-file", "-e", &format!("{commit}^{{commit}}")])
-            .output()
-            .is_ok_and(|output| output.status.success());
-        if !has {
+        let commit = String::from_utf8_lossy(commit).into_owned();
+        let has = git_until(
+            git_here(dir).env("GIT_NO_LAZY_FETCH", "1").args([
+                "cat-file",
+                "-e",
+                &format!("{commit}^{{commit}}"),
+            ]),
+            "git cat-file",
+        );
+        if has.is_err() {
             git_until(
                 git_here(dir).args(["fetch", "--quiet", "--no-tags", remote, &commit]),
                 "git fetch what the kept commit builds on",
             )?;
         }
+        commits.push(commit);
     }
-    Ok(())
+    Ok(commits)
+}
+
+/// Fetch from `remote` the files of `commit` that the partial clone `dir` lacks: its own remote
+/// may be a fork that does not have them. Each round can uncover a level of folders.
+fn fetch_files(dir: &Path, commit: &str, remote: &str) -> Result<(), String> {
+    let mut before = String::new();
+    loop {
+        let listed = git_until(
+            git_here(dir)
+                .env("GIT_NO_LAZY_FETCH", "1")
+                .args(["rev-list", "--objects", "--no-walk", "--missing=print"])
+                .arg(commit),
+            "git rev-list",
+        )?;
+        let missing: Vec<_> = listed.lines().filter_map(|l| l.strip_prefix('?')).collect();
+        let missing = missing.join("\n");
+        if missing.is_empty() {
+            return Ok(());
+        }
+        if missing == before {
+            return Err(format!("{remote} does not send the files of {commit}"));
+        }
+        let until = Instant::now() + GIT_TIMEOUT;
+        let what = "git fetch the files the kept commit builds on".to_owned();
+        let output = run_output_with_input_until(
+            git_here(dir)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .args(["fetch", "--quiet", "--no-tags", "--no-write-fetch-head"])
+                .args(["--stdin", remote]),
+            missing.as_bytes(),
+            until,
+            what.clone(),
+        )
+        .map_err(|error| error.to_string())?;
+        if !output.status.success() {
+            let why = String::from_utf8_lossy(&output.stderr);
+            return Err(format!("{what}: {}", why.trim()));
+        }
+        before = missing;
+    }
 }
 
 fn check_bundle(record: &Record, bundle: &Path) -> Result<(), String> {
@@ -511,7 +556,10 @@ pub(super) fn resume_command<W: Write>(
     let refused = |error: String| failed(format!("claim resume: {error}"));
     check_bundle(&record, &bundle).map_err(refused)?;
     // From the repository of the pull request: `origin` may be a fork that lags behind it.
-    fetch_prerequisites(cwd, &bundle, &remote(&record.repo)).map_err(refused)?;
+    let remote = remote(&record.repo);
+    for commit in fetch_prerequisites(cwd, &bundle, &remote).map_err(refused)? {
+        fetch_files(cwd, &commit, &remote).map_err(refused)?;
+    }
     git_until(
         git_here(cwd)
             .args(["fetch", "--quiet", "--no-tags"])
