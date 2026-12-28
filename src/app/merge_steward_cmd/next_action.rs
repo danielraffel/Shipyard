@@ -553,7 +553,7 @@ pub(super) fn for_row(context: &RowContext<'_>, stall: &Stall) -> NextAction {
         token,
         arg,
         detail,
-        detail_suffix: named_check_links(kind, context)
+        detail_suffix: named_check_links(kind, arg, context)
             .or_else(|| detail.map(str::to_owned))
             .map_or_else(String::new, |detail| format!(": {detail}")),
         repo: context.repo,
@@ -635,12 +635,34 @@ fn named_checks_move(kind: &str, facts: &Facts<'_>) -> Option<NextAction> {
 
 /// The checks the base names in `must_not_be_red` that hold this head, each
 /// with a link to its job.
-fn named_check_links(kind: &str, context: &RowContext<'_>) -> Option<String> {
+fn named_check_links(kind: &str, arg: &str, context: &RowContext<'_>) -> Option<String> {
     let judgement = crate::merge_steward::must_not_be_red::judge(
         context.pr,
         &context.policy.ejection_guards.must_not_be_red,
     );
     let checks = match kind {
+        // A failure rerun in the same workflow run is listed as unfinished.
+        // Keep only names confirmed by the mutation, so unrelated queued
+        // checks do not get presented as failures.
+        super::must_not_be_red::RED if judgement.red.is_empty() => judgement
+            .unfinished
+            .into_iter()
+            .filter(|check| {
+                arg.split('|').any(|wanted| {
+                    check
+                        .name
+                        .chars()
+                        .map(|c| {
+                            if c.is_control() || c.is_whitespace() || ",;|=".contains(c) {
+                                '_'
+                            } else {
+                                c
+                            }
+                        })
+                        .eq(wanted.chars())
+                })
+            })
+            .collect(),
         super::must_not_be_red::RED => judgement.red,
         super::must_not_be_red::RUNNING => judgement.unfinished,
         _ => return None,

@@ -12,11 +12,17 @@
 //!
 //! * no observation: no effect, since the path filter did not match;
 //! * success, neutral or skipped: no effect, so a passing rerun clears a red;
-//! * a failure: the head is not enqueued and goes to the repair lane, and a
-//!   rerun that is cancelled does not clear it;
-//! * anything else (queued, running, cancelled): the head waits, up to
-//!   `must_not_be_red_wait_minutes`. After that it is enqueued and the
-//!   mutation says so, so a runner that never comes cannot stop the queue.
+//! * a failure: the head is not enqueued and goes to the repair lane. It stays
+//!   red until a rerun has passed: one that is queued, running or cancelled
+//!   has no result yet;
+//! * anything else (queued, running, cancelled) with no failure before it: the
+//!   head waits, up to `must_not_be_red_wait_minutes`. After that it is
+//!   enqueued and the mutation says so, so a runner that never comes cannot
+//!   stop the queue.
+//!
+//! GitHub lists only the latest attempt of a job, so a failure that was rerun
+//! in the same workflow run is not among the checks judged here. The steward
+//! reads the earlier attempts before it lets a wait run out.
 //!
 //! This only ever holds a head back or lets it go on to the ordinary
 //! admission. It decides nothing about required checks or approval.
@@ -150,11 +156,21 @@ impl NamedCheck {
 /// What the named checks say about one head.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Judgement {
-    /// Named checks whose newest observation failed.
+    /// Named checks whose newest result is a failure.
     pub red: Vec<NamedCheck>,
     /// Named checks with a newest observation that is neither a pass nor a
-    /// failure.
+    /// failure, and no failure as their newest result.
     pub unfinished: Vec<NamedCheck>,
+}
+
+/// Whether a check or job ended in a failure.
+#[must_use]
+pub fn is_failure(status: &str, conclusion: Option<&str>) -> bool {
+    status.eq_ignore_ascii_case("COMPLETED")
+        && matches!(
+            conclusion.unwrap_or_default().to_ascii_uppercase().as_str(),
+            "FAILURE" | "TIMED_OUT" | "ERROR" | "ACTION_REQUIRED" | "STARTUP_FAILURE"
+        )
 }
 
 /// Judge every named check on `pr`'s head. Pure.
@@ -169,29 +185,19 @@ pub fn judge(pr: &StewardPullRequest, setting: &MustNotBeRed) -> Judgement {
     names.dedup();
     let mut judgement = Judgement::default();
     for name in names {
-        let Some(newest) =
-            latest_observation(pr.checks.iter().filter(|check| check.name.trim() == name))
-        else {
+        let observed = || pr.checks.iter().filter(|check| check.name.trim() == name);
+        let failed = |check: &StewardCheck| is_failure(&check.status, check.conclusion.as_deref());
+        let Some(newest) = latest_observation(observed()) else {
             continue;
         };
         if check_is_green(newest) {
             continue;
         }
-        let failed = newest.status.eq_ignore_ascii_case("COMPLETED")
-            && matches!(
-                newest
-                    .conclusion
-                    .as_deref()
-                    .unwrap_or_default()
-                    .to_ascii_uppercase()
-                    .as_str(),
-                "FAILURE" | "TIMED_OUT" | "ERROR" | "ACTION_REQUIRED" | "STARTUP_FAILURE"
-            );
-        let check = NamedCheck::new(name, newest);
-        if failed {
-            judgement.red.push(check);
-        } else {
-            judgement.unfinished.push(check);
+        let result =
+            latest_observation(observed().filter(|check| failed(check) || check_is_green(check)));
+        match result.filter(|check| failed(check)) {
+            Some(red) => judgement.red.push(NamedCheck::new(name, red)),
+            None => judgement.unfinished.push(NamedCheck::new(name, newest)),
         }
     }
     judgement
@@ -279,7 +285,9 @@ mod tests {
             ("COMPLETED", Some("SKIPPED"), (vec![], vec![])),
             // A cancelled rerun gives no result, so the failure stands.
             ("COMPLETED", Some("CANCELLED"), (vec![1], vec![])),
-            ("QUEUED", None, (vec![], vec![2])),
+            // Nor does one that has not finished.
+            ("QUEUED", None, (vec![1], vec![])),
+            ("IN_PROGRESS", None, (vec![1], vec![])),
             ("COMPLETED", Some("TIMED_OUT"), (vec![2], vec![])),
         ] {
             // A rerun is a newer observation of the same name.
@@ -290,6 +298,10 @@ mod tests {
                 "{status} {conclusion:?}"
             );
         }
+        // A failure that a pass has cleared does not come back with a rerun.
+        let passed = check("web", 2, "COMPLETED", Some("SUCCESS"));
+        let again = check("web", 3, "QUEUED", None);
+        assert_eq!(named(vec![again, passed, failed]), (vec![], vec![3]));
     }
 
     #[test]
