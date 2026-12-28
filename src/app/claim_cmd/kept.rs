@@ -1,8 +1,9 @@
 //! `shipyard claim keep`, `kept`, `resume`, `retry` and `drop`: the process and git
 //! work around [`crate::kept_repair`], which holds the decisions.
 
+use std::collections::BTreeSet;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
@@ -15,6 +16,7 @@ use crate::kept_repair::{
     Blocker, Git, KeepRequest, OWNER, Outcome, Record, SCRATCH, Store, finish, finish_current,
     keep_and_announce, over, read_pull, retry, sha256,
 };
+use crate::process::run_output_with_input_until;
 
 /// One git transfer may not hang longer than this.
 const GIT_TIMEOUT: Duration = Duration::from_mins(10);
@@ -44,27 +46,66 @@ fn git_until(command: &mut std::process::Command, what: &str) -> Result<String, 
 }
 
 impl Git for RealGit<'_> {
-    /// Without what the repair merged from the default branch: GitHub has it, and a
-    /// partial clone lacks some of it. Git then searched every pack for each missing
-    /// file, for minutes in a large repository, and failed.
-    fn bundle(&self, worktree: &Path, base_head: &str, bundle: &Path) -> Result<(), String> {
-        let merged = ["origin/HEAD", "origin/main"].iter().find_map(|branch| {
-            git_ok(git_here(worktree).args([
-                "merge-base",
-                "HEAD",
-                &format!("refs/remotes/{branch}"),
-            ]))
-            .ok()
-        });
-        git_until(
-            git_here(worktree)
-                .args(["bundle", "create", "--quiet"])
-                .arg(bundle)
-                .args(["HEAD", &format!("^{base_head}")])
-                .args(merged.map(|commit| format!("^{commit}"))),
+    /// A repair that merged the default branch, in a partial clone: the clone lacks older
+    /// file versions of that branch. So those commits stay out of the bundle, and only
+    /// because the live branch has them: anyone who restores it can fetch them.
+    /// The work is done beside the clone. In it, git searched every pack for each missing
+    /// file, for minutes in a large repository, and its config is the lane's.
+    fn bundle(
+        &self,
+        worktree: &Path,
+        record: &Record,
+        scratch: &Path,
+        bundle: &Path,
+    ) -> Result<(), String> {
+        let objects = git_ok(git_here(worktree).args([
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "objects",
+        ]))?;
+        // The filter makes this one a partial clone too, so it is only a source of objects.
+        let live = beside(&scratch.join("live.git"), &[&objects])?;
+        let fetched = git_until(
+            git_here(&live)
+                .args(["fetch", "--quiet", "--no-tags", "--filter=blob:none"])
+                .arg((self.remote)(&record.repo))
+                .arg("HEAD:refs/kept/main"),
+            "git fetch the default branch",
+        );
+        let live_objects = live.join("objects").to_string_lossy().into_owned();
+        let whole = beside(&scratch.join("whole.git"), &[&objects, &live_objects])?;
+        let git = |args: &[&str], what: &str| git_until(git_here(&whole).args(args), what);
+        git(
+            &["update-ref", "--no-deref", "HEAD", &record.commit],
+            "git update-ref",
+        )?;
+        let mut range = vec!["HEAD".to_owned(), format!("^{}", record.base_head)];
+        // Without an answer only a repair that merged nothing the clone lacks can be kept.
+        if fetched.is_ok() {
+            range.push(format!(
+                "^{}",
+                git_ok(git_here(&live).args(["rev-parse", "refs/kept/main"]))?
+            ));
+        }
+        let range: Vec<&str> = range.iter().map(String::as_str).collect();
+        let path = bundle.to_string_lossy();
+        git(
+            &[&["bundle", "create", "--quiet", &path], &range[..]].concat(),
             "git bundle create",
         )
-        .map(drop)
+        .map_err(|error| match &fetched {
+            Ok(_) => error,
+            Err(why) => format!("{error} (the default branch could not be read: {why})"),
+        })?;
+        let needed = git(
+            &[&["rev-list", "--objects"], &range[..]].concat(),
+            "git rev-list",
+        )?;
+        let held = objects_in(&whole, bundle)?;
+        first_missing(&needed, &held).map_or(Ok(()), |object| {
+            Err(format!("the bundle does not hold {object}"))
+        })
     }
 
     fn head(&self, worktree: &Path) -> Result<String, String> {
@@ -173,6 +214,61 @@ impl Git for RealGit<'_> {
         )?;
         Ok(listed.split('\t').next().unwrap_or_default().to_owned())
     }
+}
+
+/// An empty repository at `dir` that reads the objects of others, with no config of theirs.
+fn beside(dir: &Path, objects: &[&str]) -> Result<PathBuf, String> {
+    let failed = |error: std::io::Error| format!("{}: {error}", dir.display());
+    std::fs::create_dir_all(dir).map_err(failed)?;
+    git_until(
+        git_here(dir).args(["init", "--quiet", "--bare"]),
+        "git init",
+    )?;
+    // Quoted, as git reads a path with special characters.
+    let quoted: Result<Vec<_>, _> = objects.iter().map(serde_json::to_string).collect();
+    let list = quoted.map_err(|error| error.to_string())?.join("\n") + "\n";
+    std::fs::write(dir.join("objects/info/alternates"), list).map_err(failed)?;
+    Ok(dir.to_path_buf())
+}
+
+/// The first object of `git rev-list --objects` output that is not in `held`.
+fn first_missing<'a>(needed: &'a str, held: &BTreeSet<String>) -> Option<&'a str> {
+    needed
+        .lines()
+        .filter_map(|line| line.split(' ').next())
+        .find(|object| !held.contains(*object))
+}
+
+/// The objects a bundle really holds, read back from its pack in the repository `dir`.
+fn objects_in(dir: &Path, bundle: &Path) -> Result<BTreeSet<String>, String> {
+    let bytes = std::fs::read(bundle).map_err(|error| format!("{}: {error}", bundle.display()))?;
+    let header = bytes.windows(2).position(|pair| pair == b"\n\n");
+    let header = header.ok_or_else(|| format!("{} has no pack", bundle.display()))?;
+    let feed = |args: &[&str], input: &[u8]| {
+        let until = Instant::now() + GIT_TIMEOUT;
+        let what = format!("git {}", args[0]);
+        run_output_with_input_until(git_here(dir).args(args), input, until, what.clone())
+            .map_err(|error| error.to_string())
+            .and_then(|output| {
+                if output.status.success() {
+                    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+                } else {
+                    let why = String::from_utf8_lossy(&output.stderr);
+                    Err(format!("{what}: {}", why.trim()))
+                }
+            })
+    };
+    let pack = feed(
+        &["index-pack", "--stdin", "--fix-thin"],
+        &bytes[header + 2..],
+    )?;
+    let name = pack.rsplit('\t').next().unwrap_or_default();
+    let index = dir.join(format!("objects/pack/pack-{name}.idx"));
+    let index = std::fs::read(&index).map_err(|error| format!("{}: {error}", index.display()))?;
+    Ok(feed(&["show-index"], &index)?
+        .lines()
+        .filter_map(|line| line.split(' ').nth(1).map(str::to_owned))
+        .collect())
 }
 
 /// Fetch from `origin` the commits that the bundle builds on and `dir` lacks. No filter: a

@@ -429,14 +429,16 @@ fn a_repair_that_merged_main_in_a_partial_clone_is_kept_and_restored() {
     git(&lane, &["merge", "-q", "--no-edit", "origin/main"]);
     let missing = git(&lane, &["rev-list", "--objects", "--missing=print", "HEAD"]);
     assert!(missing.contains(&format!("?{first}")), "{missing}");
-    // As in a pass: git may not fetch what is missing.
-    let away = world.temp.path().join("away.git");
-    std::fs::rename(world.remote(), &away).expect("rename");
+    // The clone cannot fetch what is missing, and has not seen the newest main.
+    git(&lane, &["remote", "set-url", "origin", "/nonexistent"]);
+    git(&lane, &["update-ref", "-d", "refs/remotes/origin/main"]);
+    let merged = git(&author, &["rev-parse", "main"]);
+    commit(&author, "newer");
+    git(&author, &["push", "-q", "origin", "main"]);
     let record = world.keep_from(&lane, Blocker::PushCheck, "gates");
-    std::fs::rename(&away, world.remote()).expect("rename back");
     let bundle = std::fs::read(world.store().bundle(&record)).expect("bundle");
     let header = String::from_utf8_lossy(&bundle);
-    assert!(header.contains(&git(&author, &["rev-parse", "main"])));
+    assert!(header.contains(&format!("-{merged}")), "main is left out");
     // The next lane may hold the pull request branch alone.
     git(world.temp.path(), &["init", "-q", "single"]);
     let single = world.temp.path().join("single");
@@ -454,6 +456,89 @@ fn a_repair_that_merged_main_in_a_partial_clone_is_kept_and_restored() {
     assert_eq!(git(&single, &["rev-parse", "HEAD"]), record.commit);
     assert_eq!(world.retry_at(now()), Outcome::Pushed);
     assert_eq!(world.live_head(), record.commit);
+}
+
+#[test]
+fn the_read_back_sees_what_a_bundle_lacks() {
+    let world = World::new();
+    let lane = world.lane();
+    let first = commit(&lane, "first");
+    let bundle = world.temp.path().join("part.bundle");
+    git(
+        &lane,
+        &["bundle", "create", "-q", &bundle.to_string_lossy(), "HEAD"],
+    );
+    let whole = world.temp.path().join("whole");
+    let objects = lane.join(".git/objects");
+    let whole = beside(&whole, &[&objects.to_string_lossy()]).expect("repository");
+    let held = objects_in(&whole, &bundle).expect("read back");
+    let needed = |of: &str| git(&lane, &["rev-list", "--objects", of]);
+    assert_eq!(first_missing(&needed(&first), &held), None);
+    let second = commit(&lane, "second");
+    assert_eq!(
+        first_missing(&needed(&second), &held),
+        Some(second.as_str())
+    );
+    // A damaged pack is no answer.
+    let mut bytes = std::fs::read(&bundle).expect("read");
+    let last = bytes.len() - 30;
+    bytes[last] ^= 1;
+    std::fs::write(&bundle, bytes).expect("write");
+    assert!(objects_in(&whole, &bundle).is_err());
+}
+
+/// What GitHub does not have, and the clone neither, makes the repair impossible to restore.
+#[test]
+fn a_repair_that_cannot_be_restored_is_refused_and_not_announced() {
+    let refused = |world: &World, lane: &Path| {
+        let request = KeepRequest {
+            repo: REPO,
+            pr: PR,
+            base_head: &world.base,
+            blocker: Blocker::PushCheck,
+            gate: "gates",
+        };
+        world.with_git(|store, git| {
+            let error = keep(store, git, lane, &request, now()).expect_err("refused");
+            assert!(store.all().0.is_empty(), "{error}");
+            assert!(world.posted.borrow().is_empty());
+            error
+        })
+    };
+    // A file of the repair itself is gone from the clone.
+    let world = World::new();
+    let lane = world.lane();
+    commit(&lane, "repair");
+    let object = git(&lane, &["rev-parse", "HEAD:repair"]);
+    let (directory, name) = object.split_at(2);
+    std::fs::remove_file(lane.join(".git/objects").join(directory).join(name)).expect("remove");
+    let error = refused(&world, &lane);
+    assert!(error.contains(&object), "{error}");
+    // The clone merged a main that was then replaced on GitHub.
+    let world = World::new();
+    let author = world.lane();
+    git(&author, &["checkout", "-q", "main"]);
+    std::fs::write(author.join("late"), "first").expect("write");
+    git(&author, &["add", "-A"]);
+    git(&author, &["commit", "-q", "-m", "first"]);
+    std::fs::write(author.join("late"), "second").expect("write");
+    git(&author, &["commit", "-q", "-a", "-m", "second"]);
+    git(&author, &["push", "-q", "origin", "main"]);
+    let url = format!("file://{}", world.remote().display());
+    let args = [
+        "clone",
+        "-q",
+        "--filter=blob:none",
+        "-b",
+        "fix",
+        &url,
+        "partial",
+    ];
+    git(world.temp.path(), &args);
+    let lane = world.temp.path().join("partial");
+    git(&lane, &["merge", "-q", "--no-edit", "origin/main"]);
+    git(&author, &["push", "-q", "-f", "origin", "main~2:main"]);
+    refused(&world, &lane);
 }
 
 #[test]

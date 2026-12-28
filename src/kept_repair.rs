@@ -289,8 +289,16 @@ fn subdirectories(dir: &Path) -> Vec<PathBuf> {
 
 /// The git work, so tests can point it at local repositories.
 pub(crate) trait Git {
-    /// Write `HEAD` of `worktree`, minus what `base_head` holds, to `bundle`.
-    fn bundle(&self, worktree: &Path, base_head: &str, bundle: &Path) -> Result<(), String>;
+    /// Write the record's commit from `worktree` to `bundle`, without what the pull
+    /// request's branch and the live default branch hold. Read it back: an error
+    /// unless the bundle holds everything else. `scratch` is an empty directory.
+    fn bundle(
+        &self,
+        worktree: &Path,
+        record: &Record,
+        scratch: &Path,
+        bundle: &Path,
+    ) -> Result<(), String>;
     /// `HEAD` of `worktree`.
     fn head(&self, worktree: &Path) -> Result<String, String>;
     /// Whether `base` is an ancestor of `commit` in `worktree`.
@@ -368,7 +376,7 @@ pub(crate) fn keep(
         .tempdir_in(store.root())
         .map_err(|error| format!("{}: {error}", store.root().display()))?;
     let partial = scratch.path().join("repair.bundle");
-    git.bundle(worktree, &record.base_head, &partial)?;
+    git.bundle(worktree, &record, scratch.path(), &partial)?;
     let bytes =
         std::fs::read(&partial).map_err(|error| format!("{}: {error}", partial.display()))?;
     record.bundle_sha256 = sha256(&bytes);
