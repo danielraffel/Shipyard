@@ -80,6 +80,59 @@ impl Mode {
     }
 }
 
+/// The other pull requests or issues `reason` names. Only the marker's
+/// condition is read, so a second one in the text is a condition nobody
+/// checks, or a sign that the condition is the wrong one. Read are
+/// `[owner/][repo]#N`, a github.com link, and a bare number of four to six
+/// digits that is no year, version, date or hash.
+#[must_use]
+pub fn other_targets(reason: &str, held: &Target, condition: &Condition) -> Vec<String> {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| {
+        regex::Regex::new(
+            r"github\.com/([\w.-]+/[\w.-]+)/(?:pull|issues)/(\d+)|([\w.-]+(?:/[\w.-]+)?)?#(\d+)\b|(?:^|[\s(,;:])(\d{4,6})(?:$|[\s),;:!?]|\.(?:\s|$))",
+        )
+        .expect("static regex")
+    });
+    let known = |repo: Option<&str>, number: u64| {
+        let target = match condition {
+            Condition::Merged(target)
+            | Condition::SupersededBy(target)
+            | Condition::Closed(target) => Some(target),
+            Condition::HeadChanged(_) => None,
+        };
+        [Some(held), target].into_iter().flatten().any(|target| {
+            target.pr == number
+                && repo.is_none_or(|repo| {
+                    let (_, name) = target.repo.split_once('/').unwrap_or(("", &target.repo));
+                    repo.eq_ignore_ascii_case(&target.repo) || repo.eq_ignore_ascii_case(name)
+                })
+        })
+    };
+    let mut others = Vec::new();
+    let mut at = 0;
+    // Not `captures_iter`: two bare numbers may share the space between them.
+    while let Some(found) = re.captures_at(reason, at) {
+        let whole = found.get(0).expect("a match");
+        let digits = found.get(2).or(found.get(4)).or(found.get(5));
+        let digits = digits.expect("a number");
+        at = digits.end().max(whole.start() + 1);
+        let repo = found.get(1).or(found.get(3)).map(|text| text.as_str());
+        let Ok(number) = digits.as_str().parse::<u64>() else {
+            continue;
+        };
+        let year = found.get(5).is_some() && (2000..2100).contains(&number);
+        if year || known(repo, number) {
+            continue;
+        }
+        let name = format!("{}#{number}", repo.unwrap_or_default());
+        if !others.contains(&name) {
+            others.push(name);
+        }
+    }
+    others
+}
+
 /// What the placer of a hold should know: whether anything lifts it, and
 /// what the lift means. `mode` is the repository's own setting, or why it
 /// could not be read.

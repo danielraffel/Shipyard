@@ -24,7 +24,8 @@ use crate::cloud::GitHubActions;
 use crate::config::LoadedConfig;
 use crate::identity::RuntimeMode;
 use crate::structured_hold::{
-    Condition, HOLD_LABEL, Marker, Mode, placing_notes, validate_placer, validate_reason,
+    Condition, HOLD_LABEL, Marker, Mode, other_targets, placing_notes, validate_placer,
+    validate_reason,
 };
 
 /// The pull request's live state the hold is placed on.
@@ -44,6 +45,8 @@ pub(super) struct HoldArgs {
     pub until: String,
     pub reason: String,
     pub placer: Option<String>,
+    /// The placer has confirmed that the condition alone ends the hold.
+    pub only_this_condition: bool,
     pub dry_run: bool,
     pub json: bool,
 }
@@ -277,6 +280,24 @@ fn stop(
         };
     }
     Stop::NotStopped { detail: last }
+}
+
+/// Refuse a reason that names another pull request than the condition does.
+/// It reads nothing: which head `head-changed` means does not matter here.
+fn check_reason(reason: &str, target: &Target, until: &str) -> Result<(), String> {
+    let condition =
+        condition(until, &"0".repeat(40)).or_else(|_| Condition::parse(until.trim()))?;
+    let others = other_targets(reason, target, &condition);
+    if others.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "the reason names {}, but only `--until {until}` is checked: the hold ends when that \
+         is met, whatever happens to the rest. Name the pull request that must land last in \
+         `--until`, or use `superseded-by:` if another one replaces this one. If the condition \
+         is right as it is, add --only-this-condition. Nothing was changed",
+        others.join(", ")
+    ))
 }
 
 /// Place the hold: read the pull request, add the label (unless it is there),
@@ -560,6 +581,10 @@ pub(super) fn hold_command<W: Write>(
         .map_err(|error| CliFailure::new(2, format!("hold refused: {error}")))?;
     let placer = placer(args.placer.as_deref(), &|name| std::env::var(name).ok())
         .map_err(|error| CliFailure::new(2, format!("hold refused: {error}")))?;
+    if !args.only_this_condition {
+        check_reason(&args.reason, &target, &args.until)
+            .map_err(|error| CliFailure::new(2, format!("hold refused: {error}")))?;
+    }
     // Machine-global config only, as the steward reads it: a checkout's own
     // `.shipyard/` must not choose the `gh` binary or token helper.
     let config = LoadedConfig::load_machine_global(mode)
@@ -792,6 +817,56 @@ mod tests {
             let mut out = Vec::new();
             render(&report, false, &mut out).expect("rendered");
             assert!(String::from_utf8(out).expect("text").contains(said));
+        }
+    }
+
+    #[test]
+    fn a_reason_that_names_another_pull_request_is_refused() {
+        let target = Target::parse("acme/app#7").expect("target");
+        let check = |until: &str, reason: &str| check_reason(reason, &target, until);
+        for (until, reason, named) in [
+            // The two holds this rule is for.
+            (
+                "merged:acme/base#5",
+                "must not merge before base#5 and acme/engine#1055; both have to land",
+                "acme/engine#1055",
+            ),
+            (
+                "head-changed",
+                "the pin pull request #14416 carries the same fix",
+                "#14416",
+            ),
+            (
+                "merged:acme/app#5",
+                "after 14416 and 14417",
+                "#14416, #14417",
+            ),
+            (
+                "merged:acme/app#5",
+                "see https://github.com/acme/engine/pull/9",
+                "acme/engine#9",
+            ),
+            // The right number in another repository.
+            ("merged:acme/app#5", "waits for engine#5", "engine#5"),
+        ] {
+            let error = check(until, reason).expect_err(reason);
+            assert!(error.contains(&format!("names {named}, but")), "{error}");
+            assert!(error.contains("--only-this-condition"), "{error}");
+        }
+        for (until, reason) in [
+            ("merged:acme/app#5", "#5 is the base fix, #7 builds on it"),
+            (
+                "merged:acme/app#5",
+                "acme/app#5, app#5, https://github.com/acme/app/pull/5",
+            ),
+            ("merged:acme/app#14416", "14416 carries the same rule"),
+            (
+                "head-changed",
+                "v0.2.15 on 2026-12-28 at d01aea3e, 14:30Z, 2026 plan, 120 minutes",
+            ),
+            ("head-changed", "wait for the fix push"),
+        ] {
+            assert_eq!(check(until, reason), Ok(()), "{reason}");
         }
     }
 

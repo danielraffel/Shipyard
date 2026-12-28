@@ -480,6 +480,8 @@ only when its `updatedAt` moved or 30 minutes passed, and records
 `outcome` such as `would_lift:<cond>`); the m3 summary line adds `holds=`.
 `shipyard hold` and its comment say whether anything lifts the hold in that
 repository: read that line, since under `shadow` you remove the label by hand.
+It refuses a reason that names another PR than `--until`, because only `--until`
+is checked; `--only-this-condition` confirms the condition.
 `[auto_merge] structured_holds` is `shadow` by default and `enforce` lifts
 (audit comment, then label removal, under the mutation guard, at most 5 per
 pass, terminal after 3 failed attempts). Only a trusted comment outside a

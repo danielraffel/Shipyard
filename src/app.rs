@@ -619,6 +619,7 @@ where
             until,
             reason,
             placer,
+            only_this_condition,
             dry_run,
         } => {
             return hold_cmd::hold_command(
@@ -627,6 +628,7 @@ where
                     until,
                     reason,
                     placer,
+                    only_this_condition,
                     dry_run,
                     json: cli.json,
                 },

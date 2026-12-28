@@ -33,8 +33,10 @@ request and prints what it would do; `--json` prints the report.
 
 The command also says how the hold ends. When the base branch is in `shadow`
 or `off`, the output and the comment say that nothing lifts the hold by
-itself. Name one condition per hold: a second one written in the reason is not
-read, and the hold lifts without it. If the other pull request replaces this
+itself. A hold has one condition, and the reason is not read. So the command
+refuses a reason that names another pull request or issue than `--until` does:
+the hold would end without it. Name the one that must land last, or add
+`--only-this-condition` when the condition is right as it is. If the other pull request replaces this
 one, use `superseded-by:`. A `merged:` lift lets this one merge as well.
 
 Labelling a pull request that already carries the label adds no label event,

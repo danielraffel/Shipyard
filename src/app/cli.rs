@@ -926,6 +926,10 @@ pub(super) enum Command {
         /// `<user>@<host>`.
         #[arg(long, value_name = "ID")]
         placer: Option<String>,
+        /// Confirm that `--until` alone ends the hold although the reason
+        /// names another pull request.
+        #[arg(long)]
+        only_this_condition: bool,
         /// Read the pull request and print what would be done; write nothing.
         #[arg(long)]
         dry_run: bool,
@@ -5573,6 +5577,7 @@ mod tests {
             until,
             reason,
             placer,
+            only_this_condition,
             dry_run,
         } = cli.command
         else {
@@ -5582,7 +5587,7 @@ mod tests {
             (target.as_str(), until.as_str(), reason.as_str()),
             ("o/r#7", "merged:o/r#5", "base fix first")
         );
-        assert!(placer.is_none() && dry_run);
+        assert!(placer.is_none() && dry_run && !only_this_condition);
         assert!(Cli::try_parse_from(["shipyard", "hold", "o/r#7", "--reason", "x"]).is_err());
     }
 
