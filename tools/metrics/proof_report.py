@@ -16,6 +16,7 @@ import collections
 import datetime as dt
 import json
 import os
+import pathlib
 import re
 import sys
 
@@ -49,8 +50,8 @@ def mac_minutes(job):
     return wc.job_cost(job)[0] if "self-hosted" in labels and any("macos" in x for x in labels) else 0.0
 
 
-def is_workflow(run, workflow):
-    return (run["path"] or "").endswith("/" + workflow)
+def names(path, workflow):
+    return (path or "").endswith("/" + workflow)
 
 
 def failed_step(job):
@@ -113,9 +114,7 @@ def read_pull(rd, number, group_sha):
             if verdict and verdict[0].upper() == "APPROVE" and out["head"].startswith(verdict[1].lower()):
                 out["approved"].append(at)
     away = {t: abs(wc.parse_time(t) - wc.parse_time(dated)) for t in added}
-    nearest = min(away, key=away.get, default=None)
-    if nearest and away[nearest] <= ADMISSION_SKEW:
-        out["admitted"] = nearest
+    out["admitted"] = min((t for t in away if away[t] <= ADMISSION_SKEW), key=away.get, default=None)
     return out
 
 
@@ -163,7 +162,7 @@ def collect(rd, workflow, lo, hi, branch, now):
     attempts, pulls, states = {}, {}, {}
     for event in EVENTS:
         for r in runs[event]:
-            if is_workflow(r, workflow) or r["conclusion"] in RED or (r.get("run_attempt") or 1) > 1:
+            if names(r["path"], workflow) or r["conclusion"] in RED or (r.get("run_attempt") or 1) > 1:
                 attempts[r["id"]] = read_attempts(rd, r)
     for r, m in entries:
         if r["head_sha"] in pulls:
@@ -201,7 +200,7 @@ def compute(data, workflow, proof_job, proof_minutes=5.0, ignore=()):
         n = collections.Counter()
         minutes = 0.0
         for r in data["runs"][event]:
-            if not is_workflow(r, workflow) or r["created_at"] < data["since"]:
+            if not names(r["path"], workflow) or r["created_at"] < data["since"]:
                 continue
             n["runs"] += 1
             attempts = data["attempts"].get(r["id"])
@@ -214,14 +213,8 @@ def compute(data, workflow, proof_job, proof_minutes=5.0, ignore=()):
             for j in mine:
                 mac = mac_minutes(j)
                 minutes += mac
-                if j["status"] != "completed":
-                    kind = "unfinished"
-                elif mac >= proof_minutes:
-                    kind = "proof_ran"
-                elif j["conclusion"] == "success":
-                    kind = "passed_without_proof"
-                else:
-                    kind = "no_result"
+                kind = ("unfinished" if j["status"] != "completed" else "proof_ran" if mac >= proof_minutes
+                        else "passed_without_proof" if j["conclusion"] == "success" else "no_result")
                 n[kind] += 1
                 outcome.setdefault(r["head_sha"], []).append((kind, j["conclusion"] in RED))
         proofs[event] = {k: n[k] for k in ("runs", "proof_ran", "passed_without_proof", "no_result", "unfinished", "unread")}
@@ -255,7 +248,7 @@ def build_entries(data, workflow, proof_job):
             g["unread"].add(r["path"])
             attempts = [{"conclusion": r["conclusion"], "ended": NO_TIME, "jobs": []}]
         g["tries"][r["path"]] += attempts
-        if is_workflow(r, workflow):
+        if names(r["path"], workflow):
             g["own"] += [j for a in attempts for j in a["jobs"] if j["name"] == proof_job]
     for g in entries.values():
         g["failures"] = failures_of(g, workflow, proof_job)
@@ -269,7 +262,7 @@ def failures_of(g, workflow, proof_job):
     for path, tries in g["tries"].items():
         for a in tries:
             red = [j for j in a["jobs"] if j["conclusion"] in RED
-                   and (a["conclusion"] in RED or (path or "").endswith("/" + workflow) and j["name"] == proof_job)]
+                   and (a["conclusion"] in RED or names(path, workflow) and j["name"] == proof_job)]
             seen = [((path, j["name"], failed_step(j)), j["completed_at"] or "") for j in red]
             if a["conclusion"] in RED and not red:
                 seen = [((path, "", ""), a["ended"])]
@@ -299,7 +292,7 @@ def result_of(g, failure):
 
 def own_proof(g, workflow, merged):
     """The proof job's result when the entry landed. An attempt started later does not count."""
-    if any((path or "").endswith("/" + workflow) for path in g["unread"]) or not merged:
+    if any(names(path, workflow) for path in g["unread"]) or not merged:
         return "unknown"
     seen = [j for j in g["own"] if (j.get("started_at") or j.get("created_at") or "") <= merged]
     if not seen:
@@ -391,24 +384,19 @@ def queue_report(data, workflow, proof_job, ignore):
                      "red_checks": sorted({x for names in seen for x in names or []})})
     rows.sort(key=lambda c: (-c["failed_entries"], c["pr"]))
 
-    admitted, no_admission = {}, 0
-    for sha, g in window.items():
-        if pull(sha).get("admitted"):
-            admitted[g["pr"], pull(sha)["head"], pull(sha)["admitted"]] = red_checks(sha)
-        else:
-            no_admission += 1
+    admitted = {(g["pr"], pull(sha)["head"], pull(sha)["admitted"]): red_checks(sha)
+                for sha, g in window.items() if pull(sha).get("admitted")}
+    red_heads = [{"pr": k[0], "head": k[1], "at": k[2], "checks": v} for k, v in sorted(admitted.items(), key=lambda kv: kv[0][2]) if v]
     out = {"entries_built": len(window), "failed_entries": len(failures), "failures": failures,
            "failed_entries_unknown": sum(f["kind"] == "unknown" or bool(f["unresolved"]) for f in failures),
            "failed_entries_passed_on_rerun": sum(f["kind"] == "passed_on_rerun" for f in failures),
            "entries_unread": sum(bool(g["unread"]) and not g["failures"] for g in window.values()),
-           "admitted_with_red_check": [{"pr": k[0], "head": k[1], "at": k[2], "checks": v}
-                                       for k, v in sorted(admitted.items(), key=lambda kv: kv[0][2]) if v],
-           "admissions": len(admitted), "admissions_unread": sum(v is None for v in admitted.values()),
-           "entries_without_admission": no_admission}
-    known = ("merged_pull_requests", "culprits", "culprits_by_flag", "landed_own_proof", "landed_other_check",
-             "approval_to_merge_minutes")
+           "admitted_with_red_check": red_heads, "admissions": len(admitted),
+           "admissions_unread": sum(v is None for v in admitted.values()),
+           "entries_without_admission": sum(not pull(sha).get("admitted") for sha in window)}
     if landed_shas is None:  # nothing below can be told without the branch
-        return dict(out, **dict.fromkeys(known))
+        return dict(out, **dict.fromkeys(("merged_pull_requests", "culprits", "culprits_by_flag", "landed_own_proof",
+                                          "landed_other_check", "approval_to_merge_minutes")))
     landed = sorted((s for s in window if s in landed_shas), key=lambda s: window[s]["at"])
     own, other, waits = {"red": [], "unfinished": [], "unknown": []}, {"red": [], "unknown": []}, []
     for sha in landed:
@@ -417,7 +405,7 @@ def queue_report(data, workflow, proof_job, ignore):
         result = own_proof(g, workflow, merged)
         if result in own:
             own[result].append(row)
-        if any(merged and when <= merged and not ((path or "").endswith("/" + workflow) and job == proof_job)
+        if any(merged and when <= merged and not (names(path, workflow) and job == proof_job)
                for (path, job, _), (when, _) in g["failures"].items()):
             other["red"].append(row)
         elif g["unread"] or not merged:
@@ -505,8 +493,7 @@ def main(argv=None, now=None, fetch=None):
     md = render_md(rep, a.repo, a.since, a.until)
     for path, text in ((a.json_out, json.dumps(rep, indent=1)), (a.md_out, md)):
         if path:
-            with open(path, "w") as fh:
-                fh.write(text)
+            pathlib.Path(path).write_text(text, encoding="utf-8")
     print(md)
     return 0
 

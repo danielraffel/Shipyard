@@ -176,13 +176,6 @@ class Queue(unittest.TestCase):
         w.group(2, 12, 11, "failure", step="Test")
         self.assertEqual(w.culprits(), [(1, 1), (2, 1)])
 
-    def test_a_green_entry_between_ends_the_chain(self):
-        w = World()
-        w.group(1, 11, 10, "failure", step="Test")
-        w.group(2, 12, 11)
-        w.group(3, 13, 12, "failure", step="Test")
-        self.assertEqual(w.culprits(), [(1, 1), (3, 1)])
-
     def test_the_start_of_the_window_does_not_move_the_culprit(self):
         w = self.broken_chain()
         w.d["runs"]["merge_group"][0]["created_at"] = at(-30)
@@ -214,7 +207,8 @@ class Queue(unittest.TestCase):
         del w.d["attempts"][w.side(1, 11, 10)]
         w.group(2, 12, 11)
         w.side(2, 12, 11, "failure", step="Lint")
-        self.assertEqual(w.culprits(), [(2, 1)])
+        w.group(3, 13, 12, "failure", step="Test")  # and so does a proof that passed
+        self.assertEqual(w.culprits(), [(2, 1), (3, 1)])
 
     def test_a_job_that_passed_on_a_rerun_ends_the_chain_though_its_run_failed(self):
         w = World()
@@ -392,11 +386,16 @@ class Reading(unittest.TestCase):
         p = self.collect()["pulls"][sha(11)]
         self.assertEqual((p["approved"], p["merged"]), ([at(3)], at(80)))
 
-    def test_unread_head_checks_keep_the_admission_and_the_merge(self):
+    def without(self, part):
+        """The fetch with one kind of read failing."""
         def fetch(path):
-            if "check-runs" in path:
+            if part in path:
                 raise pr.pm.ReadError(path)
-            return self.fetch(path)
+            return copy.deepcopy(self.fetch(path))
+        return fetch
+
+    def test_unread_head_checks_keep_the_admission_and_the_merge(self):
+        fetch = self.without("check-runs")
         p = self.collect(fetch)["pulls"][sha(11)]
         self.assertEqual((p["admitted"], p["merged"], p["checks"]), (at(9), at(80), None))
         self.assertEqual(self.report(fetch)["queue"]["culprits_by_flag"]["unknown"], 1)
@@ -418,11 +417,7 @@ class Reading(unittest.TestCase):
 
     def test_an_unread_listing_leaves_no_figure_behind(self):
         for event in pr.EVENTS:
-            def fetch(path, event=event):
-                if f"event={event}&" in path:
-                    raise pr.pm.ReadError(path)
-                return self.fetch(path)
-            rep = self.report(fetch)
+            rep = self.report(self.without(f"event={event}&"))
             self.assertEqual((rep["proofs"][event], rep["wrong_reuse"], rep["queue"] is None), (None, None, event == "merge_group"))
             text = pr.render_md(rep, "acme/app", T0, T0)
             self.assertIn(f"| {event} | not read |", text)
@@ -454,12 +449,8 @@ class Reading(unittest.TestCase):
 
     def test_a_failed_read_is_partial(self):
         for broken in ("issues/5/timeline", "actions/runs/7/jobs", "commits?", "actions/workflows/", "compare/", "check-runs"):
-            def fetch(path, broken=broken):
-                if broken in path:
-                    raise pr.pm.ReadError(path)
-                return copy.deepcopy(self.fetch(path))
             with self.subTest(broken=broken):
-                rep = self.report(fetch)
+                rep = self.report(self.without(broken))
                 self.assertTrue(rep["partial"])
                 self.assertIn("PARTIAL", pr.render_md(rep, "acme/app", T0, T0))
 
