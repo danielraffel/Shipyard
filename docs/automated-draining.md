@@ -1156,21 +1156,22 @@ held a runner from 05:41Z. Under this rule it is doomed at 05:10:27Z, and
 Under `HEADGREEN` a failed group dooms nothing, because a later green group that
 contains the entry still lands it. GitHub removes a failed entry only after
 every entry behind it failed too. The steward names a possible culprit earlier,
-in a `merge-group-suspect` line, in the row of a failed entry and in
-`possible_culprits`. All of
-these must hold:
+in a `merge-group-suspect` line and in `possible_culprits`. All of these must
+hold:
 
 - A job of a required context failed on its group.
 - The group directly behind it is built on it and failed at the same step.
 - That step succeeded on every entry ahead. For the front entry it succeeded on
   the branch commit beneath it. A green job that skipped the step does not
   count.
-- No entry further back is green or got past the step.
+- No entry further back got past the step or satisfied the context. A skipped or
+  neutral job satisfies it.
 - Neither log shows a known environment failure, service outage or step
   timeout.
 
-This is a report under `dry-run` and `on`; it removes nothing. A queue that is
-being rebuilt, or an answer that could not be read, names nobody. The name is
+This is a report under `dry-run` and `on`; `off` skips it. It removes nothing and
+is read last in the pass. A queue that is being rebuilt or was not read in full
+names nobody, and an answer that is missing or malformed is reported. The name is
 not proof: two different failures of one step look alike, and an outage with
 an unknown log line looks like a defect.
 

@@ -85,6 +85,10 @@ case "$*" in
       labels='{{"name":"{managed}"}},{{"name":"{needs_agent}"}}'
     fi
     printf '{{"id":"PR_%s","number":%s,"state":"OPEN","isDraft":false,"baseRefName":"main","headRefOid":"%s","headRefName":"feature-%s","mergeStateStatus":"CLEAN","autoMergeRequest":null,"labels":[%s],"statusCheckRollup":[%s,{{"__typename":"StatusContext","context":"{handoff}","state":"SUCCESS","createdAt":"2026-11-08T00:00:00Z"}}]}}' "$n" "$n" "$head" "$n" "$labels" "$checks" ;;
+  *"commits/aaaa"*"/check-runs"*|*"commits/bbbb"*"/check-runs"*)
+    printf '%s' '{{"total_count":1,"check_runs":[{{"id":1,"name":"macos","app":{{"id":1}},"check_suite":{{"id":1}},"status":"completed","conclusion":"failure","started_at":"2026-11-08T00:00:00Z","completed_at":"2026-11-08T00:00:00Z"}}]}}' ;;
+  *"commits/aaaa"*"/statuses"*|*"commits/bbbb"*"/statuses"*) printf '[]' ;;
+  *"runs?head_sha=aaaa"*|*"runs?head_sha=bbbb"*) printf '%s' '{{"total_count":0,"workflow_runs":[]}}' ;;
   *) printf '%s' '{{}}' ;;
 esac
 "#,
@@ -622,4 +626,45 @@ esac
         .find(|invariant| invariant.id == "recovery_consumer")
         .unwrap_or_else(|| panic!("no recovery_consumer in {:?}", report.invariants));
     assert!(consumer.incident(), "{consumer:?}");
+}
+
+/// The search for a queue's culprit only reports, so a slow answer to it must
+/// not use up the time an eligible pull request needs.
+#[test]
+fn the_search_for_a_culprit_reads_after_every_admission() {
+    let temp = tempfile::tempdir().expect("temp");
+    let log = temp.path().join("calls");
+    let actions = fixture_gh(&temp, &log);
+    let mut observation = observation_for(fixture_pr(ADMISSIBLE, false), true);
+    observation.merge_queue_grouping = Some("HEADGREEN".to_owned());
+    observation.base_sha = Some("c".repeat(40));
+    for (number, position, group) in [(21, 1, "a"), (22, 2, "b")] {
+        let mut pr = fixture_pr(number, false);
+        pr.fact.queue_position = Some(position);
+        observation.prs.push(pr);
+        observation
+            .merge_group_heads
+            .insert(number, group.repeat(40));
+    }
+    let control = mutation_control(&temp, "studio", "studio");
+    let (args, ledger) = (apply_args(), &mut StewardLedger::default());
+    let path = temp.path().join("ledger.json");
+    let _ = apply_repo_plan(
+        &actions,
+        &args,
+        &observation,
+        &path,
+        ledger,
+        0,
+        Some(&control),
+        None,
+    );
+    let calls = fs::read_to_string(log).expect("calls");
+    let of = |part: &str| calls.lines().position(|call| call.contains(part));
+    assert!(of("pr view 7 ").is_some(), "{calls}");
+    assert_eq!(
+        of("/git/commits/aaaa"),
+        Some(calls.lines().count() - 1),
+        "{calls}"
+    );
 }

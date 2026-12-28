@@ -12,9 +12,13 @@
 //! * the group directly behind it, which contains it, failed at the same step;
 //! * that step succeeded on every entry ahead, or on the branch commit beneath
 //!   the front entry. A green job that skipped the step shows nothing;
-//! * no entry further back is green or got past the step, and each was read;
+//! * no entry further back is green or got past the step;
 //! * neither log shows a known environment failure, service outage or step
 //!   timeout, which can hit two groups in a row.
+//!
+//! It needs the whole queue, each group built on the one ahead of it and the
+//! front one on the branch as observed. An answer that was not read, or not
+//! understood, names nobody and is reported.
 //!
 //! **Report only.** Nothing here removes an entry, in any mode, and the name
 //! is not proof. Before anything acts on it, three gaps must close: two
@@ -29,13 +33,47 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::merge_group_stall::{self, ContextResult};
+use super::{ObservedPr, RepoObservation};
 use crate::merge_steward::RequiredCheck;
 
-/// One queue entry from the front, with its group's results.
-pub(super) struct Group<'a> {
-    pub(super) pr: u64,
-    pub(super) sha: &'a str,
-    pub(super) results: &'a [ContextResult],
+/// The groups of a queue from the front.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Queue {
+    groups: Vec<Group>,
+    /// Whether every entry has a place, a group and a reading.
+    complete: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Group {
+    pr: u64,
+    sha: String,
+    results: Vec<ContextResult>,
+}
+
+impl Queue {
+    /// `queued` is sorted by position. The readings move out of `results`.
+    pub(super) fn new(
+        observation: &RepoObservation,
+        queued: &[(u64, &ObservedPr)],
+        results: &mut BTreeMap<u64, Vec<ContextResult>>,
+    ) -> Self {
+        let heads = &observation.merge_group_heads;
+        let groups = queued
+            .iter()
+            .zip(1..)
+            .map_while(|((position, pr), slot)| {
+                let pr = (*position == slot).then_some(pr.fact.number)?;
+                Some(Group {
+                    pr,
+                    sha: heads.get(&pr)?.clone(),
+                    results: results.remove(&pr)?,
+                })
+            })
+            .collect::<Vec<_>>();
+        let complete = groups.len() == queued.len() && groups.len() == heads.len();
+        Self { groups, complete }
+    }
 }
 
 /// The entry that may have broken the queue, and the entry behind it that
@@ -51,30 +89,39 @@ pub(super) struct Suspect {
     pub(super) next_job: u64,
 }
 
-impl Suspect {
-    pub(super) fn describe(&self) -> String {
-        format!(
-            "possible culprit, not confirmed: `{}` failed at \"{}\" (job {}), #{} built on it failed there too (job {}), and the step passed ahead of it; reported only",
-            self.context, self.step, self.job, self.next_pr, self.next_job
-        )
+/// At most one suspect per required context, and why a search ended early.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub(super) struct Report {
+    pub(super) suspects: Vec<Suspect>,
+    pub(super) errors: Vec<String>,
+}
+
+impl Report {
+    pub(super) fn lines(&self) -> Vec<String> {
+        let suspects = self.suspects.iter().map(|suspect| {
+            format!(
+                "merge-group-suspect #{} group {:.12}: possible culprit, not confirmed: `{}` failed at \"{}\" (job {}), #{} built on it failed there too (job {}), and the step passed ahead of it; reported only",
+                suspect.pr, suspect.group_sha, suspect.context, suspect.step, suspect.job, suspect.next_pr, suspect.next_job
+            )
+        });
+        let errors = self.errors.iter();
+        let errors = errors.map(|error| format!("merge-group-suspect: nobody named for {error}"));
+        suspects.chain(errors).collect()
     }
 }
 
 type RunGh<'a> = &'a dyn Fn(&[String]) -> Result<String, String>;
 
-/// The possible culprit of each required context, and why the search ended
-/// early, if it did. `queue` starts at the front and has no gap. Nothing is
-/// read until two neighbours failed the same context, and nothing after
-/// `out_of_time`. One answer is read once.
+/// The possible culprit of each required context. Nothing is read until two
+/// neighbours failed the same context, and nothing after `out_of_time`. One
+/// answer is read once.
 pub(super) fn find(
     run_gh: RunGh<'_>,
     out_of_time: &dyn Fn() -> bool,
-    repo: &str,
-    required: &[RequiredCheck],
-    queue: &[Group<'_>],
-) -> (Vec<Suspect>, Option<String>) {
+    observation: &RepoObservation,
+    queue: &Queue,
+) -> Report {
     let answers = RefCell::new(BTreeMap::new());
-    let error = RefCell::new(None);
     let read = |argv: &[String]| {
         if let Some(answer) = answers.borrow().get(argv) {
             return Clone::clone(answer);
@@ -84,23 +131,23 @@ pub(super) fn find(
         } else {
             run_gh(argv)
         };
-        if let Err(why) = &answer {
-            error.borrow_mut().get_or_insert_with(|| why.clone());
-        }
         answers.borrow_mut().insert(argv.to_vec(), answer.clone());
         answer
     };
     let search = Search {
         run_gh: &read,
-        repo,
-        required,
-        queue,
+        observation,
+        queue: &queue.groups,
+        complete: queue.complete,
     };
-    let suspects = required
-        .iter()
-        .filter_map(|rule| search.suspect(rule))
-        .collect();
-    (suspects, error.into_inner())
+    let mut report = Report::default();
+    for rule in &observation.required_checks {
+        match search.suspect(rule) {
+            Ok(suspect) => report.suspects.extend(suspect),
+            Err(error) => report.errors.push(format!("`{}`: {error}", rule.context)),
+        }
+    }
+    report
 }
 
 /// A step of a job: its name, and which of the steps with that name it is.
@@ -108,129 +155,158 @@ type Step = (String, usize);
 
 struct Search<'a> {
     run_gh: RunGh<'a>,
-    repo: &'a str,
-    required: &'a [RequiredCheck],
-    queue: &'a [Group<'a>],
+    observation: &'a RepoObservation,
+    queue: &'a [Group],
+    complete: bool,
 }
 
 impl Search<'_> {
-    fn suspect(&self, rule: &RequiredCheck) -> Option<Suspect> {
-        let failed = |index: usize| failed_job(self.queue[index].results, rule);
+    fn suspect(&self, rule: &RequiredCheck) -> Result<Option<Suspect>, String> {
+        let failed = |index: usize| failed_job(&self.queue[index].results, rule);
         let pairs = (1..self.queue.len())
             .filter_map(|next| Some((next - 1, failed(next - 1)?, failed(next)?)))
             .collect::<Vec<_>>();
         if pairs.is_empty() {
-            return None;
+            return Ok(None);
         }
-        let base = self.stacked_on()?;
+        if !self.complete {
+            return Err("the queue was not read in full".to_owned());
+        }
+        let base = self.observation.base_sha.as_deref();
+        let base = base.ok_or("the branch commit was not read")?;
+        if !self.stacked_on(base)? {
+            return Ok(None);
+        }
         // An entry whose neighbour failed elsewhere is no suspect, so the
         // search goes on behind it.
-        for (index, job, next_job) in pairs {
+        'pairs: for (index, job, next_job) in pairs {
             let Some(step) = failed_step(&self.steps(job)?) else {
                 continue;
             };
             if failed_step(&self.steps(next_job)?).as_ref() != Some(&step) {
                 continue;
             }
-            let passed_ahead = if index == 0 {
-                let results =
-                    merge_group_stall::read_results(self.run_gh, self.repo, &base, self.required)
-                        .ok()?;
-                self.got_past(&results, rule, &step) == Some(true)
-            } else {
-                self.queue[..index]
-                    .iter()
-                    .all(|ahead| self.got_past(ahead.results, rule, &step) == Some(true))
-            };
-            // An unread job behind the pair could clear it.
-            let green_behind = self.queue[index + 2..].iter().any(|behind| {
-                merge_group_stall::passed_context(behind.results, rule)
-                    || self.got_past(behind.results, rule, &step) != Some(false)
-            });
-            let own_failure = |job| {
-                crate::environment_requeue::live_failure_outside_change(
-                    self.run_gh,
-                    self.repo,
-                    &rule.context,
-                    job,
-                    "failure",
-                ) == Ok(false)
-            };
-            if passed_ahead && !green_behind && own_failure(job) && own_failure(next_job) {
-                return Some(Suspect {
-                    pr: self.queue[index].pr,
-                    group_sha: self.queue[index].sha.to_owned(),
-                    context: rule.context.clone(),
-                    step: step.0,
-                    job,
-                    next_pr: self.queue[index + 1].pr,
-                    next_job,
-                });
+            if index == 0 {
+                let repo = &self.observation.repo;
+                let required = &self.observation.required_checks;
+                let below = merge_group_stall::read_results(self.run_gh, repo, base, required)?;
+                if !self.got_past(&below, rule, &step)? {
+                    continue;
+                }
             }
+            for ahead in &self.queue[..index] {
+                if !self.got_past(&ahead.results, rule, &step)? {
+                    continue 'pairs;
+                }
+            }
+            for behind in &self.queue[index + 2..] {
+                if satisfied(&behind.results, rule)
+                    || self.got_past(&behind.results, rule, &step)?
+                {
+                    continue 'pairs;
+                }
+            }
+            for job in [job, next_job] {
+                if self.outside_change(rule, job)? {
+                    continue 'pairs;
+                }
+            }
+            return Ok(Some(Suspect {
+                pr: self.queue[index].pr,
+                group_sha: self.queue[index].sha.clone(),
+                context: rule.context.clone(),
+                step: step.0,
+                job,
+                next_pr: self.queue[index + 1].pr,
+                next_job,
+            }));
         }
-        None
+        Ok(None)
     }
 
-    /// The branch commit beneath the front entry, when every group is built
-    /// on the one ahead of it. During a rebuild that does not hold.
-    fn stacked_on(&self) -> Option<String> {
-        let mut base = None;
-        let mut ahead: Option<&str> = None;
+    fn outside_change(&self, rule: &RequiredCheck, job: u64) -> Result<bool, String> {
+        let (repo, check) = (&self.observation.repo, &rule.context);
+        crate::environment_requeue::live_failure_outside_change(
+            self.run_gh,
+            repo,
+            check,
+            job,
+            "failure",
+        )
+    }
+
+    /// Whether every group is built on the one ahead of it and the front one
+    /// on `base`. During a rebuild that does not hold.
+    fn stacked_on(&self, base: &str) -> Result<bool, String> {
+        let mut below = base;
         for group in self.queue {
             let commit = self.read(&format!("git/commits/{}", group.sha))?;
-            let below = commit.pointer("/parents/0/sha")?.as_str()?;
-            if ahead.is_some_and(|ahead| ahead != below) {
-                return None;
+            let parent = commit.pointer("/parents/0/sha").and_then(Value::as_str);
+            if parent.ok_or("malformed commit")? != below {
+                return Ok(false);
             }
-            base.get_or_insert_with(|| below.to_owned());
-            ahead = Some(group.sha);
+            below = &group.sha;
         }
-        base
+        Ok(true)
     }
 
     /// Whether the newest job of `rule`, finished or not, completed `step`.
-    /// `None` when that job could not be read.
     fn got_past(
         &self,
         results: &[ContextResult],
         rule: &RequiredCheck,
         step: &Step,
-    ) -> Option<bool> {
-        let newest =
-            merge_group_stall::newest_result(results, rule).filter(|result| !result.status);
-        let Some(result) = newest else {
-            return Some(false);
+    ) -> Result<bool, String> {
+        let newest = merge_group_stall::newest_result(results, rule);
+        let Some(result) = newest.filter(|result| !result.status) else {
+            return Ok(false);
         };
         let steps = self.steps(result.id)?;
-        Some(
-            steps
-                .iter()
-                .any(|(seen, conclusion)| seen == step && conclusion == "success"),
-        )
+        let passed = |(seen, ended): &(Step, String)| seen == step && ended == "success";
+        Ok(steps.iter().any(passed))
     }
 
     /// A job's steps in order, with an empty conclusion while one still runs.
-    fn steps(&self, job: u64) -> Option<Vec<(Step, String)>> {
-        let job = self.read(&format!("actions/jobs/{job}"))?;
+    fn steps(&self, job: u64) -> Result<Vec<(Step, String)>, String> {
+        let answer = self.read(&format!("actions/jobs/{job}"))?;
         let mut seen: BTreeMap<String, usize> = BTreeMap::new();
-        job.get("steps")?
-            .as_array()?
-            .iter()
-            .map(|step| {
-                let name = step.get("name")?.as_str()?.to_owned();
-                let nth = seen.entry(name.clone()).or_default();
-                *nth += 1;
-                let conclusion = step.get("conclusion").and_then(Value::as_str);
-                Some(((name, *nth), conclusion.unwrap_or_default().to_owned()))
-            })
-            .collect()
+        let mut parse = |step: &Value| {
+            let name = step.get("name")?.as_str()?.to_owned();
+            let nth = seen.entry(name.clone()).or_default();
+            *nth += 1;
+            let conclusion = match step.get("conclusion") {
+                None | Some(Value::Null) => "",
+                Some(conclusion) => conclusion.as_str()?,
+            };
+            Some(((name, *nth), conclusion.to_owned()))
+        };
+        answer
+            .get("steps")
+            .and_then(Value::as_array)
+            .and_then(|steps| steps.iter().map(&mut parse).collect())
+            .ok_or_else(|| format!("malformed steps of job {job}"))
     }
 
-    fn read(&self, path: &str) -> Option<Value> {
-        let path = format!("repos/{}/{path}", self.repo);
-        let raw = (self.run_gh)(&["api".to_owned(), path]).ok()?;
-        serde_json::from_str(&raw).ok()
+    fn read(&self, path: &str) -> Result<Value, String> {
+        let argv = [
+            "api".to_owned(),
+            format!("repos/{}/{path}", self.observation.repo),
+        ];
+        serde_json::from_str(&(self.run_gh)(&argv)?).map_err(|error| format!("{path}: {error}"))
     }
+}
+
+/// Whether the newest result lets the group land: a skipped or neutral job
+/// satisfies a required context too.
+fn satisfied(results: &[ContextResult], rule: &RequiredCheck) -> bool {
+    merge_group_stall::newest_result(results, rule).is_some_and(|result| {
+        let ended = result.conclusion.as_deref().filter(|_| result.completed);
+        ended.is_some_and(|ended| {
+            ["success", "skipped", "neutral"]
+                .iter()
+                .any(|passing| ended.eq_ignore_ascii_case(passing))
+        })
+    })
 }
 
 /// The Actions job behind a plain `failure` of `rule`. A timeout or a commit

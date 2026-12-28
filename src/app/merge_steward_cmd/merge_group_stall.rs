@@ -867,13 +867,10 @@ pub(super) struct StallPass {
     pub(super) other_doomed: BTreeMap<u64, Vec<FailedProducer>>,
     /// Entries whose group could not be read, with why.
     pub(super) unread: BTreeMap<u64, String>,
-    /// Who may have broken a `HEADGREEN` queue ([`super::queue_culprit`]):
-    /// reported, never removed.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub(super) possible_culprits: Vec<super::queue_culprit::Suspect>,
-    /// Why that search could not read everything.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) culprit_error: Option<String>,
+    /// A `HEADGREEN` queue as read, for [`super::queue_culprit`] at the end of
+    /// the pass. `None` for other queues and under `off`.
+    #[serde(skip)]
+    pub(super) headgreen: Option<super::queue_culprit::Queue>,
     /// The queue-removals ledger after reconciliation
     /// ([`super::defect_fix_removals`]).
     pub(super) defect_fix: super::defect_fix_removals::Reading,
@@ -973,19 +970,6 @@ impl StallPass {
                 ));
             }
         }
-        lines.extend(self.possible_culprits.iter().map(|suspect| {
-            format!(
-                "merge-group-suspect #{} group {}: {}",
-                suspect.pr,
-                short(&suspect.group_sha),
-                suspect.describe()
-            )
-        }));
-        lines.extend(
-            self.culprit_error
-                .iter()
-                .map(|error| format!("merge-group-suspect: not every answer was read: {error}")),
-        );
         for (pr, error) in &self.unread {
             lines.push(format!(
                 "merge-group-stalled #{pr}: group unread, nothing decided: {error}"
@@ -1064,33 +1048,18 @@ fn read_queue(
     (full, results)
 }
 
-/// [`observe_until`] without a deadline.
-#[cfg(test)]
-pub(super) fn observe(
-    run_gh: &dyn Fn(&[String]) -> Result<String, String>,
-    observation: &RepoObservation,
-    mode: PoisonHold,
-    producers: &BTreeMap<String, String>,
-    now: DateTime<Utc>,
-) -> StallPass {
-    observe_until(run_gh, observation, mode, producers, now, None)
-}
-
 /// Judge every queued entry with a merge group head. A head with no active
 /// run in the census gets the full reading (three reads) and [`judge`]; a
 /// head with a run still going gets the light reading for [`judge_failed`]
 /// (two reads), unless the mode is `off`. A required context that reported
 /// failure decides first, then the absent-context rules.
 #[allow(clippy::too_many_lines)] // Queue order and the group reads determine eligibility together.
-/// `deadline` ends the pass: the search for a possible culprit then reads
-/// nothing more.
-pub(super) fn observe_until(
+pub(super) fn observe(
     run_gh: &dyn Fn(&[String]) -> Result<String, String>,
     observation: &RepoObservation,
     mode: PoisonHold,
     producers: &BTreeMap<String, String>,
     now: DateTime<Utc>,
-    deadline: Option<std::time::Instant>,
 ) -> StallPass {
     let mut pass = StallPass {
         mode,
@@ -1107,7 +1076,7 @@ pub(super) fn observe_until(
         .filter_map(|pr| Some((pr.fact.queue_position?, pr)))
         .collect::<Vec<_>>();
     queued.sort_by_key(|(position, _)| *position);
-    let (full, results) = read_queue(run_gh, observation, mode, &queued, &mut pass);
+    let (full, mut results) = read_queue(run_gh, observation, mode, &queued, &mut pass);
     for (index, (position, pr)) in queued.iter().enumerate() {
         let number = pr.fact.number;
         let Some(group_sha) = observation.merge_group_heads.get(&number) else {
@@ -1221,52 +1190,17 @@ pub(super) fn observe_until(
             }
         }
     }
-    // An unread group could clear the pair ahead of it.
-    if pass.unread.is_empty() {
-        (pass.possible_culprits, pass.culprit_error) =
-            possible_culprits(run_gh, observation, mode, &queued, &results, deadline);
+    let grouping = observation.merge_queue_grouping.as_deref();
+    if mode != PoisonHold::Off
+        && grouping.is_some_and(|grouping| grouping.eq_ignore_ascii_case("HEADGREEN"))
+    {
+        pass.headgreen = Some(super::queue_culprit::Queue::new(
+            observation,
+            &queued,
+            &mut results,
+        ));
     }
     pass
-}
-
-/// The entries that may have broken a `HEADGREEN` queue. Only the gapless
-/// front of the queue whose groups were read is judged; nothing is read under
-/// `off`.
-fn possible_culprits(
-    run_gh: &dyn Fn(&[String]) -> Result<String, String>,
-    observation: &RepoObservation,
-    mode: PoisonHold,
-    queued: &[(u64, &ObservedPr)],
-    results: &BTreeMap<u64, Vec<ContextResult>>,
-    deadline: Option<std::time::Instant>,
-) -> (Vec<super::queue_culprit::Suspect>, Option<String>) {
-    if mode == PoisonHold::Off
-        || !observation
-            .merge_queue_grouping
-            .as_deref()
-            .is_some_and(|grouping| grouping.eq_ignore_ascii_case("HEADGREEN"))
-    {
-        return (Vec::new(), None);
-    }
-    let front = queued
-        .iter()
-        .zip(1..)
-        .map_while(|((position, pr), slot)| {
-            let pr = (*position == slot).then_some(pr.fact.number)?;
-            Some(super::queue_culprit::Group {
-                pr,
-                sha: observation.merge_group_heads.get(&pr)?,
-                results: results.get(&pr)?,
-            })
-        })
-        .collect::<Vec<_>>();
-    super::queue_culprit::find(
-        run_gh,
-        &|| super::pass_budget::deadline_passed(deadline),
-        &observation.repo,
-        &observation.required_checks,
-        &front,
-    )
 }
 
 /// The checks a reported failure must pass before it dooms a group, on top
@@ -1510,7 +1444,6 @@ pub(super) fn annotate(pass: &StallPass, reports: &mut [PrReport]) {
                 waits_on.as_deref(),
                 group_sha,
             );
-            annotate_suspects(pass, report);
             continue;
         }
         let Some(entry) = pass.stalled(report.number) else {
@@ -1554,25 +1487,6 @@ pub(super) fn annotate(pass: &StallPass, reports: &mut [PrReport]) {
             ),
             "the failing workflow",
         ));
-    }
-}
-
-/// Add what makes a failed entry a possible culprit to its row. The row keeps
-/// its state and its actor.
-fn annotate_suspects(pass: &StallPass, report: &mut PrReport) {
-    for suspect in pass
-        .possible_culprits
-        .iter()
-        .filter(|suspect| suspect.pr == report.number)
-    {
-        let detail = report.blocked.blocked_detail.get_or_insert_default();
-        let _ = write!(detail, "; {}", suspect.describe());
-        if let Some(next) = &mut report.blocked.next_action {
-            next.action = format!(
-                "Compare the failed jobs {} and {} of `{}`: #{} was built on this entry and failed at the same step. Do not push while queued.",
-                suspect.job, suspect.next_job, suspect.context, suspect.next_pr
-            );
-        }
     }
 }
 

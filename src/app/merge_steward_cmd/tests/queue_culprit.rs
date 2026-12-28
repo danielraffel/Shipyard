@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::app::merge_steward_cmd::merge_group_stall::{self, StallPass};
-use crate::app::merge_steward_cmd::queue_culprit::Suspect;
+use crate::app::merge_steward_cmd::queue_culprit::{self, Report, Suspect};
 use crate::base_health::PoisonHold;
 use crate::merge_steward::RequiredCheck;
 
@@ -26,7 +26,8 @@ struct Queue {
     grouping: &'static str,
     /// Job id to the line its failing step printed.
     logs: BTreeMap<u64, &'static str>,
-    broken: Option<String>,
+    /// Reads whose path contains the first get the second.
+    broken: Option<(&'static str, Result<&'static str, &'static str>)>,
     /// Whether another run on each group is still going.
     busy: bool,
     required: Vec<&'static str>,
@@ -90,12 +91,8 @@ impl Queue {
     fn answer(&self, argv: &[String]) -> Result<String, String> {
         let path = argv.last().expect("path");
         self.reads.borrow_mut().push(path.clone());
-        if self
-            .broken
-            .as_ref()
-            .is_some_and(|broken| path.contains(broken))
-        {
-            return Err("unreadable".to_owned());
+        if let Some((_, answer)) = self.broken.filter(|(of, _)| path.contains(of)) {
+            return answer.map(str::to_owned).map_err(str::to_owned);
         }
         if path.contains("/actions/runs?") {
             return Ok(json!({"total_count": 0, "workflow_runs": []}).to_string());
@@ -190,6 +187,7 @@ impl Queue {
         observation.required_checks = self.required.iter().map(rule).collect();
         observation.merge_queue_grouping = Some(self.grouping.to_owned());
         observation.prs = prs;
+        observation.base_sha = Some("b0".repeat(20));
         for (index, entry) in self.entries.iter().enumerate() {
             let group = entry["group_sha"].as_str().expect("sha").to_owned();
             let pr = entry["pr"].as_u64().expect("pr");
@@ -214,12 +212,24 @@ impl Queue {
         observation
     }
 
-    fn culprits(&self) -> Vec<Suspect> {
-        self.pass(PoisonHold::DryRun).possible_culprits
+    fn report_of(&self, observation: &RepoObservation, mode: PoisonHold, late: bool) -> Report {
+        let read = |argv: &[String]| self.answer(argv);
+        let pass = merge_group_stall::observe(&read, observation, mode, &BTreeMap::new(), now());
+        let seen = self.reads.borrow().join(" ");
+        assert!(!seen.contains("/git/commits/"), "the search runs later");
+        let queue = pass.headgreen.as_ref();
+        let find = |queue| queue_culprit::find(&read, &|| late, observation, queue);
+        queue.map(find).unwrap_or_default()
+    }
+
+    fn report(&self) -> Report {
+        self.reads.borrow_mut().clear();
+        self.report_of(&self.observation(), PoisonHold::DryRun, false)
     }
 
     fn named(&self) -> Vec<(u64, u64)> {
-        self.culprits()
+        let suspects = self.report().suspects;
+        suspects
             .iter()
             .map(|culprit| (culprit.pr, culprit.next_pr))
             .collect()
@@ -240,77 +250,40 @@ fn check(id: u64, status: &str, conclusion: Option<&str>) -> Value {
 fn the_recorded_queue_names_its_culprit_34_minutes_before_github_removed_it() {
     let queue = Queue::recorded();
     for mode in [PoisonHold::DryRun, PoisonHold::On] {
-        let pass = queue.pass(mode);
-        assert_eq!(
-            pass.possible_culprits,
-            [Suspect {
-                pr: 23,
-                group_sha: "a3".repeat(20),
-                context: "proof".to_owned(),
-                step: BROWSER.to_owned(),
-                job: 9003,
-                next_pr: 24,
-                next_job: 9004,
-            }]
-        );
-        assert!(
-            (21..=26).all(|pr| pass.doomed(pr).is_none()),
-            "a report dooms nothing under {mode:?}"
-        );
-        let lines = pass.lines();
-        let of = |pr: u64| {
-            lines
-                .iter()
-                .filter(|line| line.contains(&format!("#{pr} group")))
-                .map(|line| line.split(' ').next().unwrap_or_default())
-                .collect::<Vec<_>>()
+        queue.reads.borrow_mut().clear();
+        let report = queue.report_of(&queue.observation(), mode, false);
+        let suspect = Suspect {
+            pr: 23,
+            group_sha: "a3".repeat(20),
+            context: "proof".to_owned(),
+            step: BROWSER.to_owned(),
+            job: 9003,
+            next_pr: 24,
+            next_job: 9004,
         };
         assert_eq!(
-            of(23),
-            ["merge-group-failed", "merge-group-suspect"],
-            "{lines:?}"
+            (report.suspects.as_slice(), &*report.errors),
+            (&[suspect][..], &[][..])
         );
-        assert_eq!(of(22), ["merge-group-failed"], "{lines:?}");
+        let line = report.lines().join("");
+        assert!(
+            line.starts_with(
+                "merge-group-suspect #23 group a3a3a3a3a3a3: possible culprit, not confirmed"
+            ),
+            "{line}"
+        );
+        let pass = queue.pass(mode);
+        assert!(
+            (21..=26).all(|pr| pass.doomed(pr).is_none()),
+            "{mode:?} dooms nothing"
+        );
     }
-}
-
-#[test]
-fn the_row_names_the_failure_and_keeps_its_state() {
-    let pass = Queue::recorded().pass(PoisonHold::DryRun);
-    let mut reports = [23, 24].map(|number| PrReport {
-        number,
-        head_sha: ready_pr().fact.head_sha,
-        decision: StewardDecision::Queued { position: 3 },
-        mutation: None,
-        error: None,
-        blocked: crate::app::merge_steward_cmd::blocked_on::Stall::default(),
-        required_checks: Vec::new(),
-    });
-    merge_group_stall::annotate(&pass, &mut reports);
-    let detail = |index: usize| {
-        reports[index]
-            .blocked
-            .blocked_detail
-            .clone()
-            .unwrap_or_default()
-    };
-    let next = |index: usize| reports[index].blocked.next_action.clone().expect("action");
-    assert!(detail(0).contains("not blamed on this entry"));
-    assert!(detail(0).contains("possible culprit, not confirmed"));
-    assert!(
-        next(0)
-            .action
-            .starts_with("Compare the failed jobs 9003 and 9004")
-    );
-    assert_eq!(next(0).actor, next(1).actor);
-    assert!(!next(1).action.starts_with("Compare"));
-    assert!(detail(1).contains("not blamed on this entry"));
-    assert!(
-        reports
-            .iter()
-            .all(|report| report.blocked.blocked_on.is_empty()),
-        "a report gives the row no token of its own"
-    );
+    let mut reads = queue.reads.borrow()[..].to_vec();
+    reads.truncate(reads.len() - 12); // `pass` read the groups once more
+    let all = reads.len();
+    reads.sort();
+    reads.dedup();
+    assert_eq!(all, reads.len(), "one answer is read once");
 }
 
 #[test]
@@ -351,7 +324,7 @@ fn an_entry_ahead_that_has_not_got_past_the_step_blames_nobody() {
 
 #[test]
 fn a_queue_that_is_being_rebuilt_blames_nobody() {
-    for pr in [22, 23, 24] {
+    for pr in 21..=24 {
         let mut queue = Queue::recorded();
         let entry = queue.entries.iter_mut().find(|entry| entry["pr"] == pr);
         entry.expect("queued")["parent"] = json!("dd".repeat(20));
@@ -363,7 +336,7 @@ fn a_queue_that_is_being_rebuilt_blames_nobody() {
 fn a_front_entry_is_blamed_only_when_the_branch_beneath_it_passed() {
     let mut queue = Queue::recorded().front(23);
     assert_eq!(queue.named(), [(23, 24)]);
-    queue.broken = Some("jobs/8000".to_owned());
+    queue.broken = Some(("jobs/8000", Err("unreadable")));
     assert_eq!(queue.named(), [], "unread");
     queue.broken = None;
     for base in [
@@ -391,18 +364,50 @@ fn a_green_entry_further_back_clears_the_two_ahead_of_it() {
     }
 }
 
-/// Without that entry's answer the pair could be cleared, so nobody is named.
 #[test]
-fn an_unread_entry_further_back_blames_nobody() {
-    for broken in ["jobs/9005", "a5a5a5/check-runs"] {
-        let mut queue = Queue::recorded();
-        queue.end(25, None, BROWSER, Some("success"));
-        queue.broken = Some(broken.to_owned());
-        assert_eq!(queue.named(), [], "{broken}");
-    }
+fn a_rear_entry_counts_until_its_job_ended_or_got_past_the_step() {
     let mut queue = Queue::recorded();
     queue.end(25, None, BROWSER, None);
     assert_eq!(queue.named(), [(23, 24)], "#25 has not reached the step");
+    // A job skipped by its condition satisfies the required context.
+    for ended in ["skipped", "neutral"] {
+        queue.end(25, Some(ended), BROWSER, Some("skipped"));
+        assert_eq!(queue.named(), [], "{ended}");
+    }
+}
+
+/// #26 passed the step, and what hides it is reported.
+#[test]
+fn a_queue_not_seen_in_full_blames_nobody() {
+    let mut queue = Queue::recorded();
+    queue.end(26, None, BROWSER, Some("success"));
+    let whole = queue.observation();
+    let (mut headless, mut gap, mut unlisted, mut baseless) =
+        (whole.clone(), whole.clone(), whole.clone(), whole.clone());
+    headless.merge_group_heads.remove(&25);
+    for pr in &mut gap.prs[4..] {
+        pr.fact.queue_position = pr.fact.queue_position.map(|position| position + 1);
+    }
+    unlisted.prs.pop();
+    baseless.base_sha = None;
+    let report = |observation: &RepoObservation| {
+        queue.reads.borrow_mut().clear();
+        queue.report_of(observation, PoisonHold::DryRun, false)
+    };
+    assert_eq!(report(&whole), Report::default());
+    for (what, observation) in [
+        ("queue", headless),
+        ("queue", gap),
+        ("queue", unlisted),
+        ("branch commit", baseless),
+    ] {
+        let report = report(&observation);
+        assert_eq!(report.suspects, []);
+        assert!(
+            report.errors[0].starts_with(&format!("`proof`: the {what} was not read")),
+            "{report:?}"
+        );
+    }
 }
 
 /// A green job can have skipped the step: it says nothing about it.
@@ -432,47 +437,64 @@ fn an_environment_failure_on_either_entry_blames_nobody() {
 }
 
 #[test]
-fn a_timeout_or_an_unreadable_answer_blames_nobody() {
+fn an_answer_that_is_unread_or_malformed_blames_nobody_and_is_reported() {
     let mut queue = Queue::recorded();
-    queue.entries.truncate(4);
     queue.end(23, Some("timed_out"), BROWSER, Some("failure"));
-    assert_eq!(queue.named(), []);
-    for broken in [
+    assert_eq!(
+        queue.report(),
+        Report::default(),
+        "a timeout is no answer missed"
+    );
+    let bad_step = Ok(r#"{"steps": [{"name": "Test", "conclusion": 1}]}"#);
+    let mut answers = vec![
+        ("a5a5a5/check-runs", Err("unreadable")),
+        ("jobs/9003/logs", Ok("no step here")),
+    ];
+    for of in [
         "jobs/9001",
         "jobs/9003",
         "jobs/9004",
-        "jobs/9003/logs",
+        "jobs/9005",
         "jobs/9004/logs",
         "/git/commits/",
     ] {
+        answers.push((of, Err("unreadable")));
+        answers.push((of, Ok("{}")));
+        if of.starts_with("jobs/900") && !of.ends_with("logs") {
+            answers.push((of, bad_step));
+        }
+    }
+    for broken in answers {
         let mut queue = Queue::recorded();
-        queue.entries.truncate(4);
-        queue.broken = Some(broken.to_owned());
-        assert_eq!(queue.named(), [], "{broken}");
+        queue.broken = Some(broken);
+        let report = queue.report();
+        assert_eq!(
+            (report.suspects.len(), report.errors.len()),
+            (0, 1),
+            "{broken:?}"
+        );
+        assert!(report.lines()[0].starts_with("merge-group-suspect: nobody named for `proof`: "));
     }
-}
-
-#[test]
-fn a_gap_in_the_queue_ends_the_reading() {
-    let mut queue = Queue::recorded();
-    for entry in &mut queue.entries[1..] {
-        entry["position"] = json!(entry["position"].as_u64().expect("position") + 1);
-    }
-    assert_eq!(queue.named(), []);
+    let mut queue = Queue::recorded().front(23);
+    queue.broken = Some((
+        "b0b0b0/check-runs",
+        Ok(r#"{"total_count": 1, "check_runs": [{}]}"#),
+    ));
+    assert_eq!(queue.report().errors.len(), 1, "the branch commit");
+    let queue = Queue::recorded();
+    let report = queue.report_of(&queue.observation(), PoisonHold::DryRun, true);
+    assert_eq!(report.errors, ["`proof`: the pass is out of time"]);
+    assert_eq!(queue.reads.borrow().len(), 12, "two light reads per group");
 }
 
 #[test]
 fn other_groupings_and_off_name_nobody() {
     let mut queue = Queue::recorded();
-    assert_eq!(queue.pass(PoisonHold::Off).possible_culprits, []);
     queue.busy = false; // a finished group is read under `off` too
-    queue.reads.borrow_mut().clear();
-    assert_eq!(queue.pass(PoisonHold::Off).possible_culprits, []);
-    let reads = queue.reads.borrow().join(" ");
-    assert!(!reads.contains("/actions/jobs/"), "{reads}");
     assert_eq!(queue.named(), [(23, 24)]);
+    assert_eq!(queue.pass(PoisonHold::Off).headgreen, None);
     queue.grouping = "ALLGREEN";
-    assert_eq!(queue.named(), []);
+    assert_eq!(queue.pass(PoisonHold::DryRun).headgreen, None);
 }
 
 /// Two steps can share a name: the first one's success says nothing about the
@@ -499,7 +521,7 @@ fn each_required_context_has_its_own_culprit() {
     let mut queue = Queue::recorded();
     queue.required.insert(0, "lint");
     let named = |queue: &Queue| {
-        let suspects = queue.culprits();
+        let suspects = queue.report().suspects;
         let of = |suspect: &Suspect| (suspect.context.clone(), suspect.pr);
         suspects.iter().map(of).collect::<Vec<_>>()
     };
@@ -509,44 +531,4 @@ fn each_required_context_has_its_own_culprit() {
         named(&queue),
         [("lint".to_owned(), 22), ("proof".to_owned(), 23)]
     );
-}
-
-#[test]
-fn one_answer_is_read_once_and_an_unread_one_is_reported() {
-    let queue = Queue::recorded();
-    assert_eq!(queue.named(), [(23, 24)]);
-    let mut reads = queue.reads.borrow().clone();
-    let all = reads.len();
-    reads.sort();
-    reads.dedup();
-    assert_eq!(all, reads.len());
-
-    let mut queue = Queue::recorded();
-    queue.broken = Some("jobs/9003".to_owned());
-    let pass = queue.pass(PoisonHold::DryRun);
-    assert_eq!(pass.culprit_error.as_deref(), Some("unreadable"));
-    let lines = pass.lines();
-    assert!(
-        lines.iter().any(|line| line.ends_with("read: unreadable")),
-        "{lines:?}"
-    );
-}
-
-#[test]
-fn a_pass_that_is_out_of_time_reads_nothing_more() {
-    let queue = Queue::recorded();
-    let pass = merge_group_stall::observe_until(
-        &|argv: &[String]| queue.answer(argv),
-        &queue.observation(),
-        PoisonHold::DryRun,
-        &BTreeMap::new(),
-        now(),
-        Some(std::time::Instant::now()),
-    );
-    assert_eq!(pass.possible_culprits, []);
-    assert_eq!(
-        pass.culprit_error.as_deref(),
-        Some("the pass is out of time")
-    );
-    assert_eq!(queue.reads.borrow().len(), 12, "two light reads per group");
 }
