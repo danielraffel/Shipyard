@@ -61,6 +61,10 @@
 //! group ahead (#1022) had passed it at 05:08:58Z, and the GPU job then held
 //! a runner from 05:41Z for a group that could never merge.
 //!
+//! **`HEADGREEN` queues.** A failed group dooms nothing there, so the entry is
+//! only reported. [`super::queue_culprit`] names the entry that may have broken
+//! the queue as soon as the entry behind it failed at the same step.
+//!
 //! **Act** (`[merge_queue] dequeue_doomed_groups`, `off | dry-run | on`,
 //! default `dry-run`). A doomed entry only is removed from the queue through
 //! the guarded steward dequeue (audit `defect-fix`; a steward removal never
@@ -260,7 +264,7 @@ fn newest_results<'a>(
 /// otherwise the larger id is (a status over a check run when reported
 /// together). A newer pending result therefore hides an older failure or
 /// success: the context is being rerun.
-fn newest_result<'a>(
+pub(super) fn newest_result<'a>(
     results: &'a [ContextResult],
     rule: &RequiredCheck,
 ) -> Option<&'a ContextResult> {
@@ -863,6 +867,10 @@ pub(super) struct StallPass {
     pub(super) other_doomed: BTreeMap<u64, Vec<FailedProducer>>,
     /// Entries whose group could not be read, with why.
     pub(super) unread: BTreeMap<u64, String>,
+    /// A `HEADGREEN` queue as read, for [`super::queue_culprit`] at the end of
+    /// the pass. `None` for other queues and under `off`.
+    #[serde(skip)]
+    pub(super) headgreen: Option<super::queue_culprit::Queue>,
     /// The queue-removals ledger after reconciliation
     /// ([`super::defect_fix_removals`]).
     pub(super) defect_fix: super::defect_fix_removals::Reading,
@@ -1068,7 +1076,7 @@ pub(super) fn observe(
         .filter_map(|pr| Some((pr.fact.queue_position?, pr)))
         .collect::<Vec<_>>();
     queued.sort_by_key(|(position, _)| *position);
-    let (full, results) = read_queue(run_gh, observation, mode, &queued, &mut pass);
+    let (full, mut results) = read_queue(run_gh, observation, mode, &queued, &mut pass);
     for (index, (position, pr)) in queued.iter().enumerate() {
         let number = pr.fact.number;
         let Some(group_sha) = observation.merge_group_heads.get(&number) else {
@@ -1181,6 +1189,16 @@ pub(super) fn observe(
                 pass.entries.insert(number, entry(verdict, ahead));
             }
         }
+    }
+    let grouping = observation.merge_queue_grouping.as_deref();
+    if mode != PoisonHold::Off
+        && grouping.is_some_and(|grouping| grouping.eq_ignore_ascii_case("HEADGREEN"))
+    {
+        pass.headgreen = Some(super::queue_culprit::Queue::new(
+            observation,
+            &queued,
+            &mut results,
+        ));
     }
     pass
 }
