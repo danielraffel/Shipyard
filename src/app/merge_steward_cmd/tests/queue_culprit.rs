@@ -29,6 +29,8 @@ struct Queue {
     broken: Option<String>,
     /// Whether another run on each group is still going.
     busy: bool,
+    required: Vec<&'static str>,
+    lint: bool,
     reads: RefCell<Vec<String>>,
 }
 
@@ -51,6 +53,8 @@ impl Queue {
             logs: BTreeMap::new(),
             broken: None,
             busy: true,
+            required: vec!["proof"],
+            lint: false,
             reads: RefCell::new(Vec::new()),
         }
     }
@@ -111,16 +115,21 @@ impl Queue {
                 return Ok(json!({"steps": [{"name": BROWSER, "conclusion": browser}]}).to_string());
             }
         }
-        for entry in &self.entries {
+        for (index, entry) in self.entries.iter().enumerate() {
             let (job, sha) = (&entry["job"], entry["group_sha"].as_str().expect("sha"));
             let id = job["id"].as_u64().expect("job id");
             if path.contains(&format!("/commits/{sha}/check-runs")) {
-                let status = job["status"].as_str().expect("status");
-                return Ok(checks(&json!([check(
-                    id,
-                    status,
-                    job["conclusion"].as_str()
-                )])));
+                let of = |job: &Value| {
+                    let status = job["status"].as_str().expect("status");
+                    let id = job["id"].as_u64().expect("job id");
+                    check(id, status, job["conclusion"].as_str())
+                };
+                let mut runs = vec![of(job)];
+                if let (true, Some(next)) = (self.lint, self.entries.get(index + 1)) {
+                    runs.push(of(&next["job"]));
+                    runs[1]["name"] = json!("lint");
+                }
+                return Ok(checks(&json!(runs)));
             }
             if path.ends_with(&format!("/git/commits/{sha}")) {
                 return Ok(
@@ -174,10 +183,11 @@ impl Queue {
         let prs = prs.collect::<Vec<_>>();
         let mut observation = observation_for(prs[0].clone(), true);
         observation.repo = "acme/app".to_owned();
-        observation.required_checks = vec![RequiredCheck {
-            context: "proof".to_owned(),
+        let rule = |context: &&str| RequiredCheck {
+            context: (*context).to_owned(),
             app_id: Some(15_368),
-        }];
+        };
+        observation.required_checks = self.required.iter().map(rule).collect();
         observation.merge_queue_grouping = Some(self.grouping.to_owned());
         observation.prs = prs;
         for (index, entry) in self.entries.iter().enumerate() {
@@ -332,11 +342,11 @@ fn the_earliest_entry_that_failed_there_is_blamed() {
 
 #[test]
 fn an_entry_ahead_that_has_not_got_past_the_step_blames_nobody() {
-    let mut queue = Queue::recorded();
-    queue.end(21, None, BROWSER, None);
-    assert_eq!(queue.named(), []);
-    queue.end(21, Some("cancelled"), BROWSER, Some("cancelled"));
-    assert_eq!(queue.named(), []);
+    for ended in [None, Some("cancelled")] {
+        let mut queue = Queue::recorded();
+        queue.end(21, ended, BROWSER, ended);
+        assert_eq!(queue.named(), []);
+    }
 }
 
 #[test]
@@ -369,15 +379,16 @@ fn a_front_entry_is_blamed_only_when_the_branch_beneath_it_passed() {
 /// #25 contains both failed entries. When it is green, `HEADGREEN` lands them.
 #[test]
 fn a_green_entry_further_back_clears_the_two_ahead_of_it() {
-    let mut queue = Queue::recorded();
-    queue.end(25, Some("success"), BROWSER, Some("success"));
-    assert_eq!(queue.named(), []);
-    let mut queue = Queue::recorded();
-    queue.end(25, None, BROWSER, Some("success"));
-    assert_eq!(queue.named(), [], "it got past the step and still runs");
-    let mut queue = Queue::recorded();
-    queue.end(26, Some("success"), BROWSER, Some("skipped"));
-    assert_eq!(queue.named(), [], "it lands all of them without the step");
+    // Green, past the step and still running, green without the step.
+    for (pr, job, step) in [
+        (25, Some("success"), "success"),
+        (25, None, "success"),
+        (26, Some("success"), "skipped"),
+    ] {
+        let mut queue = Queue::recorded();
+        queue.end(pr, job, BROWSER, Some(step));
+        assert_eq!(queue.named(), [], "#{pr} {job:?}");
+    }
 }
 
 /// Without that entry's answer the pair could be cleared, so nobody is named.
@@ -476,86 +487,28 @@ fn steps_of_one_name_are_told_apart() {
         steps.insert(1, first);
     }
     assert_eq!(queue.named(), [(23, 24)]);
-    let steps = queue.job(21)["steps"].as_array_mut().expect("steps");
-    let second = steps
-        .iter_mut()
-        .filter(|step| step["name"] == BROWSER)
-        .nth(1);
-    second.expect("second")["conclusion"] = json!(null);
+    assert_eq!(queue.job(21)["steps"][4]["name"], BROWSER);
+    queue.job(21)["steps"][4]["conclusion"] = json!(null);
     assert_eq!(queue.named(), [], "#21 has not finished the second one");
 }
 
-#[test]
-fn a_required_context_without_a_result_hides_no_other() {
-    let queue = Queue::recorded();
-    let mut observation = queue.observation();
-    let other = RequiredCheck {
-        context: "lint".to_owned(),
-        app_id: Some(15_368),
-    };
-    observation.required_checks.insert(0, other);
-    let read = |argv: &[String]| queue.answer(argv);
-    let mode = PoisonHold::DryRun;
-    let pass = merge_group_stall::observe(&read, &observation, mode, &BTreeMap::new(), now());
-    let contexts = pass
-        .possible_culprits
-        .iter()
-        .map(|suspect| suspect.context.as_str());
-    assert_eq!(contexts.collect::<Vec<_>>(), ["proof"]);
-}
-
+/// `lint` has no result, then on each entry the job `proof` has one further
+/// back, so that it broke one entry earlier.
 #[test]
 fn each_required_context_has_its_own_culprit() {
-    let queue = Queue::recorded();
-    let mut observation = queue.observation();
-    observation.required_checks.push(RequiredCheck {
-        context: "lint".to_owned(),
-        app_id: Some(15_368),
-    });
-    // `lint` passed on #21 and failed on every entry from #22 on.
-    let read = |argv: &[String]| {
-        let path = argv.last().expect("path");
-        if let Some((_, id)) = path.split_once("/actions/jobs/70") {
-            if id.ends_with("/logs") {
-                let stamp = "2026-12-27T15:01:00";
-                return Ok(format!(
-                    "{stamp}.1000000Z ##[group]Run ./lint\n{stamp}.1100000Z ##[endgroup]\n{stamp}.2000000Z unused variable\n{stamp}.3000000Z ##[error]Process completed with exit code 1.\n"
-                ));
-            }
-            let conclusion = if id == "21" { "success" } else { "failure" };
-            return Ok(json!({"steps": [{"name": "Lint", "conclusion": conclusion,
-                "started_at": "2026-12-27T15:01:00Z", "completed_at": "2026-12-27T15:02:00Z"}]})
-            .to_string());
-        }
-        let mut answer: Value = match serde_json::from_str(&queue.answer(argv)?) {
-            Ok(answer) => answer,
-            Err(_) => return queue.answer(argv),
-        };
-        let entry = queue
-            .entries
-            .iter()
-            .find(|entry| path.contains(entry["group_sha"].as_str().expect("sha")));
-        if let (Some(entry), true) = (entry, path.contains("/check-runs")) {
-            let pr = entry["pr"].as_u64().expect("pr");
-            let conclusion = if pr == 21 { "success" } else { "failure" };
-            let mut lint = check(7000 + pr, "completed", Some(conclusion));
-            lint["name"] = json!("lint");
-            answer["check_runs"]
-                .as_array_mut()
-                .expect("runs")
-                .push(lint);
-            answer["total_count"] = json!(2);
-        }
-        Ok(answer.to_string())
+    let mut queue = Queue::recorded();
+    queue.required.insert(0, "lint");
+    let named = |queue: &Queue| {
+        let suspects = queue.culprits();
+        let of = |suspect: &Suspect| (suspect.context.clone(), suspect.pr);
+        suspects.iter().map(of).collect::<Vec<_>>()
     };
-    let mode = PoisonHold::DryRun;
-    let pass = merge_group_stall::observe(&read, &observation, mode, &BTreeMap::new(), now());
-    let named = pass
-        .possible_culprits
-        .iter()
-        .map(|suspect| (suspect.context.as_str(), suspect.pr, suspect.next_pr))
-        .collect::<Vec<_>>();
-    assert_eq!(named, [("proof", 23, 24), ("lint", 22, 23)]);
+    assert_eq!(named(&queue), [("proof".to_owned(), 23)]);
+    queue.lint = true;
+    assert_eq!(
+        named(&queue),
+        [("lint".to_owned(), 22), ("proof".to_owned(), 23)]
+    );
 }
 
 #[test]
