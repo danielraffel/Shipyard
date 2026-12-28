@@ -59,7 +59,7 @@ def read_attempts(rd, run):
     run's ID and replaces its conclusion, and an attempt can fail without starting a job."""
     last = run.get("run_attempt") or 1
     name = f"{run['id']}-{last}"
-    cached = rd.load("proofattempts2", name)
+    cached = rd.load("queueattempts", name)
     if cached is not None:
         return cached
     try:
@@ -70,7 +70,7 @@ def read_attempts(rd, run):
         out = []
         for n in range(1, last + 1):
             at = {"conclusion": run["conclusion"], "ended": max((j["completed_at"] or "" for j in jobs[n]), default="")}
-            if n < last or (run["conclusion"] in RED and not any(j["conclusion"] in RED for j in jobs[n])):
+            if n < last or not jobs[n] or (run["conclusion"] in RED and not any(j["conclusion"] in RED for j in jobs[n])):
                 d = rd.get(f"actions/runs/{run['id']}/attempts/{n}")
                 at = {"conclusion": d.get("conclusion"), "ended": d.get("updated_at") or ""}
             out.append(dict(at, jobs=jobs[n]))
@@ -79,7 +79,7 @@ def read_attempts(rd, run):
     if not complete:
         return None
     if run["status"] == "completed":
-        rd.save("proofattempts2", name, out)
+        rd.save("queueattempts", name, out)
     return out
 
 
@@ -143,8 +143,10 @@ def collect(rd, workflow, lo, hi, branch, now):
     if unread:
         partial.append(f"{unread} commits beneath a queue entry not read")
     attempts, pulls, states = {}, {}, {}
+    # a workflow that passed at once on every entry has no failure to follow, so its jobs are not read
+    failed = {r["path"] for r, _ in entries if r["conclusion"] in RED or (r.get("run_attempt") or 1) > 1}
     for r, _ in entries:
-        if names(r["path"], workflow) or r["conclusion"] in RED or (r.get("run_attempt") or 1) > 1:
+        if names(r["path"], workflow) or r["path"] in failed:
             attempts[r["id"]] = read_attempts(rd, r)
     for r, m in entries:
         if r["head_sha"] in pulls:
@@ -185,34 +187,30 @@ def settled(result):
 
 def build_entries(data, workflow, proof_job):
     """{sha: entry}. `tries` holds every attempt of a workflow path, oldest first; `unread` the paths whose attempts could
-    not be read; `own` every attempt of the proof job. A job `counts` when its failure is one of the entry: a job may fail
+    not be read. A job `counts` when its failure is one of the entry: a job may fail
     without failing its run, but the proof job always counts."""
     entries = {}
     for r in sorted(data["runs"], key=lambda r: r["id"]):
         m = GROUP_RE.match(r["head_branch"] or "")
         if not m:
             continue
-        g = entries.setdefault(r["head_sha"], {"pr": int(m[2]), "base": m[3], "at": r["created_at"], "own": [],
+        g = entries.setdefault(r["head_sha"], {"pr": int(m[2]), "base": m[3], "at": r["created_at"],
                                                "tries": collections.defaultdict(list), "unread": set()})
         g["at"] = min(g["at"], r["created_at"])
-        # the jobs of a workflow that passed at once are not asked for: its conclusion says enough
-        attempts = data["attempts"].get(r["id"], [{"conclusion": r["conclusion"], "ended": "", "jobs": [], "unasked": True}])
+        attempts = data["attempts"].get(r["id"], [])
         if attempts is None:
             g["unread"].add(r["path"])
             attempts = [{"conclusion": r["conclusion"], "ended": NO_TIME, "jobs": []}]
         holds_proof = names(r["path"], workflow)
-        attempts = [dict(a, jobs=[dict(j, counts=a["conclusion"] in RED or holds_proof and j["name"] == proof_job) for j in a["jobs"]])
-                    for a in attempts]
-        g["tries"][r["path"]] += attempts
-        if holds_proof:
-            g["own"] += [j for a in attempts for j in a["jobs"] if j["name"] == proof_job]
+        g["tries"][r["path"]] += [dict(a, jobs=[dict(j, counts=a["conclusion"] in RED or holds_proof and j["name"] == proof_job)
+                                                for j in a["jobs"]]) for a in attempts]
     for g in entries.values():
         g["failures"] = failures_of(g)
     return entries
 
 
 def failures_of(g):
-    """{(workflow, job, step): [when, still failing]} over every attempt. A failed attempt without a failed job has the
+    """{(workflow, job, step): [when, result_of]} over every attempt. A failed attempt without a failed job has the
     empty job."""
     out = {}
     for path, tries in g["tries"].items():
@@ -222,8 +220,18 @@ def failures_of(g):
             if a["conclusion"] in RED and not red:
                 seen = [((path, "", ""), a["ended"] or NO_TIME)]
             for failure, when in seen:
-                out[failure] = [min(when, out.get(failure, [when])[0]), result_of(g, failure) == "red"]
+                out[failure] = [min(when, out.get(failure, [when])[0]), result_of(g, failure)]
     return out
+
+
+def newest_rows(attempts, job, done=lambda x: settled(x["conclusion"])):
+    """The rows of `job` in the newest attempt that has one or ended without it, oldest first."""
+    rows = []
+    for a in attempts:
+        here = [j for j in a["jobs"] if j["name"] == job and done(j)]
+        if here or settled(a["conclusion"]):
+            rows = here
+    return rows
 
 
 def result_of(g, failure):
@@ -235,41 +243,42 @@ def result_of(g, failure):
     tries = [a for a in g["tries"].get(path, []) if settled(a["conclusion"])]
     if not job:
         return "open" if not tries else "passed" if tries[-1]["conclusion"] == "success" else "red"
-    rows, newest = [], None
-    for a in g["tries"].get(path, []):
-        here = [j for j in a["jobs"] if j["name"] == job and settled(j["conclusion"])]
-        if here or settled(a["conclusion"]):
-            rows, newest = here, a
-    if not rows:  # a green workflow whose jobs were not asked for, or none of this job
-        return "passed" if newest and newest["conclusion"] == "success" and newest.get("unasked") else "open"
-    if rows[-1]["conclusion"] == "success":
+    rows = newest_rows(g["tries"].get(path, []), job)
+    if not rows:
+        return "open"
+    ends = [x.get("conclusion") for x in rows[-1].get("steps") or [] if x["name"] == step]
+    if "success" in ends or rows[-1]["conclusion"] == "success" and not ends:  # a green job can have skipped the step
         return "passed"
-    if failed_step(rows[-1]) == step:
-        return "red" if rows[-1]["counts"] else "open"
-    got_past = any(x["name"] == step and x.get("conclusion") == "success" for x in rows[-1].get("steps") or [])
-    return "passed" if got_past else "open"
+    return "red" if failed_step(rows[-1]) == step and rows[-1]["counts"] else "open"
 
 
-def as_of(g, when):
-    """The entry with only what had ended by `when`."""
+def as_of(g, when, begun=lambda j: j["completed_at"]):
+    """The entry with only the attempts that had ended by `when`, and the jobs whose `begun` time was not later."""
     tries = {}
     for path, attempts in g["tries"].items():
         tries[path] = []
         for a in attempts:
-            jobs = [j for j in a["jobs"] if (j["completed_at"] or NO_TIME) <= when]
-            known = (a["ended"] or NO_TIME) <= when or any(j["conclusion"] in RED for j in jobs)
-            tries[path].append(dict(a, jobs=jobs, conclusion=a["conclusion"] if known else None))
+            jobs = [j for j in a["jobs"] if (begun(j) or NO_TIME) <= when]
+            tries[path].append(dict(a, jobs=jobs, conclusion=a["conclusion"] if (a["ended"] or NO_TIME) <= when else None))
     return dict(g, tries=tries)
 
 
-def own_proof(g, workflow, merged):
-    """The proof job's result when the entry landed. An attempt started later does not count."""
+def undated(tries):
+    """Whether something ended at an unknown time, so that nobody can say whether it came before the landing."""
+    return any(settled(x["conclusion"]) and not end for a in tries for x, end in [(a, a["ended"]), *((j, j["completed_at"]) for j in a["jobs"])])
+
+
+def own_proof(g, workflow, proof_job, merged):
+    """The proof job's result when the entry landed. An attempt started later does not count, and one that ended without the
+    job leaves it unknown."""
     if any(names(path, workflow) for path in g["unread"]) or not merged:
         return "unknown"
-    seen = [j for j in g["own"] if (j.get("started_at") or j.get("created_at") or "") <= merged]
-    if not seen:
+    then = as_of(g, merged, begun=lambda j: j.get("started_at") or j.get("created_at"))["tries"]
+    attempts = [a for path, tries in then.items() if names(path, workflow) for a in tries]
+    seen = newest_rows(attempts, proof_job, done=lambda j: True)
+    if not seen or any(undated(tries) for path, tries in g["tries"].items() if names(path, workflow)):
         return "unknown"
-    j = max(seen, key=lambda j: j.get("started_at") or "")
+    j = seen[-1]
     if j["status"] != "completed" or (j.get("completed_at") or "") > merged or j["conclusion"] == "cancelled":
         return "unfinished"
     return "passed" if j["conclusion"] in PASSED else "red"
@@ -285,7 +294,7 @@ def queue_report(data, workflow, proof_job, ignore):
     red_of = collections.defaultdict(set)  # by revision: a repaired head does not inherit the old one's failures
     for sha, g in entries.items():
         if pull(sha):
-            red_of[g["pr"], pull(sha)["head"]] |= {f for f, (_, still) in g["failures"].items() if still}
+            red_of[g["pr"], pull(sha)["head"]] |= {f for f, (_, result) in g["failures"].items() if result == "red"}
 
     def state(sha, failure):
         """The one rule for every entry, wherever it is in a chain."""
@@ -328,16 +337,16 @@ def queue_report(data, workflow, proof_job, ignore):
     for sha, g in sorted(window.items(), key=lambda kv: kv[1]["at"]):
         if not g["failures"]:
             continue
-        still = [f for f, (_, still) in g["failures"].items() if still]
+        results = {result for _, result in g["failures"].values()}
         roots, unresolved = {}, []
         if landed_shas is None:
             kind = "unknown"
         elif sha in landed_shas:
             kind = "landed"
-        elif not still and not g["unread"] and all(result_of(g, f) == "passed" for f in g["failures"]):
+        elif results == {"passed"} and not g["unread"]:
             kind = "passed_on_rerun"
         else:
-            roots = {f: first_with(sha, f) for f in g["failures"] if result_of(g, f) != "passed"}
+            roots = {f: first_with(sha, f) for f, (_, result) in g["failures"].items() if result != "passed"}
             unresolved = sorted(label(f) for f, root in roots.items() if not root)
             known = {root for root in roots.values() if root}
             kind = "culprit" if sha in known else "behind" if known else "unknown"
@@ -378,13 +387,16 @@ def queue_report(data, workflow, proof_job, ignore):
     for sha in landed:
         g, merged = window[sha], pull(sha).get("merged")
         row = {"pr": g["pr"], "sha": sha}
-        result = own_proof(g, workflow, merged)
+        result = own_proof(g, workflow, proof_job, merged)
         if result in own:
             own[result].append(row)
         then = failures_of(as_of(g, merged)) if merged else {}
-        if any(still and not (names(path, workflow) and job == proof_job) for (path, job, _), (_, still) in then.items()):
+        results = {result for (path, job, _), (_, result) in then.items() if not (names(path, workflow) and job == proof_job)}
+        if not merged or any(map(undated, g["tries"].values())):
+            other["unknown"].append(row)
+        elif "red" in results:
             other["red"].append(row)
-        elif g["unread"] or not merged or any(when == NO_TIME for when, _ in g["failures"].values()):
+        elif "open" in results or g["unread"]:
             other["unknown"].append(row)
         before = [t for t in pull(sha).get("approved") or [] if merged and t <= merged]
         if before:

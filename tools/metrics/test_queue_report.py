@@ -152,6 +152,13 @@ class Queue(unittest.TestCase):
         self.assertEqual((q["failed_entries"], q["failed_entries_passed_on_rerun"], q["culprits"]), (3, 2, [
             {"pr": 3, "failed_entries": 1, "red": ["proof / Test"], "flagged": "never", "red_checks": []}]))
 
+    def test_a_failure_that_passed_on_a_rerun_is_not_inherited(self):
+        w = World()
+        w.group(1, 11, 10, tries=[("failure", [w.job(conclusion="failure", step="Test")]), [w.job(start=30)]])
+        w.group(1, 21, 10, "cancelled", start=40)
+        w.group(2, 22, 21, "failure", step="Test", start=40)
+        self.assertEqual(w.report()["queue"]["failures"][-1]["kind"], "unknown")
+
     def test_only_a_cancelled_entry_inherits_a_failure(self):
         for conclusion, status, expected in (("cancelled", "completed", "behind"), (None, "in_progress", "unknown")):
             w = self.broken_chain()
@@ -159,10 +166,10 @@ class Queue(unittest.TestCase):
             w.group(2, 22, 21, "failure", step="Test", start=30)
             self.assertEqual(w.report()["queue"]["failures"][-1]["kind"], expected)
 
-    def test_a_pass_of_a_workflow_whose_jobs_were_not_read_ends_the_chain(self):
+    def test_a_pass_of_another_workflow_ends_the_chain(self):
         w = World()
         w.group(1, 11, 10)
-        del w.d["attempts"][w.side(1, 11, 10)]
+        w.side(1, 11, 10)
         w.group(2, 12, 11)
         w.side(2, 12, 11, "failure", step="Lint")
         w.group(3, 13, 12, "failure", step="Test")  # and so does a proof that passed
@@ -229,6 +236,14 @@ class Queue(unittest.TestCase):
             w.group(1, 21, 10, "cancelled", start=30, tries=[*((c, jobs(ids)) for c, ids in before), jobs(last)])
             w.group(2, 22, 21, "failure", step="Test", start=30)
             self.assertEqual(w.report()["queue"]["failures"][-1]["kind"], kind, (before, last))
+
+    def test_a_green_job_that_skipped_the_step_shows_no_pass(self):
+        steps = lambda conclusion: [{"name": "Test", "conclusion": conclusion}]
+        for conclusion, kinds in (("skipped", ["unknown", "unknown"]), ("success", ["passed_on_rerun", "culprit"])):
+            w = World()
+            w.group(1, 11, 10, tries=[("failure", [w.job(conclusion="failure", step="Test")]), [w.job(start=30, steps=steps(conclusion))]])
+            w.group(2, 12, 11, "failure", step="Test")
+            self.assertEqual([f["kind"] for f in w.report()["queue"]["failures"]], kinds)
 
     def test_a_job_that_a_green_workflow_tolerates_is_no_culprit(self):
         w = World()
@@ -351,12 +366,13 @@ class Queue(unittest.TestCase):
         w.side(4, 14, 13, tries=[("failure", [w.job("lint", "failure", minutes=5, step="Lint")]), [w.job("lint", start=10)]])
         w.group(5, 15, 14, landed=True)
         w.side(5, 15, 14, "failure", step="Lint")
-        failed = w.d["attempts"][10][0]
-        failed["ended"], failed["jobs"][0]["completed_at"] = "", None
+        w.d["attempts"][10][0]["jobs"][0]["completed_at"] = None
         w.group(6, 16, 15, landed=True)
         w.d["attempts"][w.side(6, 16, 15)] = None  # green now, but perhaps not at once
+        w.group(7, 17, 16, landed=True)
+        w.d["attempts"][w.side(7, 17, 16, "failure", step="Lint")][0]["ended"] = at(90)  # its red job had ended by the merge
         other = w.report()["queue"]["landed_other_check"]
-        self.assertEqual({k: [x["pr"] for x in v] for k, v in other.items()}, {"red": [3], "unknown": [2, 5, 6]})
+        self.assertEqual({k: [x["pr"] for x in v] for k, v in other.items()}, {"red": [3, 7], "unknown": [2, 5, 6]})
 
     def test_an_attempt_after_the_landing_does_not_replace_the_result(self):
         w = World()
@@ -367,12 +383,30 @@ class Queue(unittest.TestCase):
         self.assertEqual({k: [x["pr"] for x in v] for k, v in own.items()}, {"red": [1], "unfinished": [2], "unknown": [3]})
 
 
+    def test_a_rerun_without_the_job_leaves_the_landing_unknown(self):
+        for conclusion, other in (("success", False), ("success", True), ("failure", True)):
+            for start, own, side in ((30, "unknown", "unknown"), (90, "red", "red")):  # settled before and after the merge
+                w = World()
+                rest = [w.job("docs", conclusion, start=start, step="Docs" if conclusion == "failure" else "")] if other else []
+                failed = lambda name: ("failure", [w.job(name, "failure", step="Test")])
+                w.group(1, 11, 10, conclusion, landed=True, start=0, tries=[failed("proof"), rest])
+                w.group(2, 12, 11, landed=True)
+                w.side(2, 12, 11, "success", tries=[failed("lint"), rest if conclusion == "success" else []])
+                for tries in w.d["attempts"].values():
+                    tries[-1]["ended"] = tries[-1]["ended"] if tries[-1]["jobs"] else at(start)
+                q = w.report()["queue"]
+                pick = lambda figure, pr: [k for k, v in q[figure].items() if pr in [x["pr"] for x in v]]
+                self.assertEqual((pick("landed_own_proof", 1), pick("landed_other_check", 2)), ([own], [side]), (conclusion, other, start))
+        w.d["attempts"][1][-1]["ended"] = ""  # nobody knows when it ended
+        self.assertEqual([x["pr"] for x in w.report()["queue"]["landed_own_proof"]["unknown"]], [1])
+
+
 class Reading(unittest.TestCase):
-    branch, dated, attempts, compare, jobless = "main", 9, 1, "ahead", False
+    branch, dated, attempts, compare, jobless, conclusion = "main", 9, 1, "ahead", False, "failure"
 
     def fetch(self, path):
         path = path.split("repos/acme/app/")[1]
-        run = {"id": 7, "name": "Build", "path": WF, "event": "merge_group", "status": "completed", "conclusion": "failure",
+        run = {"id": 7, "name": "Build", "path": WF, "event": "merge_group", "status": "completed", "conclusion": self.conclusion,
                "head_sha": sha(11), "head_branch": f"gh-readonly-queue/{self.branch}/pr-5-{sha(10)}", "created_at": at(55),
                "run_attempt": self.attempts}
         if path.startswith("actions/runs?event=merge_group"):
@@ -456,6 +490,20 @@ class Reading(unittest.TestCase):
         self.assertEqual([(a["conclusion"], [j["id"] for j in a["jobs"]]) for a in self.collect()["attempts"][7]], [("failure", [1]), ("failure", [2])])
         self.jobless = True
         self.assertEqual([(a["conclusion"], a["ended"]) for a in self.collect()["attempts"][7]], [("startup_failure", at(58))] * 2)
+        self.attempts, self.conclusion = 1, "success"
+        self.assertEqual(self.collect()["attempts"][7][0]["ended"], at(58))
+
+    def test_the_jobs_of_a_pass_are_read_when_the_workflow_failed_elsewhere(self):
+        def fetch(failed):
+            def answer(path):
+                if "actions/runs?event=merge_group" in path:
+                    run = self.fetch(path)["workflow_runs"][0]
+                    runs = [dict(run, id=7, path=LINT, conclusion="success"), dict(run, id=8, path=LINT, conclusion=failed)]
+                    return {"total_count": 2, "workflow_runs": runs}
+                return self.fetch(path.replace("runs/8/", "runs/7/"))
+            return answer
+        self.assertEqual(set(self.collect(fetch("failure"))["attempts"]), {7, 8})
+        self.assertEqual(set(self.collect(fetch("success"))["attempts"]), set())
 
     def test_an_unread_listing_leaves_no_figure_behind(self):
         rep = self.report(self.without("event=merge_group&"))
