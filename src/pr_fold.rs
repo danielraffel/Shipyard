@@ -298,7 +298,7 @@ pub fn advice(here: &Here, sibling: &Sibling, line_limit: usize, tally: (usize, 
     };
     format!(
         "▸ Could ship as one with #{number} ({branch}): same session, both change {}, {} counted lines together (limit {line_limit}). \
-         That saves a review and a merge-queue run. To combine: `shipyard pr --fold {branch}`, then close #{number}. \
+         That saves a review and a merge-queue run. To combine: `shipyard pr --fold {branch}`, make #{number} a draft and close it once this one merged. \
          Keep them apart if one is urgent, unfinished or may need reverting alone. Advice only.{followed}",
         shared.join(", "),
         here.lines + sibling.lines,
