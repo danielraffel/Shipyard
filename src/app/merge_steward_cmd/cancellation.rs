@@ -324,12 +324,13 @@ pub(super) fn apply_repo_plan_with_review(
     );
     // Merge groups that can never finish: read before any pull request is
     // mutated, so the dequeue below acts on this pass's reading.
-    let mut stall_pass = super::merge_group_stall::observe(
+    let mut stall_pass = super::merge_group_stall::observe_until(
         &|argv: &[String]| actions.run_gh(argv).map_err(|error| error.to_string()),
         observation,
         policy.ejection_guards.dequeue_doomed_groups,
         &policy.ejection_guards.base_poison.control_workflows,
         Utc::now(),
+        args.pass_deadline,
     );
     // The flake breaker, before any admission: a re-enqueued head the queue
     // ejected again trips its signature (the approval gate stops that head
@@ -1065,7 +1066,7 @@ pub(super) fn apply_repo_plan_with_review(
                 "config_error": policy.ejection_guards.dequeue_doomed_groups_error,
                 "lines": stall_lines,
                 "entries": stall_pass.entries,
-                "culprits": stall_pass.culprits,
+                "possible_culprits": stall_pass.possible_culprits,
                 "reads": "three per queue entry whose group head has no active run; two (check runs, statuses) per entry whose group head has one, none under off; two more (job, log) per reported-failure candidate; when two neighbours in a HEADGREEN queue failed one context, one per group and the jobs and logs to compare",
             })),
             uncertain_mutations,

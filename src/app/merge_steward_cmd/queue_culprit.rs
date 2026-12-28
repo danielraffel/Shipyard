@@ -1,22 +1,29 @@
-//! Which entry broke a `HEADGREEN` merge queue.
+//! Which entry probably broke a `HEADGREEN` merge queue.
 //!
 //! Under `HEADGREEN` GitHub removes a failed entry only after every entry
 //! behind it has failed too. Each of those is built on the broken one, so
-//! each runs its checks for nothing. [`super::merge_group_stall`] names no
-//! culprit there: a failed group alone does not show that its entry can
-//! never land, because a later green group that contains it lands it.
+//! each runs its checks for nothing. [`super::merge_group_stall`] blames
+//! nobody there: a failed group alone does not show that its entry can never
+//! land, because a later green group that contains it lands it.
 //!
-//! This module names the culprit from two results instead of all of them. An
-//! entry is the culprit when a job of a required context failed on its group,
-//! the group directly behind it, which contains it, failed at the same step,
-//! and every entry ahead got past that step. For the front entry the branch
-//! commit beneath it must have passed the context. Neither failure may read as
-//! an environment failure, a service outage or a step timeout, which can hit
-//! two groups in a row.
+//! This module names a possible culprit from two results instead of all of
+//! them: an entry whose group failed a required context, when
 //!
-//! **Report only.** Nothing here removes an entry, in any mode. Whatever
-//! could not be read, and a queue whose groups are not built on each other
-//! (a rebuild in progress), names nobody.
+//! * the group directly behind it, which contains it, failed at the same step;
+//! * that step succeeded on every entry ahead, or on the branch commit beneath
+//!   the front entry. A green job that skipped the step shows nothing;
+//! * no read entry further back is green or got past the step;
+//! * neither log shows a known environment failure, service outage or step
+//!   timeout, which can hit two groups in a row.
+//!
+//! **Report only.** Nothing here removes an entry, in any mode, and the name
+//! is not proof. Before anything acts on it, three gaps must close: two
+//! different failures of one step look alike, an outage with an unknown log
+//! line looks like a defect, and a rerun that started after the reading is
+//! missed.
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 
 use serde::Serialize;
 use serde_json::Value;
@@ -31,120 +38,188 @@ pub(super) struct Group<'a> {
     pub(super) results: &'a [ContextResult],
 }
 
-/// The entry that broke the queue, and the entry behind it that confirms it.
+/// The entry that may have broken the queue, and the entry behind it that
+/// failed at the same step.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub(super) struct Culprit {
+pub(super) struct Suspect {
     pub(super) pr: u64,
     pub(super) group_sha: String,
     pub(super) context: String,
     pub(super) step: String,
     pub(super) job: u64,
-    pub(super) confirmed_by: u64,
-    pub(super) confirming_job: u64,
+    pub(super) next_pr: u64,
+    pub(super) next_job: u64,
 }
 
-impl Culprit {
+impl Suspect {
     pub(super) fn describe(&self) -> String {
         format!(
-            "`{}` failed at \"{}\" (job {}); #{}, built on it, failed there too (job {}), and every entry ahead got past that step; reported only",
-            self.context, self.step, self.job, self.confirmed_by, self.confirming_job
+            "possible culprit, not confirmed: `{}` failed at \"{}\" (job {}), #{} built on it failed there too (job {}), and the step passed ahead of it; reported only",
+            self.context, self.step, self.job, self.next_pr, self.next_job
         )
     }
 }
 
 type RunGh<'a> = &'a dyn Fn(&[String]) -> Result<String, String>;
 
-/// The culprit of each required context, at most one per context. `queue`
-/// starts at the front and has no gap. Reads nothing until two neighbours
-/// failed the same context.
+/// The possible culprit of each required context, and why the search ended
+/// early, if it did. `queue` starts at the front and has no gap. Nothing is
+/// read until two neighbours failed the same context, and nothing after
+/// `out_of_time`. One answer is read once.
 pub(super) fn find(
     run_gh: RunGh<'_>,
+    out_of_time: &dyn Fn() -> bool,
     repo: &str,
     required: &[RequiredCheck],
     queue: &[Group<'_>],
-) -> Vec<Culprit> {
-    required
-        .iter()
-        .filter_map(|rule| find_for(run_gh, repo, required, queue, rule))
-        .collect()
-}
-
-fn find_for(
-    run_gh: RunGh<'_>,
-    repo: &str,
-    required: &[RequiredCheck],
-    queue: &[Group<'_>],
-    rule: &RequiredCheck,
-) -> Option<Culprit> {
-    let failed = |group: &Group<'_>| failed_job(group.results, rule);
-    let first = queue
-        .windows(2)
-        .position(|pair| failed(&pair[0]).is_some() && failed(&pair[1]).is_some())?;
-    let chain = Chain::read(run_gh, repo, queue)?;
-    // A failed entry with a neighbour that failed elsewhere is no culprit, so
-    // the search goes on behind it.
-    for index in first..queue.len() - 1 {
-        let (own, behind) = (&queue[index], &queue[index + 1]);
-        let (Some(job), Some(confirming_job)) = (failed(own), failed(behind)) else {
-            continue;
-        };
-        let Some(step) = failed_step(&steps(run_gh, repo, job)?) else {
-            continue;
-        };
-        if failed_step(&steps(run_gh, repo, confirming_job)?).as_ref() != Some(&step) {
-            continue;
+) -> (Vec<Suspect>, Option<String>) {
+    let answers = RefCell::new(BTreeMap::new());
+    let error = RefCell::new(None);
+    let read = |argv: &[String]| {
+        if let Some(answer) = answers.borrow().get(argv) {
+            return Clone::clone(answer);
         }
-        let clear = if index == 0 {
-            let base = merge_group_stall::read_results(run_gh, repo, &chain.base, required).ok()?;
-            merge_group_stall::passed_context(&base, rule)
+        let answer = if out_of_time() {
+            Err("the pass is out of time".to_owned())
         } else {
-            queue[..index]
-                .iter()
-                .all(|ahead| got_past(run_gh, repo, ahead.results, rule, &step))
+            run_gh(argv)
         };
-        let real = |job| {
-            crate::environment_requeue::live_failure_outside_change(
-                run_gh,
-                repo,
-                &rule.context,
-                job,
-                "failure",
-            ) == Ok(false)
-        };
-        if clear && real(job) && real(confirming_job) {
-            return Some(Culprit {
-                pr: own.pr,
-                group_sha: own.sha.to_owned(),
-                context: rule.context.clone(),
-                step,
-                job,
-                confirmed_by: behind.pr,
-                confirming_job,
-            });
+        if let Err(why) = &answer {
+            error.borrow_mut().get_or_insert_with(|| why.clone());
         }
-    }
-    None
+        answers.borrow_mut().insert(argv.to_vec(), answer.clone());
+        answer
+    };
+    let search = Search {
+        run_gh: &read,
+        repo,
+        required,
+        queue,
+    };
+    let suspects = required
+        .iter()
+        .filter_map(|rule| search.suspect(rule))
+        .collect();
+    (suspects, error.into_inner())
 }
 
-/// A queue whose every group is built on the one ahead of it.
-struct Chain {
-    /// The branch commit beneath the front entry.
-    base: String,
+/// A step of a job: its name, and which of the steps with that name it is.
+type Step = (String, usize);
+
+struct Search<'a> {
+    run_gh: RunGh<'a>,
+    repo: &'a str,
+    required: &'a [RequiredCheck],
+    queue: &'a [Group<'a>],
 }
 
-impl Chain {
-    fn read(run_gh: RunGh<'_>, repo: &str, queue: &[Group<'_>]) -> Option<Self> {
-        let mut front = None;
-        for (index, group) in queue.iter().enumerate() {
-            let commit = read(run_gh, &format!("repos/{repo}/git/commits/{}", group.sha))?;
-            let below = commit.pointer("/parents/0/sha")?.as_str()?.to_owned();
-            match index.checked_sub(1) {
-                None => front = Some(below),
-                Some(ahead) if queue[ahead].sha == below => {}
-                Some(_) => return None,
+impl Search<'_> {
+    fn suspect(&self, rule: &RequiredCheck) -> Option<Suspect> {
+        let failed = |index: usize| failed_job(self.queue[index].results, rule);
+        let pairs = (1..self.queue.len())
+            .filter_map(|next| Some((next - 1, failed(next - 1)?, failed(next)?)))
+            .collect::<Vec<_>>();
+        if pairs.is_empty() {
+            return None;
+        }
+        let base = self.stacked_on()?;
+        // An entry whose neighbour failed elsewhere is no suspect, so the
+        // search goes on behind it.
+        for (index, job, next_job) in pairs {
+            let Some(step) = failed_step(&self.steps(job)?) else {
+                continue;
+            };
+            if failed_step(&self.steps(next_job)?).as_ref() != Some(&step) {
+                continue;
+            }
+            let passed_ahead = if index == 0 {
+                let results =
+                    merge_group_stall::read_results(self.run_gh, self.repo, &base, self.required)
+                        .ok()?;
+                self.got_past(&results, rule, &step)
+            } else {
+                self.queue[..index]
+                    .iter()
+                    .all(|ahead| self.got_past(ahead.results, rule, &step))
+            };
+            let green_behind = self.queue[index + 2..].iter().any(|behind| {
+                merge_group_stall::passed_context(behind.results, rule)
+                    || self.got_past(behind.results, rule, &step)
+            });
+            let own_failure = |job| {
+                crate::environment_requeue::live_failure_outside_change(
+                    self.run_gh,
+                    self.repo,
+                    &rule.context,
+                    job,
+                    "failure",
+                ) == Ok(false)
+            };
+            if passed_ahead && !green_behind && own_failure(job) && own_failure(next_job) {
+                return Some(Suspect {
+                    pr: self.queue[index].pr,
+                    group_sha: self.queue[index].sha.to_owned(),
+                    context: rule.context.clone(),
+                    step: step.0,
+                    job,
+                    next_pr: self.queue[index + 1].pr,
+                    next_job,
+                });
             }
         }
-        front.map(|base| Self { base })
+        None
+    }
+
+    /// The branch commit beneath the front entry, when every group is built
+    /// on the one ahead of it. During a rebuild that does not hold.
+    fn stacked_on(&self) -> Option<String> {
+        let mut base = None;
+        let mut ahead: Option<&str> = None;
+        for group in self.queue {
+            let commit = self.read(&format!("git/commits/{}", group.sha))?;
+            let below = commit.pointer("/parents/0/sha")?.as_str()?;
+            if ahead.is_some_and(|ahead| ahead != below) {
+                return None;
+            }
+            base.get_or_insert_with(|| below.to_owned());
+            ahead = Some(group.sha);
+        }
+        base
+    }
+
+    /// Whether the newest job of `rule`, finished or not, completed `step`.
+    fn got_past(&self, results: &[ContextResult], rule: &RequiredCheck, step: &Step) -> bool {
+        merge_group_stall::newest_result(results, rule)
+            .filter(|result| !result.status)
+            .and_then(|result| self.steps(result.id))
+            .is_some_and(|steps| {
+                steps
+                    .iter()
+                    .any(|(seen, conclusion)| seen == step && conclusion == "success")
+            })
+    }
+
+    /// A job's steps in order, with an empty conclusion while one still runs.
+    fn steps(&self, job: u64) -> Option<Vec<(Step, String)>> {
+        let job = self.read(&format!("actions/jobs/{job}"))?;
+        let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+        job.get("steps")?
+            .as_array()?
+            .iter()
+            .map(|step| {
+                let name = step.get("name")?.as_str()?.to_owned();
+                let nth = seen.entry(name.clone()).or_default();
+                *nth += 1;
+                let conclusion = step.get("conclusion").and_then(Value::as_str);
+                Some(((name, *nth), conclusion.unwrap_or_default().to_owned()))
+            })
+            .collect()
+    }
+
+    fn read(&self, path: &str) -> Option<Value> {
+        let path = format!("repos/{}/{path}", self.repo);
+        let raw = (self.run_gh)(&["api".to_owned(), path]).ok()?;
+        serde_json::from_str(&raw).ok()
     }
 }
 
@@ -156,57 +231,9 @@ fn failed_job(results: &[ContextResult], rule: &RequiredCheck) -> Option<u64> {
         .map(|failed| failed.run_id)
 }
 
-/// Whether an entry shows that `step` does not fail on it: its context passed,
-/// or its job, finished or not, completed that step.
-fn got_past(
-    run_gh: RunGh<'_>,
-    repo: &str,
-    results: &[ContextResult],
-    rule: &RequiredCheck,
-    step: &str,
-) -> bool {
-    if merge_group_stall::passed_context(results, rule) {
-        return true;
-    }
-    let Some(job) = merge_group_stall::newest_result(results, rule).filter(|job| !job.status)
-    else {
-        return false;
-    };
-    // One job can hold two steps of one name.
-    steps(run_gh, repo, job.id).is_some_and(|steps| {
-        let ended = |want: &str| {
-            steps
-                .iter()
-                .any(|(name, conclusion)| name == step && conclusion == want)
-        };
-        ended("success") && !ended("failure")
-    })
-}
-
-fn failed_step(steps: &[(String, String)]) -> Option<String> {
+fn failed_step(steps: &[(Step, String)]) -> Option<Step> {
     steps
         .iter()
         .find(|(_, conclusion)| conclusion == "failure")
-        .map(|(name, _)| name.clone())
-}
-
-/// A job's steps in order: name and conclusion, empty while one still runs.
-fn steps(run_gh: RunGh<'_>, repo: &str, job: u64) -> Option<Vec<(String, String)>> {
-    let job = read(run_gh, &format!("repos/{repo}/actions/jobs/{job}"))?;
-    job.get("steps")?
-        .as_array()?
-        .iter()
-        .map(|step| {
-            let conclusion = step.get("conclusion").and_then(Value::as_str);
-            Some((
-                step.get("name")?.as_str()?.to_owned(),
-                conclusion.unwrap_or_default().to_owned(),
-            ))
-        })
-        .collect()
-}
-
-fn read(run_gh: RunGh<'_>, path: &str) -> Option<Value> {
-    let raw = run_gh(&["api".to_owned(), path.to_owned()]).ok()?;
-    serde_json::from_str(&raw).ok()
+        .map(|(step, _)| step.clone())
 }
