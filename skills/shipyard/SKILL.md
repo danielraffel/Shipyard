@@ -469,7 +469,8 @@ ejection. Hold label events are read in a window of their own, the PR's last
 100 label events; a removal with no hold label in that window still counts.
 Conditions:
 `merged:OWNER/REPO#M` (lift once #M merges into its default branch),
-`closed:OWNER/REPO#I` (lift once issue #I closes, for work with no PR yet),
+`closed:OWNER/REPO#I` (lift once the fleet App closes issue #I, for work with
+no PR yet; a person's close does not count),
 `head-changed[:SHA]` (lift once the head moves; no SHA means the live head,
 and a SHA that is not the live head is refused) and
 `superseded-by:OWNER/REPO#M` (report-only: `would_close`, nothing is
@@ -477,6 +478,8 @@ closed). Each steward pass lists the held pull requests once, rereads one
 only when its `updatedAt` moved or 30 minutes passed, and records
 `structured_hold` on the row (`kind` manual or structured, the condition,
 `outcome` such as `would_lift:<cond>`); the m3 summary line adds `holds=`.
+`shipyard hold` and its comment say whether anything lifts the hold in that
+repository: read that line, since under `shadow` you remove the label by hand.
 `[auto_merge] structured_holds` is `shadow` by default and `enforce` lifts
 (audit comment, then label removal, under the mutation guard, at most 5 per
 pass, terminal after 3 failed attempts). Only a trusted comment outside a

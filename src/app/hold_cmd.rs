@@ -23,7 +23,9 @@ use crate::advance::Target;
 use crate::cloud::GitHubActions;
 use crate::config::LoadedConfig;
 use crate::identity::RuntimeMode;
-use crate::structured_hold::{Condition, HOLD_LABEL, Marker, validate_placer, validate_reason};
+use crate::structured_hold::{
+    Condition, HOLD_LABEL, Marker, Mode, placing_notes, validate_placer, validate_reason,
+};
 
 /// The pull request's live state the hold is placed on.
 const PR_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){id number state headRefOid isInMergeQueue mergeQueueEntry{state} autoMergeRequest{enabledAt} labels(first:100){nodes{name}} timelineItems(last:20,itemTypes:[REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{... on RemovedFromMergeQueueEvent{id createdAt reason}}}}}}";
@@ -103,6 +105,8 @@ pub(super) struct Report {
     pub stop: Stop,
     /// What was done (or, in a dry run, would be), in order.
     pub steps: Vec<String>,
+    /// What the placer should know about how the hold ends.
+    pub notes: Vec<String>,
     /// What failed. The command exits nonzero when there is any.
     pub failures: Vec<String>,
 }
@@ -114,6 +118,8 @@ pub(super) trait HoldGitHub {
     fn post_comment(&self, target: &Target, body: &str) -> Result<(), String>;
     fn disarm(&self, target: &Target, id: &str) -> Result<(), String>;
     fn dequeue(&self, target: &Target, id: &str) -> Result<(), String>;
+    /// The repository's `[auto_merge] structured_holds`.
+    fn mode(&self, target: &Target) -> Result<Mode, String>;
     /// Wait before the next read.
     fn pause(&self);
 }
@@ -300,6 +306,7 @@ pub(super) fn place(
         placer: placer.to_owned(),
     };
     let line = marker.render();
+    let notes = placing_notes(&github.mode(target), &marker.condition);
     let mut report = Report {
         pr: target.label(),
         label: HOLD_LABEL,
@@ -309,6 +316,7 @@ pub(super) fn place(
         stopped: false,
         stop: Stop::DryRun,
         steps: Vec::new(),
+        notes,
         failures: Vec::new(),
     };
     if state.labelled {
@@ -344,8 +352,8 @@ pub(super) fn place(
         ));
     }
     let body = format!(
-        "Structured hold: the merge steward lifts this once the condition is met \
-         (docs/structured-holds.md).\n\n{line}"
+        "Structured hold (docs/structured-holds.md): {}.\n\n{line}",
+        report.notes[0]
     );
     match github.post_comment(target, &body) {
         Ok(()) => report.steps.push(format!("post marker: {line}")),
@@ -420,6 +428,19 @@ impl HoldGitHub for LiveGitHub {
     fn dequeue(&self, target: &Target, id: &str) -> Result<(), String> {
         let raw = self.queue_mutation(crate::base_health::DEQUEUE_MUTATION, id)?;
         super::merge_steward_cmd::check_dequeue_response(&raw, target.pr, None)
+    }
+
+    fn mode(&self, target: &Target) -> Result<Mode, String> {
+        let run = |args: &[String]| self.actions.run_gh(args).map_err(|error| error.to_string());
+        let config = crate::rollup::base_config_text(&run, &target.repo, "HEAD")?;
+        let table = config
+            .unwrap_or_default()
+            .parse::<toml::Table>()
+            .map_err(|error| error.to_string())?;
+        Ok(
+            crate::merge_steward::ejection_guards::EjectionGuards::from_table(&table, true)
+                .structured_holds,
+        )
     }
 
     fn pause(&self) {
@@ -576,6 +597,9 @@ fn render<W: Write>(report: &Report, json: bool, stdout: &mut W) -> std::io::Res
         Stop::Disarmed => writeln!(stdout, "  stopped: auto-merge is off, it was not queued")?,
         Stop::NotQueued => writeln!(stdout, "  it was not armed or in the merge queue")?,
     }
+    for note in &report.notes {
+        writeln!(stdout, "  note: {note}")?;
+    }
     for failure in &report.failures {
         writeln!(stdout, "  FAILED: {failure}")?;
     }
@@ -595,6 +619,7 @@ mod tests {
         reads: RefCell<Vec<Result<PrState, String>>>,
         fail_comment: bool,
         fail_dequeue: bool,
+        mode: Result<Mode, String>,
         writes: RefCell<Vec<String>>,
     }
 
@@ -640,6 +665,7 @@ mod tests {
                 reads: RefCell::new(reads),
                 fail_comment: false,
                 fail_dequeue: false,
+                mode: Ok(Mode::Shadow),
                 writes: RefCell::default(),
             }
         }
@@ -672,6 +698,10 @@ mod tests {
             } else {
                 Ok(())
             }
+        }
+
+        fn mode(&self, _: &Target) -> Result<Mode, String> {
+            self.mode.clone()
         }
 
         fn pause(&self) {}
@@ -718,6 +748,43 @@ mod tests {
             .expect("marker")
             .expect("valid");
         assert_eq!(parsed.render(), report.marker);
+    }
+
+    #[test]
+    fn says_whether_anything_lifts_the_hold() {
+        for (mode, until, said) in [
+            (
+                Ok(Mode::Shadow),
+                "merged:o/r#5",
+                "NOTHING LIFTS IT BY ITSELF: this repository has structured_holds = \"shadow\"",
+            ),
+            (Ok(Mode::Off), "head-changed", "NOTHING LIFTS IT BY ITSELF"),
+            (
+                Ok(Mode::Enforce),
+                "merged:o/r#5",
+                "the merge steward removes `shipyard:hold`",
+            ),
+            (
+                Ok(Mode::Enforce),
+                "superseded-by:o/r#5",
+                "nothing closes it by itself",
+            ),
+            (
+                Err("HTTP 500".to_owned()),
+                "closed:o/r#5",
+                "could not read whether",
+            ),
+        ] {
+            let mut fake = Fake::new(true, false);
+            fake.mode = mode;
+            let report = place(&fake, &target(), until, "why", "lead", false).expect("placed");
+            assert!(report.notes[0].contains(said), "{:?}", report.notes);
+            // The comment says the same as the terminal.
+            assert!(fake.writes.borrow()[1].contains(&report.notes[0]));
+            let mut out = Vec::new();
+            render(&report, false, &mut out).expect("rendered");
+            assert!(String::from_utf8(out).expect("text").contains(said));
+        }
     }
 
     #[test]

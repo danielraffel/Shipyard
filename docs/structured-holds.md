@@ -31,6 +31,12 @@ is refused, since the steward would lift that hold on its next pass. `--placer` 
 `$SHIPYARD_CLAIM_OWNER`, else `<user>@<host>`. `--dry-run` reads the pull
 request and prints what it would do; `--json` prints the report.
 
+The command also says how the hold ends. In a repository that is in `shadow`
+or `off`, the output and the comment say that nothing lifts the hold by
+itself. Name one condition per hold: a second one written in the reason is not
+read, and the hold lifts without it. If the other pull request replaces this
+one, use `superseded-by:`. A `merged:` lift lets this one merge as well.
+
 Labelling a pull request that already carries the label adds no label event,
 so the marker then describes the existing hold.
 
@@ -85,8 +91,9 @@ shipyard-hold: until=<cond> reason="<text>" placer=<id>
 
 A pull request closed without merging, or merged into a stack parent rather
 than the default branch, meets nothing. `closed:` takes an issue: name one that
-is closed when the work lands. If it names a pull request, the hold stays and
-the row says so.
+the fleet App closes when the work lands; a close by a person, for example in
+the browser, keeps the hold and the row says so. If it names a pull request,
+the hold stays too.
 
 `superseded-by` is report-only in this slice, in every mode: the row says
 `would_close:<cond>` and nothing is closed or labelled. Closing waits on the

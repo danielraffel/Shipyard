@@ -80,6 +80,41 @@ impl Mode {
     }
 }
 
+/// What the placer of a hold should know: whether anything lifts it, and
+/// what the lift means. `mode` is the repository's own setting, or why it
+/// could not be read.
+#[must_use]
+pub fn placing_notes(mode: &Result<Mode, String>, condition: &Condition) -> Vec<String> {
+    let mut notes = vec![match (mode, condition) {
+        (_, Condition::SupersededBy(_)) => {
+            "nothing closes it by itself: close it by hand once the condition is met".to_owned()
+        }
+        (Ok(Mode::Enforce), _) => format!(
+            "the merge steward removes `{HOLD_LABEL}` once the condition is met; the pull request \
+             can then merge"
+        ),
+        (Ok(mode), _) => format!(
+            "NOTHING LIFTS IT BY ITSELF: this repository has {MODE_KEY} = \"{}\". Remove \
+             `{HOLD_LABEL}` by hand once the condition is met; the pull request can then merge",
+            mode.label()
+        ),
+        (Err(error), _) => format!(
+            "could not read whether the merge steward lifts holds here ({error}): check it, or \
+             remove `{HOLD_LABEL}` by hand once the condition is met"
+        ),
+    }];
+    match condition {
+        Condition::Merged(_) => notes.push(
+            "if that pull request replaces this one, use `superseded-by:` instead".to_owned(),
+        ),
+        Condition::Closed(_) => {
+            notes.push("only the fleet App's close of that issue counts, not a person's".to_owned());
+        }
+        _ => {}
+    }
+    notes
+}
+
 /// What lifts a hold.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Condition {
