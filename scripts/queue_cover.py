@@ -35,7 +35,7 @@ class Entry:
     head: str  # the group's commit
     base: str  # the commit the group is built on
     proof: str  # one of PROOFS
-    admitted: dt.datetime | None = None  # added_to_merge_queue, which a rebuild of the group does not move
+    admitted: dt.datetime | None = None  # added_to_merge_queue in UTC, which a rebuild does not move
     attempt: int = 1  # of the run that holds the proof
     red: bool = False  # another required check failed on the group
 
@@ -51,7 +51,7 @@ def well_formed(e):
     """Every field, also of the entries behind: a field that reads as "no trouble" by accident must not keep a hold."""
     return (type(e.pr) is int and e.pr > 0 and all(type(x) is str and SHA.fullmatch(x) for x in (e.head, e.base))
             and type(e.proof) is str and e.proof in PROOFS and type(e.attempt) is int and e.attempt > 0 and type(e.red) is bool
-            and (e.admitted is None or isinstance(e.admitted, dt.datetime) and e.admitted.tzinfo is not None))
+            and (e.admitted is None or type(e.admitted) is dt.datetime and e.admitted.tzinfo is dt.timezone.utc))
 
 
 def release(reason):

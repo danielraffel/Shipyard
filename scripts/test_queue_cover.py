@@ -11,6 +11,12 @@ NOW = dt.datetime(2026, 1, 5, 10, 0, tzinfo=dt.timezone.utc)
 LIMIT = dt.timedelta(minutes=90)
 
 
+class NoOffset(dt.tzinfo):
+    """A zone that knows no offset, so that the time is still a naive one."""
+    def utcoffset(self, when):
+        return None
+
+
 def sha(n):
     return f"{n:040x}"
 
@@ -86,7 +92,8 @@ class Cover(unittest.TestCase):
     def test_anything_unexpected_releases(self):
         malformed = {"pr": (None, 0, "2", True), "head": (None, "main", sha(2) + "\n"), "base": (None, "main"),
                      "proof": (None, "skipped", []), "red": (None, 0, "", [], 1, "false"), "attempt": (None, 0, "1", True),
-                     "admitted": (0, "", "2026-01-05", NOW.replace(tzinfo=None))}
+                     "admitted": (0, "", "2026-01-05", NOW.replace(tzinfo=None), NOW.replace(tzinfo=NoOffset()),
+                                  NOW.astimezone(dt.timezone(dt.timedelta(hours=1))), NOW.date())}
         self.assertEqual(set(malformed), {f.name for f in dataclasses.fields(qc.Entry)})
         for name, values in malformed.items():
             for value in values:
