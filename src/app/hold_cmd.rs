@@ -376,7 +376,7 @@ pub(super) fn place(
     }
     let body = format!(
         "Structured hold (docs/structured-holds.md): {}.\n\n{line}",
-        report.notes[0]
+        report.notes.join(". Also: ")
     );
     match github.post_comment(target, &body) {
         Ok(()) => report.steps.push(format!("post marker: {line}")),
@@ -812,12 +812,33 @@ mod tests {
             fake.mode = mode;
             let report = place(&fake, &target(), until, "why", "lead", false).expect("placed");
             assert!(report.notes[0].contains(said), "{:?}", report.notes);
-            // The comment says the same as the terminal.
-            assert!(fake.writes.borrow()[1].contains(&report.notes[0]));
+            // The comment says all that the terminal says, and still carries
+            // the one marker.
             let mut out = Vec::new();
             render(&report, false, &mut out).expect("rendered");
-            assert!(String::from_utf8(out).expect("text").contains(said));
+            let shown = String::from_utf8(out).expect("text");
+            let writes = fake.writes.borrow();
+            for note in &report.notes {
+                assert!(writes[1].contains(note), "{note:?} not in {}", writes[1]);
+                assert!(shown.contains(note), "{note:?} not in {shown}");
+            }
+            let markers: Vec<_> = writes[1]
+                .lines()
+                .filter_map(crate::structured_hold::parse_line)
+                .collect();
+            assert_eq!(markers.len(), 1);
+            assert!(markers[0].is_ok());
         }
+    }
+
+    #[test]
+    fn a_closed_hold_s_comment_says_whose_close_counts() {
+        let mut fake = Fake::new(true, false);
+        fake.mode = Ok(Mode::Enforce);
+        place(&fake, &target(), "closed:o/r#5", "why", "lead", false).expect("placed");
+        let comment = &fake.writes.borrow()[1];
+        assert!(comment.contains("the merge steward removes `shipyard:hold`"));
+        assert!(comment.contains("only an issue that the fleet App closes counts"));
     }
 
     #[test]
