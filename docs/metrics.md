@@ -310,3 +310,28 @@ and 0 fleet minutes; Vellum push is 1,096 runs, 2,952 fleet and 4,803 hosted min
 is 7,881 fleet minutes, 2,080 of them in groups that never landed; Vellum pull-request `sterile-consumer` is 86.9
 queue hours over 2026-11-15 to 2026-11-17. The Vellum `Locked macOS GPU proof` read was partial for two runs that
 were still queued.
+
+## Proof report
+
+`tools/metrics/proof_report.py` counts, for one repository and any UTC window, how often the full proof ran, how often
+it was not needed, and what the merge queue did with failed entries. It is read-only and nothing calls it. It counts
+events and never estimates a saving.
+
+```
+python3 -I tools/metrics/proof_report.py --repo acme/app --workflow build.yml --proof-job macos \
+  --since 2026-01-01T10:00Z --until 2026-01-02T10:00Z --json-out proof.json --md-out proof.md
+```
+
+| Figure | Definition |
+| --- | --- |
+| Proof ran | The proof job spent at least `--proof-minutes` (default 5) on a self-hosted macOS runner, whatever its result. |
+| Passed without proof | The proof job succeeded in less: it reused an earlier proof, found the change unaffected, or left the proof to the queue. |
+| Failed entry | A merge-group commit on which a run of any workflow failed. |
+| Culprit | The lowest pull request in a chain of queue entries that failed at the same job and step. A cancelled entry belongs to the chain when another entry of its pull request failed that way. A successful proof ends the chain. An entry that landed is not a culprit. |
+| Flagged | A check run on the culprit's own head was red when it entered the queue. Checks that finished later do not count. `--ignore-check` leaves a check out. An unread head is unknown, not unflagged. |
+| Landed with own proof red or unfinished | The entry's commit is on the branch, and its own proof run failed, or was cancelled or still running. A later entry that contains it was green. |
+| Contradicted reuse | One commit both passed without a proof and failed a proof that ran. Most reused results are never proved again, so zero does not show that every reuse was right. |
+| Approval to merge | First approval marker for the merged head to the merge. The report reads the marker and does not check who signed it. |
+
+Commit statuses are not read, only check runs. `partial` lists everything that was not read in full; those counts are
+incomplete, never zero.
