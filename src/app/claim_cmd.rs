@@ -107,10 +107,10 @@ pub(super) fn claim_command<W: Write>(
             };
             kept::keep_command(args, cwd, state_dir, stdout)
         }
-        ClaimCommand::Kept { pr, repo } => {
+        ClaimCommand::Kept { pr, repo, apply } => {
             let github: (crate::claim_fence::Read<'_>, crate::claim_fence::Write<'_>) =
                 (&kept::read_github, &kept::write_comment);
-            kept::kept_command(pr, repo.as_deref(), state_dir, github, stdout)
+            kept::kept_command(pr, repo.as_deref(), apply, state_dir, github, stdout)
         }
         ClaimCommand::Retry => kept::retry_command(state_dir, stdout),
         ClaimCommand::Drop { pr, repo } => {

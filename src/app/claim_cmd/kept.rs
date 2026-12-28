@@ -486,11 +486,12 @@ pub(super) fn keep_command<W: Write>(
 
 /// Print what is kept. Exit 0 when something is, 1 when nothing is, so a
 /// caller can ask before it escalates a pull request. A commit the pull request
-/// carries by now is not kept: its record ends here. One GitHub cannot answer
-/// for still is.
+/// carries by now is not kept. With `--apply`, its record ends here. One
+/// GitHub cannot answer for still is.
 pub(super) fn kept_command<W: Write>(
     pr: Option<u64>,
     repo: Option<&str>,
+    apply: bool,
     state_dir: &Path,
     (read, write): (Read<'_>, Post<'_>),
     stdout: &mut W,
@@ -505,6 +506,7 @@ pub(super) fn kept_command<W: Write>(
             && repo.is_none_or(|repo| record.repo.eq_ignore_ascii_case(repo))
     });
     let mut rows = Vec::new();
+    let mut could_end = 0;
     for mut record in records {
         let label = format!("{}#{} {}", record.repo, record.pr, record.commit);
         let now = Utc::now();
@@ -512,6 +514,10 @@ pub(super) fn kept_command<W: Write>(
             .and_then(|pull| over(read, &record, &pull, now))
         {
             Ok(Some(why)) => {
+                if !apply {
+                    could_end += 1;
+                    continue;
+                }
                 let ended = store
                     .lock()
                     .and_then(|_lock| finish_current(&store, write, &record, why));
@@ -543,6 +549,9 @@ pub(super) fn kept_command<W: Write>(
         let mut row = serde_json::to_value(&record).unwrap_or_default();
         row["bundle"] = store.bundle(&record).to_string_lossy().into_owned().into();
         rows.push(row);
+    }
+    if could_end > 0 {
+        eprintln!("claim kept: {could_end} records could be ended; --apply ends them");
     }
     let text = serde_json::to_string_pretty(&rows).map_err(failed)?;
     writeln!(stdout, "{text}").map_err(failed)?;

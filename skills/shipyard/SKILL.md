@@ -1260,6 +1260,9 @@ Check `shipyard claim kept --pr
 is kept, and `shipyard claim resume --pr <n>` brings it into your worktree. If the
 PR head is not its `base_head`, the commit is based on an older head: start from the
 PR head, and do not push the commit as it is.
+Plain `shipyard claim kept` only reads: it never ends a record, removes its stored
+copy, or posts a comment. A commit already on the PR is not counted as kept;
+stderr says how many records `shipyard claim kept --apply` would end.
 `shipyard claim retry` pushes a `push-check` commit itself if the PR head has not
 moved and the repository has no pre-push hook. It does not push when a claim, hold
 or check cannot be read. It pushes over an approved head only when another required

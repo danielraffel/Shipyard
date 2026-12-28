@@ -481,11 +481,18 @@ older one and cannot be pushed as it is.
 
 ```sh
 shipyard claim kept --repo OWNER/REPO --pr 929   # JSON; exit 0 kept, 1 nothing kept, 2 a record is unreadable
+shipyard claim kept --repo OWNER/REPO --pr 929 --apply   # end records the pull request no longer needs
 shipyard claim resume --pr 929                   # in the new lane's worktree: fast-forward to the kept commit
 shipyard claim drop --pr 929                     # nobody wants it: release repair-lane/kept, delete the bundles
 ```
 
-A record ends when `claim kept` or `claim retry` finds that the pull request
+A plain `claim kept` only reads. It does not change records, stored copies,
+comments, or files. A commit the pull request already contains is not counted
+as kept; stderr gives the number of records that could be ended and says that
+`--apply` ends them. The JSON fields and exit codes are the same with or without
+`--apply`.
+
+A record ends when `claim kept --apply` or `claim retry` finds that the pull request
 contains the commit, has merged, or has been closed for 30 days: it posts
 `repair-claim-released: repair-lane/kept`, deletes the bundle and stops listing
 it. A pull request that GitHub cannot answer for still counts as kept. Only the

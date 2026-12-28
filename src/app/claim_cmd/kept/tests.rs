@@ -258,8 +258,15 @@ impl World {
             Ok(String::new())
         };
         let github: (Read<'_>, Post<'_>) = (&read, &write);
-        let code = kept_command(Some(PR), Some(REPO), &self.state(), github, &mut Vec::new())
-            .expect("listed");
+        let code = kept_command(
+            Some(PR),
+            Some(REPO),
+            true,
+            &self.state(),
+            github,
+            &mut Vec::new(),
+        )
+        .expect("listed");
         (code, posted.into_inner())
     }
 
@@ -316,6 +323,100 @@ fn verdict(word: &str, head: &str, at: &str) -> String {
 
 fn now() -> DateTime<Utc> {
     "2026-12-23T12:40:46Z".parse().expect("time")
+}
+
+fn state_bytes(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    fn collect(root: &Path, dir: &Path, files: &mut Vec<(PathBuf, Vec<u8>)>) {
+        for entry in std::fs::read_dir(dir).expect("state directory") {
+            let entry = entry.expect("state entry");
+            let path = entry.path();
+            if path.is_dir() {
+                collect(root, &path, files);
+            } else {
+                files.push((
+                    path.strip_prefix(root)
+                        .expect("relative path")
+                        .to_path_buf(),
+                    std::fs::read(&path).expect("state bytes"),
+                ));
+            }
+        }
+    }
+    let mut files = Vec::new();
+    collect(root, root, &mut files);
+    files.sort_by(|left, right| left.0.cmp(&right.0));
+    files
+}
+
+fn read_only_kept_then_apply(world: &World, pull: &serde_json::Value) {
+    let store = world.store();
+    let record = store.of(REPO, PR).remove(0);
+    let before = state_bytes(&world.state());
+    let read = |_: &str, args: &[String], _: Duration| world.github(args, pull);
+    let no_write = |_: &str, _: &[String]| -> Result<String, String> {
+        panic!("a read attempted a GitHub write")
+    };
+    let mut output = Vec::new();
+    let code = kept_command(
+        Some(PR),
+        Some(REPO),
+        false,
+        &world.state(),
+        (&read, &no_write),
+        &mut output,
+    )
+    .expect("read kept records");
+    assert_eq!(code, ExitCode::from(1));
+    assert_eq!(output, b"[]\n");
+    assert_eq!(state_bytes(&world.state()), before);
+    assert!(store.bundle(&record).exists());
+
+    // The applying command is the negative control: the same answer now ends
+    // the record, removes the stored copy, and posts one release.
+    let posted = RefCell::new(Vec::new());
+    let write = |_: &str, args: &[String]| {
+        posted.borrow_mut().push(args[3].clone());
+        Ok(String::new())
+    };
+    let mut applied_output = Vec::new();
+    let applied = kept_command(
+        Some(PR),
+        Some(REPO),
+        true,
+        &world.state(),
+        (&read, &write),
+        &mut applied_output,
+    )
+    .expect("apply kept records");
+    assert_eq!(applied, code);
+    assert_eq!(applied_output, output);
+    assert!(store.of(REPO, PR).is_empty());
+    assert!(!store.bundle(&record).exists());
+    assert_eq!(posted.borrow().len(), 1);
+    assert!(posted.borrow()[0].contains("repair-claim-released: repair-lane/kept"));
+}
+
+#[test]
+fn kept_read_does_not_end_a_merged_pull_request() {
+    let world = World::new();
+    commit(&world.lane(), "fix");
+    world.keep(Blocker::NeedsHost);
+    let pull = serde_json::json!({
+        "state": "closed", "merged": true, "closed_at": "2026-12-23T12:40:46Z"
+    });
+    read_only_kept_then_apply(&world, &pull);
+}
+
+#[test]
+fn kept_read_does_not_end_a_commit_the_pull_request_contains() {
+    let world = World::new();
+    commit(&world.lane(), "fix");
+    world.keep(Blocker::NeedsHost);
+    let next = world.next_lane();
+    world.resume(&next, &mut Vec::new());
+    commit(&next, "more");
+    git(&next, &["push", "-q", "origin", "fix"]);
+    read_only_kept_then_apply(&world, &serde_json::json!({}));
 }
 
 fn later(minutes: i64) -> DateTime<Utc> {
@@ -859,8 +960,15 @@ fn stale_end_check_does_not_release_a_newer_kept_repair() {
     };
     let github: (Read<'_>, Post<'_>) = (&read, &write);
     let mut output = Vec::new();
-    let code =
-        kept_command(Some(PR), Some(REPO), &world.state(), github, &mut output).expect("listed");
+    let code = kept_command(
+        Some(PR),
+        Some(REPO),
+        true,
+        &world.state(),
+        github,
+        &mut output,
+    )
+    .expect("listed");
 
     assert_eq!(code, ExitCode::SUCCESS);
     assert_eq!(
