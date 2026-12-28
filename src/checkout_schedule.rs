@@ -12,8 +12,9 @@ const RUNNING_WAIT: Duration = Duration::from_secs(30);
 /// The first wait of a waiting job. Each look that finds the same jobs doubles it.
 const FIRST_WAIT: Duration = Duration::from_mins(1);
 const LONGEST_WAIT: Duration = Duration::from_mins(10);
-/// A job may start on a look that is not older than this. A provider's answer is used as long.
-const FRESH: Duration = Duration::from_secs(30);
+/// A job may start on a look that is not older than this: one of this tick or the last. The
+/// provider's answer in it can be older by the time for which an observer reuses one.
+const FRESH: Duration = Duration::from_secs(5);
 
 /// What decides whether a look is out of date before its time: job id, running, cancel requested.
 pub(crate) type Jobs = BTreeSet<(String, bool, bool)>;

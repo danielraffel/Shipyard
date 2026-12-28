@@ -3482,9 +3482,12 @@ mod tests {
         let mut supervisor = waiting_ships(temp.path(), 6);
         let before = starts();
         // A slow host may need several rounds.
-        while supervisor.daemon_looks.len() < 6 {
-            supervisor.observe_merged_ship_jobs().expect("first look");
+        for _ in 0..20 {
+            if supervisor.daemon_looks.len() < 6 {
+                supervisor.observe_merged_ship_jobs().expect("first look");
+            }
         }
+        assert_eq!(supervisor.daemon_looks.len(), 6);
         let first = starts() - before;
         assert!(first >= 6, "{first}: every checkout is looked at once");
         for _ in 0..50 {
@@ -3512,7 +3515,7 @@ mod tests {
             .request_cancel("ship0", None)
             .expect("only the second one");
         supervisor.observe_merged_ship_jobs().expect("look");
-        supervisor.daemon_looks.age(StdDuration::from_secs(31));
+        supervisor.daemon_looks.age(StdDuration::from_secs(6));
         let deferred = || {
             let job = Queue::new(&state).expect("queue").get("ship1");
             job.expect("read")
