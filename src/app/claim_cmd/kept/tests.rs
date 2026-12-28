@@ -533,7 +533,7 @@ fn a_repair_that_cannot_be_restored_is_refused_and_not_announced() {
     std::fs::remove_file(lane.join(".git/objects").join(directory).join(name)).expect("remove");
     let error = refused(&world, &lane);
     assert!(error.contains(&object), "{error}");
-    // The clone merged a main that was then replaced on GitHub.
+    // The clone merged a main that was then replaced on GitHub, which dropped the old one.
     let world = World::new();
     let author = world.lane();
     git(&author, &["checkout", "-q", "main"]);
@@ -557,6 +557,7 @@ fn a_repair_that_cannot_be_restored_is_refused_and_not_announced() {
     let lane = world.temp.path().join("partial");
     git(&lane, &["merge", "-q", "--no-edit", "origin/main"]);
     git(&author, &["push", "-q", "-f", "origin", "main~2:main"]);
+    git(&world.remote(), &["prune", "--expire=now"]);
     refused(&world, &lane);
 }
 
@@ -577,9 +578,37 @@ fn a_repair_of_a_replaced_head_is_kept_with_that_head() {
 /// The author replaces the head after the repair was kept, and GitHub drops the old one.
 #[test]
 fn a_kept_repair_outlives_the_head_it_was_made_on() {
-    let world = World::new();
-    let fix = commit(&world.lane(), "fix");
-    world.keep_from(&world.lane(), Blocker::NeedsHost, "gates");
+    outlives_its_head(&World::new(), World::lane);
+}
+
+/// The same from a clone that lacks an older version of a file of the pull request.
+#[test]
+fn a_repair_kept_from_a_partial_clone_outlives_its_head() {
+    let mut world = World::new();
+    let author = world.lane();
+    for text in ["first", "second"] {
+        std::fs::write(author.join("two"), text).expect("write");
+        git(&author, &["commit", "-q", "-a", "-m", text]);
+    }
+    git(&author, &["push", "-q", "origin", "fix"]);
+    world.base = git(&author, &["rev-parse", "HEAD"]);
+    outlives_its_head(&world, |world| {
+        let url = format!("file://{}", world.remote().display());
+        let args = ["clone", "-q", "--filter=blob:none", "-b", "fix"];
+        git(world.temp.path(), &[&args[..], &[&url, "partial"]].concat());
+        let lane = world.temp.path().join("partial");
+        let missing = git(&lane, &["rev-list", "--objects", "--missing=print", "HEAD"]);
+        assert!(missing.contains('?'), "{missing}");
+        // What it lacks comes from the repository of the pull request.
+        git(&lane, &["remote", "set-url", "origin", "/nonexistent"]);
+        lane
+    });
+}
+
+fn outlives_its_head(world: &World, lane: impl Fn(&World) -> PathBuf) {
+    let lane = lane(world);
+    let fix = commit(&lane, "fix");
+    world.keep_from(&lane, Blocker::NeedsHost, "gates");
     let next = world.next_lane();
     git(&next, &["checkout", "-q", "main"]);
     git(&next, &["push", "-q", "-f", "origin", "main:fix"]);

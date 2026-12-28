@@ -68,21 +68,16 @@ impl Git for RealGit<'_> {
         ]))?;
         // The filter makes this one a partial clone too, so it is only a source of objects.
         let live = beside(&scratch.join("live.git"), &[&objects])?;
-        // One by one: when one cannot be read, the other still counts.
+        let remote = (self.remote)(&record.repo);
         let fetch = |refs: &str, what: &str| {
             git_until(
                 git_here(&live)
                     .args(["fetch", "--quiet", "--no-tags", "--filter=blob:none"])
-                    .arg((self.remote)(&record.repo))
-                    .arg(refs),
+                    .args([&remote, refs]),
                 what,
             )
         };
         let main = fetch("HEAD:refs/kept/main", "git fetch the default branch");
-        let pull = fetch(
-            &format!("refs/pull/{}/head:refs/kept/pull", record.pr),
-            "git fetch the pull request",
-        );
         let live_objects = live.join("objects").to_string_lossy().into_owned();
         let whole = beside(&scratch.join("whole.git"), &[&objects, &live_objects])?;
         let git = |args: &[&str], what: &str| git_until(git_here(&whole).args(args), what);
@@ -110,25 +105,25 @@ impl Git for RealGit<'_> {
                 "git rev-list",
             )
         };
-        // With the pull request's own commits if the clone has all of them: its author may
-        // replace them, and GitHub may drop them then.
-        let complete = if main.is_ok() {
-            write(&range)
-        } else {
-            Err("not tried".to_owned())
-        };
-        let needed = match complete {
-            Ok(needed) => needed,
-            // Otherwise from the head on, while the pull request has it.
-            Err(_) if pull.is_err() || is_ancestor(&live, &record.base_head, "refs/kept/pull")? => {
+        let needed = if let Err(why) = &main {
+            // GitHub gives no answer, so nothing more can be fetched. Start at the head, unless
+            // the pull request is known to have another one by now.
+            let refs = format!("refs/pull/{}/head:refs/kept/pull", record.pr);
+            if fetch(&refs, "git fetch the pull request").is_err()
+                || is_ancestor(&live, &record.base_head, "refs/kept/pull")?
+            {
                 range.push(format!("^{}", record.base_head));
-                write(&range).map_err(|error| match &main {
-                    Ok(_) => error,
-                    Err(why) => format!("{error} (the default branch could not be read: {why})"),
-                })?
             }
-            Err(_) if main.is_err() => write(&range)?,
-            Err(error) => return Err(error),
+            write(&range)
+                .map_err(|error| format!("{error} (the default branch could not be read: {why})"))?
+        } else {
+            // With the pull request's own commits, and the files of them that the clone lacks:
+            // its author may replace them, and GitHub may drop them then.
+            write(&range).or_else(|_| {
+                let commits: Vec<&str> = range.iter().map(String::as_str).collect();
+                fetch_files(&whole, &commits, &remote)?;
+                write(&range)
+            })?
         };
         let held = objects_in(&whole, bundle)?;
         first_missing(&needed, &held).map_or(Ok(()), |object| {
@@ -339,16 +334,16 @@ fn fetch_prerequisites(dir: &Path, bundle: &Path, remote: &str) -> Result<Vec<St
     Ok(commits)
 }
 
-/// Fetch from `remote` the files of `commit` that the partial clone `dir` lacks: its own remote
-/// may be a fork that does not have them. Each round can uncover a level of folders.
-fn fetch_files(dir: &Path, commit: &str, remote: &str) -> Result<(), String> {
+/// Fetch from `remote` the files of the commits in `range` that `dir` lacks: the own remote of a
+/// partial clone may be a fork that does not have them. Each round can uncover a level of folders.
+fn fetch_files(dir: &Path, range: &[&str], remote: &str) -> Result<(), String> {
     let mut before = String::new();
     loop {
         let listed = git_until(
             git_here(dir)
                 .env("GIT_NO_LAZY_FETCH", "1")
-                .args(["rev-list", "--objects", "--no-walk", "--missing=print"])
-                .arg(commit),
+                .args(["rev-list", "--objects", "--missing=print"])
+                .args(range),
             "git rev-list",
         )?;
         let missing: Vec<_> = listed.lines().filter_map(|l| l.strip_prefix('?')).collect();
@@ -357,7 +352,10 @@ fn fetch_files(dir: &Path, commit: &str, remote: &str) -> Result<(), String> {
             return Ok(());
         }
         if missing == before {
-            return Err(format!("{remote} does not send the files of {commit}"));
+            return Err(format!(
+                "{remote} does not send the files of {}",
+                range.join(" ")
+            ));
         }
         let until = Instant::now() + GIT_TIMEOUT;
         let what = "git fetch the files the kept commit builds on".to_owned();
@@ -581,7 +579,7 @@ pub(super) fn resume_command<W: Write>(
     // From the repository of the pull request: `origin` may be a fork that lags behind it.
     let remote = remote(&record.repo);
     for commit in fetch_prerequisites(cwd, &bundle, &remote).map_err(refused)? {
-        fetch_files(cwd, &commit, &remote).map_err(refused)?;
+        fetch_files(cwd, &["--no-walk", &commit], &remote).map_err(refused)?;
     }
     git_until(
         git_here(cwd)
