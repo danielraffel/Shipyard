@@ -4,18 +4,20 @@
 //! this module only does the I/O.
 
 use std::ffi::OsString;
+use std::fs;
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
+use sha2::{Digest, Sha256};
 
 use super::CliFailure;
 use super::cli::ClaimCommand;
 use crate::claim_fence::{
-    ClaimRecord, Fence, FenceEnv, FenceIo, RECORD_KEY_PATTERN, check_push, parse_until, post,
-    pushed_branches, release, take,
+    ClaimProofRecord, ClaimRecord, Fence, FenceEnv, FenceIo, RECORD_KEY_PATTERN,
+    check_push_with_proofs, parse_until, post, pushed_branches, release, take,
 };
 
 mod kept;
@@ -411,7 +413,9 @@ fn run_fence(
         elapsed: &elapsed,
         now: Utc::now(),
     };
-    let outcome = check_push(&io, &env, repo, branches);
+    let outcome = check_push_with_proofs(&io, &env, repo, branches, &|repo, pr| {
+        read_claim_proofs(cwd, repo, pr)
+    });
     for note in &outcome.notes {
         eprintln!("{note}");
     }
@@ -458,6 +462,40 @@ fn read_records(cwd: &Path) -> Vec<ClaimRecord> {
         .lines()
         .filter_map(|line| line.strip_prefix("worktree\t"))
         .filter_map(ClaimRecord::parse)
+        .collect()
+}
+
+fn claim_proof_path(cwd: &Path, repo: &str, pr: u64) -> Result<PathBuf, String> {
+    let git_dir = git_ok(git_here(cwd).args(["rev-parse", "--absolute-git-dir"]))?;
+    let key = format!("{}#{pr}", repo.to_ascii_lowercase());
+    let name = hex::encode(Sha256::digest(key.as_bytes()));
+    Ok(Path::new(&git_dir).join(format!("shipyard-claim-proof-{name}")))
+}
+
+/// The secrets in the proof file, newest first; none when it is not a whole
+/// number of them.
+fn read_secrets(path: &Path) -> Vec<[u8; 32]> {
+    let bytes = fs::read(path).unwrap_or_default();
+    if !bytes.len().is_multiple_of(32) {
+        return Vec::new();
+    }
+    bytes
+        .chunks_exact(32)
+        .filter_map(|secret| secret.try_into().ok())
+        .collect()
+}
+
+fn read_claim_proofs(cwd: &Path, repo: &str, pr: u64) -> Vec<ClaimProofRecord> {
+    let Ok(path) = claim_proof_path(cwd, repo, pr) else {
+        return Vec::new();
+    };
+    read_secrets(&path)
+        .iter()
+        .map(|secret| ClaimProofRecord {
+            repo: repo.to_owned(),
+            pr,
+            digest: hex::encode(Sha256::digest(secret)),
+        })
         .collect()
 }
 

@@ -300,7 +300,9 @@ releases and takes.
 
 ## Who you are
 
-A session proves a claim is its own in one of two ways.
+A proof-bearing claim is checked against a private proof held by the worktree.
+Claims without a proof keep the legacy name and record behavior until the
+cut-off described below.
 
 ### Post the claim with `shipyard claim post` (any session)
 
@@ -344,9 +346,27 @@ The fence counts a claim as yours only when all of these hold:
   expired, not released, not taken since. A later claim under the same owner
   name is another comment, so it does not match.
 
+The checker also recognizes a proof marker on the claim comment:
+
+```text
+<!-- repair-claim-proof: sha256:<64 hex> -->
+```
+
+For a claim carrying that marker, the current worktree must hold a secret whose
+SHA-256 digest matches the marker. A missing, malformed or duplicated marker,
+or a missing matching secret, never counts as ownership. The checker reads
+proof secrets from the worktree's private git directory; this command surface
+does not create or update them.
+
+An unproved claim remains compatible with older clients. Until
+`2027-01-11T00:00:00Z`, an exported owner name can still match it and the fence
+prints that it should be posted with `shipyard claim post`. After that time,
+only repair-lane signers retain that name-only behavior; an exact worktree
+record still matches a legacy claim without a proof.
+
 Every other live claim on the pull request still refuses the push (a repair
-lane's gives way to a pusher that is not one). A record
-that matches no live claim prints a note naming it and counts for nothing.
+lane's gives way to a pusher that is not one). A record that matches no live
+claim prints a note naming it and counts for nothing.
 
 `release` reads the pull request first. It posts `repair-claim-released:
 <owner>` only while the record's comment still holds the claim; a stale record
@@ -365,8 +385,12 @@ an override.
 
 ### Name the owner with `SHIPYARD_CLAIM_OWNER` (the fleet runner)
 
-`SHIPYARD_CLAIM_OWNER` is the owner name you claimed with. A live claim by that
-name does not block you; when it is unset and no record matches, every live
+`SHIPYARD_CLAIM_OWNER` is the owner name you claimed with. Before
+`2027-01-11T00:00:00Z`, a live claim without a proof by that name does not
+block the runner and the fence prints a reminder to post it with
+`shipyard claim post`. After the cutoff, only repair-lane signers retain this
+legacy name-only behavior. A live proof-bearing claim always needs its
+matching worktree proof. When it is unset and no record matches, every live
 claim by another owner who is not a repair lane does, and a repair lane's
 claim gives way with a note
 ([above](#a-repair-lanes-claim-gives-way-to-the-owner)). The fleet runner exports it; other sessions post their claim

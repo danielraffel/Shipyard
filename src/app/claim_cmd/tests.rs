@@ -179,6 +179,23 @@ fn a_claim_record_stays_in_the_worktree_that_wrote_it() {
     assert_eq!(read_records(&main), vec![record(463)]);
 }
 
+#[test]
+fn proof_read_for_the_judged_pull_request_needs_no_record() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = temp.path().join("repo");
+    std::fs::create_dir_all(&repo).expect("repo");
+    git_must(&repo, &["init", "-q", "-b", "main"]);
+    let secret = [3_u8; 32];
+    let path = claim_proof_path(&repo, "example/repo", 42).expect("path");
+    std::fs::write(&path, secret).expect("proof");
+    assert!(read_records(&repo).is_empty());
+    assert_eq!(
+        read_claim_proofs(&repo, "example/repo", 42)[0].digest,
+        hex::encode(Sha256::digest(secret))
+    );
+    assert!(read_claim_proofs(&repo, "example/repo", 43).is_empty());
+}
+
 fn git_out(dir: &Path, args: &[&str]) -> std::process::Output {
     git_here(dir)
         .args(["-c", "user.name=t", "-c", "user.email=t@t"])
@@ -400,6 +417,7 @@ fn lane_env(owner: Option<&str>) -> FenceEnv {
         owner: owner.map(str::to_owned),
         enabled: false,
         records: Vec::new(),
+        proofs: Vec::new(),
     }
 }
 
