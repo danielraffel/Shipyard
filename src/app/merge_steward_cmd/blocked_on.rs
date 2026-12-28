@@ -776,6 +776,10 @@ fn named_check_row(
             token,
             since,
             "check_completed",
+            // When the attempt lookup found a historical failure, the current
+            // unfinished observations may name unrelated jobs. Keep the
+            // mutation's confirmed check names, but do not claim those jobs
+            // are failures in the detail or next action.
             (!judgement.red.is_empty()).then(|| names(&judgement.red)),
         ));
     }
