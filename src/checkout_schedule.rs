@@ -11,9 +11,9 @@ use std::time::{Duration, Instant};
 const RUNNING_WAIT: Duration = Duration::from_secs(30);
 /// The first wait of a waiting job. Each look that finds the same jobs doubles it.
 const FIRST_WAIT: Duration = Duration::from_mins(1);
-const LONGEST_WAIT: Duration = Duration::from_mins(30);
-/// A job may start on a look that is not older than this.
-const FRESH: Duration = Duration::from_mins(1);
+const LONGEST_WAIT: Duration = Duration::from_mins(10);
+/// A job may start on a look that is not older than this. A provider's answer is used as long.
+const FRESH: Duration = Duration::from_secs(30);
 
 /// What decides whether a look is out of date before its time: job id, running, cancel requested.
 pub(crate) type Jobs = BTreeSet<(String, bool, bool)>;
@@ -38,9 +38,10 @@ impl CheckoutSchedule {
         })
     }
 
-    /// Record a finished look, whatever it found.
-    pub(crate) fn looked(&mut self, cwd: &Path, jobs: Jobs, now: Instant) {
-        let wait = if jobs.iter().any(|(_, running, _)| *running) {
+    /// Record a look, whatever it found. `cut_short`: there was no time left to ask the provider.
+    /// That look counts as well, or a slow checkout would never let its job start.
+    pub(crate) fn looked(&mut self, cwd: &Path, jobs: Jobs, now: Instant, cut_short: bool) {
+        let wait = if cut_short || jobs.iter().any(|(_, running, _)| *running) {
             RUNNING_WAIT
         } else {
             match self.0.get(cwd) {
@@ -71,6 +72,11 @@ impl CheckoutSchedule {
         self.0.retain(|cwd, _| active(cwd));
     }
 
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
     /// Make every look `by` older.
     #[cfg(test)]
     pub(crate) fn age(&mut self, by: Duration) {
@@ -94,8 +100,8 @@ mod tests {
         let mut schedule = CheckoutSchedule::default();
         let waiting = jobs("a", false, false);
         assert!(schedule.due(cwd, &waiting, now));
-        for minutes in [1, 2, 4, 8, 16, 30, 30] {
-            schedule.looked(cwd, waiting.clone(), now);
+        for minutes in [1, 2, 4, 8, 10, 10] {
+            schedule.looked(cwd, waiting.clone(), now, false);
             now += Duration::from_mins(minutes);
             let earlier = now.checked_sub(Duration::from_millis(1)).expect("earlier");
             assert!(!schedule.due(cwd, &waiting, earlier));
@@ -107,7 +113,7 @@ mod tests {
     fn a_change_of_the_jobs_is_seen_at_once_and_a_running_one_every_30_seconds() {
         let (cwd, now) = (Path::new("/checkout"), Instant::now());
         let mut schedule = CheckoutSchedule::default();
-        schedule.looked(cwd, jobs("a", false, false), now);
+        schedule.looked(cwd, jobs("a", false, false), now, false);
         for changed in [
             jobs("b", false, false),
             jobs("a", true, false),
@@ -117,10 +123,22 @@ mod tests {
         }
         let running = jobs("a", true, false);
         for _ in 0..3 {
-            schedule.looked(cwd, running.clone(), now);
+            schedule.looked(cwd, running.clone(), now, false);
         }
         assert!(!schedule.due(cwd, &running, now + Duration::from_secs(29)));
         assert!(schedule.due(cwd, &running, now + RUNNING_WAIT));
+    }
+
+    #[test]
+    fn a_look_that_ran_out_of_time_lets_the_job_start_and_is_repeated_soon() {
+        let (cwd, now) = (Path::new("/checkout"), Instant::now());
+        let mut schedule = CheckoutSchedule::default();
+        let waiting = jobs("a", false, false);
+        for _ in 0..3 {
+            schedule.looked(cwd, waiting.clone(), now, true);
+        }
+        assert!(schedule.may_start(cwd, now));
+        assert!(schedule.due(cwd, &waiting, now + RUNNING_WAIT));
     }
 
     #[test]
@@ -129,14 +147,14 @@ mod tests {
         let mut schedule = CheckoutSchedule::default();
         assert!(schedule.may_start(cwd, now), "never looked at");
         let waiting = jobs("a", false, false);
-        schedule.looked(cwd, waiting.clone(), now);
-        schedule.looked(cwd, waiting.clone(), now);
+        schedule.looked(cwd, waiting.clone(), now, false);
+        schedule.looked(cwd, waiting.clone(), now, false);
         assert!(schedule.may_start(cwd, now + FRESH));
         let later = now + FRESH + Duration::from_secs(1);
         assert!(!schedule.due(cwd, &waiting, later));
         assert!(!schedule.may_start(cwd, later));
         assert!(schedule.due(cwd, &waiting, later), "asked for");
-        schedule.looked(cwd, waiting, later);
+        schedule.looked(cwd, waiting, later, false);
         assert!(schedule.may_start(cwd, later));
     }
 }

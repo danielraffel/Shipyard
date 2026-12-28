@@ -450,7 +450,7 @@ impl ExecutionSupervisor {
                 &cwd,
                 self.global_dir.clone(),
             ) else {
-                self.daemon_looks.looked(&cwd, jobs, Instant::now());
+                self.daemon_looks.looked(&cwd, jobs, Instant::now(), false);
                 continue;
             };
             let Some(trusted_provenance) = scoped_entries.iter().find_map(|(_, provenance)| {
@@ -459,7 +459,7 @@ impl ExecutionSupervisor {
                     .ok()
                     .map(|()| provenance.clone())
             }) else {
-                self.daemon_looks.looked(&cwd, jobs, Instant::now());
+                self.daemon_looks.looked(&cwd, jobs, Instant::now(), false);
                 continue;
             };
             let signature = trusted_provenance
@@ -507,10 +507,8 @@ impl ExecutionSupervisor {
                 None,
                 deadline,
             ));
-            // Past the deadline the provider was not asked, so this look is not finished.
-            if Instant::now() < deadline {
-                self.daemon_looks.looked(&cwd, jobs, Instant::now());
-            }
+            let now = Instant::now();
+            self.daemon_looks.looked(&cwd, jobs, now, now >= deadline);
         }
         let (foreground_pending, foreground_running) = self.observe_foreground_merged_ship_jobs(
             foreground_jobs_by_cwd,
@@ -557,10 +555,10 @@ impl ExecutionSupervisor {
             |provenance, cwd| provenance.validate(cwd).is_ok(),
             None,
         );
-        if Instant::now() < deadline {
-            for (cwd, jobs) in looks {
-                self.foreground_looks.looked(&cwd, jobs, Instant::now());
-            }
+        let now = Instant::now();
+        for (cwd, jobs) in looks {
+            self.foreground_looks
+                .looked(&cwd, jobs, now, now >= deadline);
         }
         observed
     }
@@ -3483,10 +3481,9 @@ mod tests {
         let starts = || fs::read_to_string(&log).map_or(0, |text| text.lines().count());
         let mut supervisor = waiting_ships(temp.path(), 6);
         let before = starts();
-        for _ in 0..3 {
-            supervisor
-                .observe_merged_ship_jobs()
-                .expect("first look at all");
+        // A slow host may need several rounds.
+        while supervisor.daemon_looks.len() < 6 {
+            supervisor.observe_merged_ship_jobs().expect("first look");
         }
         let first = starts() - before;
         assert!(first >= 6, "{first}: every checkout is looked at once");
@@ -3494,13 +3491,13 @@ mod tests {
             supervisor.observe_merged_ship_jobs().expect("idle");
         }
         assert_eq!(starts() - before, first, "an idle queue starts nothing");
-        // Two hours of waiting: the first looks come after 1, 3, 7, 15, 31 and then every 30 minutes.
+        // Two hours of waiting: looks after 1, 3, 7 and 15 minutes, then every 10.
         for _ in 0..120 {
             supervisor.daemon_looks.age(StdDuration::from_mins(1));
             supervisor.observe_merged_ship_jobs().expect("two hours");
         }
         let looks = (starts() - before - first).div_ceil(first);
-        assert!((1..=8).contains(&looks), "{looks} looks in two hours");
+        assert!((1..=15).contains(&looks), "{looks} looks in two hours");
     }
 
     #[cfg(unix)]
@@ -3515,7 +3512,7 @@ mod tests {
             .request_cancel("ship0", None)
             .expect("only the second one");
         supervisor.observe_merged_ship_jobs().expect("look");
-        supervisor.daemon_looks.age(StdDuration::from_secs(61));
+        supervisor.daemon_looks.age(StdDuration::from_secs(31));
         let deferred = || {
             let job = Queue::new(&state).expect("queue").get("ship1");
             job.expect("read")
