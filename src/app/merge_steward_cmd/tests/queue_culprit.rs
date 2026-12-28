@@ -42,10 +42,7 @@ impl Queue {
         let mut below = "b0".repeat(20);
         for entry in &mut entries {
             entry["parent"] = json!(below);
-            entry["group_sha"]
-                .as_str()
-                .expect("sha")
-                .clone_into(&mut below);
+            below = entry["group_sha"].as_str().expect("sha").to_owned();
         }
         Self {
             entries,
@@ -145,29 +142,18 @@ impl Queue {
 
     fn log(&self, job: &Value, id: u64) -> String {
         let steps = job["steps"].as_array().expect("steps");
-        let failed = steps
-            .iter()
-            .find(|step| step["conclusion"] == "failure")
-            .expect("failed step");
-        let stamp = failed["started_at"].as_str().expect("start");
-        let stamp = stamp.trim_end_matches('Z');
-        let line = self
-            .logs
-            .get(&id)
-            .unwrap_or(&"wasm-ld: error: view.a(keys.o): undefined symbol: dispatch");
+        let mut failed = steps.iter().filter(|step| step["conclusion"] == "failure");
+        let stamp = failed.next().expect("failed step")["started_at"].as_str();
+        let stamp = stamp.expect("start").trim_end_matches('Z');
+        let line = self.logs.get(&id).unwrap_or(&"undefined symbol: dispatch");
         format!(
             "{stamp}.1000000Z ##[group]Run ./test\n{stamp}.1100000Z ##[endgroup]\n{stamp}.2000000Z {line}\n{stamp}.3000000Z ##[error]Process completed with exit code 1.\n"
         )
     }
 
     fn pass(&self, mode: PoisonHold) -> StallPass {
-        merge_group_stall::observe(
-            &|argv: &[String]| self.answer(argv),
-            &self.observation(),
-            mode,
-            &BTreeMap::new(),
-            now(),
-        )
+        let read = |argv: &[String]| self.answer(argv);
+        merge_group_stall::observe(&read, &self.observation(), mode, &BTreeMap::new(), now())
     }
 
     fn observation(&self) -> RepoObservation {
@@ -192,22 +178,11 @@ impl Queue {
             let group = entry["group_sha"].as_str().expect("sha").to_owned();
             let pr = entry["pr"].as_u64().expect("pr");
             observation.merge_group_heads.insert(pr, group.clone());
-            if !self.busy {
-                continue;
+            if self.busy {
+                let mut run = queued_run(700 + index as u64, "2026-12-27T15:00:00Z");
+                run.head_sha = group;
+                observation.runs.push(run);
             }
-            observation.runs.push(crate::merge_steward::StewardRun {
-                id: 700 + index as u64,
-                workflow_id: 1,
-                run_attempt: 1,
-                workflow: "Other checks".to_owned(),
-                head_sha: group,
-                head_branch: format!("gh-readonly-queue/main/pr-{pr}-x"),
-                status: "queued".to_owned(),
-                event: "merge_group".to_owned(),
-                pull_request_number: None,
-                created_at: "2026-12-27T15:00:00Z".to_owned(),
-                jobs: Vec::new(),
-            });
         }
         observation
     }
@@ -228,11 +203,8 @@ impl Queue {
     }
 
     fn named(&self) -> Vec<(u64, u64)> {
-        let suspects = self.report().suspects;
-        suspects
-            .iter()
-            .map(|culprit| (culprit.pr, culprit.next_pr))
-            .collect()
+        let suspects = self.report().suspects.into_iter();
+        suspects.map(|named| (named.pr, named.next_pr)).collect()
     }
 }
 
