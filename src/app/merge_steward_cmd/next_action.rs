@@ -838,6 +838,21 @@ fn code_owners_move(kind: &str, facts: &Facts<'_>) -> Option<NextAction> {
                  Stop and report; do not push."
             ),
         ),
+        "enqueue_refused" => {
+            let guidance = if arg.contains("Required status check \"")
+                && arg.ends_with("\" is expected")
+            {
+                "The newest run of that check at this head did not report the named context. Start a run that reports it, and correct the workflow so future runs report it. An edit to a description can start a run that skips the check."
+            } else {
+                "Read GitHub's message and correct the cause."
+            };
+            NextAction::new(
+                Actor::Repair,
+                format!(
+                    "GitHub refused to enqueue this approved head: \"{arg}\". {guidance} The steward tries again by itself on every pass."
+                ),
+            )
+        }
         _ => return None,
     })
 }
@@ -1775,6 +1790,37 @@ mod tests {
             assert_eq!(next.actor, Actor::Operator, "{token}");
             assert!(!next.actionable(), "{token}");
         }
+    }
+
+    #[test]
+    fn enqueue_refusals_quote_github_and_name_the_repair() {
+        let expected = next(
+            "enqueue_refused:Required status check \"X\" is expected",
+            None,
+            true,
+            "CLEAN",
+        );
+        assert_eq!(expected.actor, Actor::Repair);
+        assert!(
+            expected
+                .action
+                .contains("\"Required status check \"X\" is expected\"")
+        );
+        assert!(expected.action.contains("newest run"));
+        assert!(expected.action.contains("Start a run that reports it"));
+        assert!(expected.action.contains("correct the workflow"));
+        assert!(expected.action.contains("every pass"));
+        // Control: a different GitHub refusal must not get check-specific advice.
+        let other = next(
+            "enqueue_refused:Base branch was modified",
+            None,
+            true,
+            "CLEAN",
+        );
+        assert_eq!(other.actor, Actor::Repair);
+        assert!(other.action.contains("\"Base branch was modified\""));
+        assert!(other.action.contains("correct the cause"));
+        assert!(!other.action.contains("newest run"));
     }
 
     #[test]

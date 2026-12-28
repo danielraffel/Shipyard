@@ -51,12 +51,22 @@ pub struct Ledger {
     /// What the previous passes saw of each repository, for those alarms.
     #[serde(default)]
     pub landing: BTreeMap<String, landing::RepoState>,
+    /// Consecutive definitive enqueue refusals, keyed by repository and pull request.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub enqueue_refusals: BTreeMap<String, EnqueueRefusal>,
     /// Alert rows saved before being copied to the append-only log.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pending_log: BTreeMap<String, Value>,
     /// The same for the digest log.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pending_digests: BTreeMap<String, Value>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EnqueueRefusal {
+    pub head: String,
+    pub message: String,
+    pub passes: u8,
 }
 
 impl Ledger {
@@ -234,9 +244,9 @@ fn landing_pass(
             ledger
                 .landing
                 .retain(|key, _| !key.starts_with(&format!("{repo}:")));
-            ledger
-                .conditions
-                .retain(|_, condition| condition.repo != *repo);
+            ledger.conditions.retain(|_, condition| {
+                condition.repo != *repo || condition.state == "enqueue_refused"
+            });
             continue;
         }
         let Some(facts) = facts_of(reports, repo) else {
@@ -280,7 +290,8 @@ fn forget_unserved_bases(
     let recent = |seen: DateTime<Utc>| now - seen < Duration::hours(24);
     let landing = &ledger.landing;
     ledger.conditions.retain(|_, condition| {
-        !readable(&condition.repo)
+        condition.state == "enqueue_refused"
+            || !readable(&condition.repo)
             || recent(
                 landing
                     .get(&format!("{}:{}", condition.repo, condition.base))
@@ -333,6 +344,99 @@ fn classify(repo: &str, pr: &Value) -> Option<(String, String, String, String)> 
     None
 }
 
+/// Use only definitive mutation results from this pass. A different result,
+/// head, or message breaks the streak; a failed delivery stays pending.
+fn enqueue_refusal_pass(
+    repos: &[String],
+    reports: &Value,
+    ledger: &mut Ledger,
+    now: DateTime<Utc>,
+    owner_of: landing::OwnerOf<'_>,
+) {
+    for repo in repos {
+        let Some(report) = report_of(reports, repo) else {
+            continue;
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        for pr in report
+            .get("prs")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let (Some(number), Some(head)) = (
+                pr.get("number").and_then(Value::as_u64),
+                pr.get("head_sha").and_then(Value::as_str),
+            ) else {
+                continue;
+            };
+            let key = format!("{repo}#{number}");
+            seen.insert(key.clone());
+            let message = pr
+                .get("blocked_on")
+                .and_then(Value::as_str)
+                .and_then(|token| token.strip_prefix("enqueue_refused:"))
+                .filter(|message| !message.is_empty());
+            let mutation = pr
+                .get("mutation")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let Some(message) = message.filter(|message| {
+                mutation
+                    .split(',')
+                    .any(|part| part == format!("enqueue_refused:{message}"))
+            }) else {
+                ledger.enqueue_refusals.remove(&key);
+                ledger.conditions.remove(&format!("enqueue_refused:{key}"));
+                continue;
+            };
+            let streak = ledger
+                .enqueue_refusals
+                .entry(key.clone())
+                .or_insert_with(|| EnqueueRefusal {
+                    head: head.to_owned(),
+                    message: message.to_owned(),
+                    passes: 0,
+                });
+            if streak.head != head || streak.message != message {
+                *streak = EnqueueRefusal {
+                    head: head.to_owned(),
+                    message: message.to_owned(),
+                    passes: 0,
+                };
+                ledger.conditions.remove(&format!("enqueue_refused:{key}"));
+            }
+            streak.passes = streak.passes.saturating_add(1);
+            if streak.passes == 2 {
+                let alert_key = format!("enqueue_refused:{key}");
+                ledger.conditions.insert(alert_key.clone(), landing::Condition {
+                    key: alert_key,
+                    repo: repo.clone(), base: String::new(), pr: Some(number),
+                    head: Some(head.to_owned()), state: "enqueue_refused".to_owned(),
+                    reason: format!("GitHub refused to enqueue: \"{message}\""),
+                    evidence: format!("{repo} PR #{number} head {head}"),
+                    next_action: pr.pointer("/next_action/action").and_then(Value::as_str)
+                        .unwrap_or("Read GitHub's message and correct the cause; the steward retries on every pass.").to_owned(),
+                    owner: owner_of(repo, Some(number)), first_seen: now, last_seen: now,
+                    open: true, alerted_at: None, undelivered_passes: 0,
+                    raised_logged: false, delivery_logged: false,
+                });
+            } else if let Some(condition) =
+                ledger.conditions.get_mut(&format!("enqueue_refused:{key}"))
+            {
+                condition.last_seen = now;
+            }
+        }
+        ledger
+            .enqueue_refusals
+            .retain(|key, _| !key.starts_with(&format!("{repo}#")) || seen.contains(key));
+        ledger.conditions.retain(|key, _| {
+            !key.starts_with(&format!("enqueue_refused:{repo}#"))
+                || seen.contains(key.trim_start_matches("enqueue_refused:"))
+        });
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 pub fn run_pass(
     config: &toml::Table,
@@ -343,6 +447,7 @@ pub fn run_pass(
     owner_of: landing::OwnerOf<'_>,
 ) -> PassResult {
     let observed_bases = landing_pass(config, repos, reports, &mut ledger, owner_of, now);
+    enqueue_refusal_pass(repos, reports, &mut ledger, now, owner_of);
     let prior_items = ledger.items.clone();
     let observed_repos: std::collections::BTreeSet<&str> = reports
         .as_array()
@@ -379,7 +484,8 @@ pub fn run_pass(
         .values()
         .filter(|condition| condition.open && condition.alerted_at.is_none())
         .filter(|condition| {
-            observed_bases.contains(&(condition.repo.clone(), condition.base.clone()))
+            condition.state == "enqueue_refused"
+                || observed_bases.contains(&(condition.repo.clone(), condition.base.clone()))
         })
         .map(|condition| Alert {
             key: condition.key.clone(),
@@ -565,6 +671,50 @@ mod tests {
     }
     fn report(pr: &Value) -> Value {
         serde_json::json!([{"repo":"o/r","prs":[pr],"api_calls":{"rest":2,"graphql":3}}])
+    }
+    #[test]
+    fn two_consecutive_refusals_alert_once_and_interruption_resets_the_count() {
+        let now: DateTime<Utc> = "2026-12-20T00:00:00Z".parse().unwrap();
+        let refused = serde_json::json!({"number":7,"head_sha":"abc",
+            "blocked_on":"enqueue_refused:Base branch was modified",
+            "mutation":"enqueue_refused:Base branch was modified",
+            "next_action":{"action":"Read the refusal"}});
+        let run = |pr: &Value, ledger| {
+            run_pass(
+                &toml::Table::new(),
+                &["o/r".into()],
+                &report(pr),
+                ledger,
+                now,
+            )
+        };
+        let first = run(&refused, Ledger::default());
+        assert!(first.alerts.is_empty());
+        let restored: Ledger =
+            serde_json::from_str(&serde_json::to_string(&first.ledger).unwrap()).unwrap();
+        let second = run(&refused, restored);
+        assert_eq!(second.alerts.len(), 1);
+        assert!(second.alerts[0].reason.contains("Base branch was modified"));
+        assert!(second.alerts[0].evidence.contains("o/r PR #7 head abc"));
+        let mut delivered = second.ledger;
+        delivered.attempted(&second.alerts[0].key, true, now);
+        assert!(run(&refused, delivered.clone()).alerts.is_empty());
+        let other =
+            serde_json::json!({"number":7,"head_sha":"abc","blocked_on":"required_pending"});
+        let reset = run(&other, delivered.clone());
+        assert!(run(&refused, reset.ledger).alerts.is_empty());
+        let changed_head = serde_json::json!({"number":7,"head_sha":"def",
+            "blocked_on":"enqueue_refused:Base branch was modified",
+            "mutation":"enqueue_refused:Base branch was modified"});
+        let new_head_first = run(&changed_head, delivered);
+        assert!(new_head_first.alerts.is_empty());
+        assert_eq!(run(&changed_head, new_head_first.ledger).alerts.len(), 1);
+        let changed_message = serde_json::json!({"number":7,"head_sha":"abc",
+            "blocked_on":"enqueue_refused:Required status check \"X\" is expected",
+            "mutation":"enqueue_refused:Required status check \"X\" is expected"});
+        let new_text_first = run(&changed_message, first.ledger);
+        assert!(new_text_first.alerts.is_empty());
+        assert_eq!(run(&changed_message, new_text_first.ledger).alerts.len(), 1);
     }
     #[test]
     fn request_totals_saturate_without_aborting_the_pass() {

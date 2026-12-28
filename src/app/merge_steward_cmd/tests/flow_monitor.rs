@@ -152,6 +152,43 @@ fn load(state: &Path) -> Ledger {
 }
 
 #[test]
+fn repeated_enqueue_refusal_reaches_the_existing_lead_relay_once() {
+    let state = tempfile::tempdir().expect("state directory");
+    let config = config();
+    let runner = RelayRunner::new(true);
+    let refused = json!({"number": 9, "head_sha": "head9",
+        "blocked_on": "enqueue_refused:Base branch was modified",
+        "mutation": "enqueue_refused:Base branch was modified"});
+    let observe = |pr: &serde_json::Value, ledger| {
+        flow_monitor::run_pass(
+            &config,
+            &[REPO.to_owned()],
+            &json!([{"repo": REPO, "prs": [pr]}]),
+            ledger,
+            at(10),
+            &|_, _| "lead".to_owned(),
+        )
+    };
+    let first = observe(&refused, Ledger::default());
+    assert!(first.alerts.is_empty());
+    persist_flow_monitor(state.path(), &config, first, &runner).expect("first pass");
+    assert!(runner.sends.borrow().is_empty());
+    let second = observe(&refused, load(state.path()));
+    assert_eq!(second.alerts.len(), 1);
+    persist_flow_monitor(state.path(), &config, second, &runner).expect("second pass");
+    let sends = runner.sends.borrow();
+    assert_eq!(sends.len(), 1);
+    assert!(sends[0].contains("owner/repo PR #9 head head9"));
+    assert!(sends[0].contains("Base branch was modified"));
+    drop(sends);
+    let third = observe(&refused, load(state.path()));
+    assert!(third.alerts.is_empty());
+    // Control: a different state cannot produce a second refusal page.
+    let other = json!({"number": 9, "head_sha": "head9", "blocked_on": "required_pending"});
+    assert!(observe(&other, third.ledger).alerts.is_empty());
+}
+
+#[test]
 fn landing_alerts_route_all_key_formats_to_the_repository_lead() {
     let state = tempfile::tempdir().expect("state directory");
     let config = config();
