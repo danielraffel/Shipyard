@@ -859,8 +859,8 @@ mod tests {
             ),
             (
                 "merged:acme/app#5",
-                "after 14416 and 14417",
-                "#14416, #14417",
+                "after PR 14416, 14417 and 14418",
+                "#14416, #14417, #14418",
             ),
             (
                 "merged:acme/app#5",
@@ -880,10 +880,17 @@ mod tests {
                 "merged:acme/app#5",
                 "acme/app#5, app#5, https://github.com/acme/app/pull/5",
             ),
-            ("merged:acme/app#14416", "14416 carries the same rule"),
+            (
+                "merged:acme/app#14416",
+                "pull request 14416 carries the same rule",
+            ),
             (
                 "head-changed",
                 "v0.2.15 on 2026-12-28 at d01aea3e, 14:30Z, 2026 plan, 120 minutes",
+            ),
+            (
+                "head-changed",
+                "waits for CI run 12345; the service uses port 8080, build 14416",
             ),
             ("head-changed", "wait for the fix push"),
         ] {
