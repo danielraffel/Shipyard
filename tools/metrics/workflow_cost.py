@@ -117,10 +117,11 @@ def days(since, until):
 
 
 # ------------------------------------------------------------------ reading
-def list_range(rd, event, lo, hi, branch):
-    """Runs of `event` created in [lo, hi] (datetimes). The search returns at most 1,000 results, so a range whose
+def list_range(rd, event, lo, hi, branch, workflow=None):
+    """Runs of `event` created in [lo, hi] (datetimes), of one workflow file when `workflow` names it. The search returns at most 1,000 results, so a range whose
     total is larger is split in half and each half read, down to one second. Returns (runs, complete)."""
-    q = f"actions/runs?event={event}&created={lo:%Y-%m-%dT%H:%M:%SZ}..{hi:%Y-%m-%dT%H:%M:%SZ}"
+    source = f"actions/workflows/{workflow}/runs" if workflow else "actions/runs"
+    q = f"{source}?event={event}&created={lo:%Y-%m-%dT%H:%M:%SZ}..{hi:%Y-%m-%dT%H:%M:%SZ}"
     if branch:
         q += f"&branch={branch}"
     runs, total = [], None
@@ -139,8 +140,8 @@ def list_range(rd, event, lo, hi, branch):
         return runs, False
     mid = lo + (hi - lo) / 2
     mid = mid.replace(microsecond=0)
-    a, ca = list_range(rd, event, lo, mid, branch)
-    b, cb = list_range(rd, event, mid + dt.timedelta(seconds=1), hi, branch)
+    a, ca = list_range(rd, event, lo, mid, branch, workflow)
+    b, cb = list_range(rd, event, mid + dt.timedelta(seconds=1), hi, branch, workflow)
     return a + b, ca and cb
 
 
