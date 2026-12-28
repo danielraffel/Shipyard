@@ -10,6 +10,7 @@ use crate::app::merge_steward_cmd::next_action::{RowContext, for_row};
 use crate::app::merge_steward_cmd::pr_mutations::mutate_pr;
 use crate::app::merge_steward_cmd::scheduling_loop::{LoopState, state_for};
 use crate::merge_steward::EjectionGuards;
+use crate::merge_steward::{StewardCheck, StewardCheckSource, StewardJob};
 
 const NAMED: &str = "[auto_merge]\nmust_not_be_red = [\"web view\", \"ios\"]\n";
 const LINK: &str = "https://github.com/owner/repo/actions/runs/5/job/9";
@@ -468,9 +469,10 @@ fn a_failure_stands_until_a_rerun_has_passed_however_long_that_is_pending() {
         assert!(!held.enqueued, "{status}: {}", held.calls);
         assert_eq!(held.error, None);
         assert_eq!(held.blocked_on, "must_not_be_red:web_view");
-        assert_eq!(held.detail.as_deref(), Some("web view (run 5)"));
+        assert_eq!(held.detail, None);
         assert!(
             held.next_action.contains(r#""actor":"repair""#)
+                && held.next_action.contains("Check(s) web_view are red")
                 && held.next_action.contains("actions/runs/5/job/10"),
             "{}",
             held.next_action
@@ -519,4 +521,66 @@ fn a_failure_in_an_earlier_run_outlasts_a_pending_later_run() {
     assert!(!held.enqueued, "{}", held.calls);
     assert_eq!(held.mutation.as_deref(), Some("must_not_be_red:web_view"));
     assert!(held.next_action.contains(LINK), "{}", held.next_action);
+}
+
+/// A non-terminal job must not clear an earlier failure just because it has a
+/// clearing conclusion value in malformed or inconsistent API data.
+#[cfg(unix)]
+#[test]
+fn an_unfinished_job_with_a_clearing_conclusion_does_not_clear_a_failure() {
+    let config = format!("{NAMED}must_not_be_red_wait_minutes = 20\n");
+    let listed = [web(10, "queued", "")];
+    let attempts = [(9, "completed", "failure"), (10, "queued", "success")];
+    let held = pass_with_attempts(
+        &config,
+        &listed,
+        &listed,
+        Some(&attempts),
+        &mut waited(10, 21),
+    );
+    assert!(!held.enqueued, "{}", held.calls);
+    assert_eq!(held.error, None);
+    assert_eq!(held.blocked_on, "must_not_be_red:web_view");
+    assert_eq!(held.detail, None);
+}
+
+#[test]
+fn unfinished_observations_include_older_workflow_runs() {
+    let check = |run_id: u64, check_id: u64, status: &str, conclusion: &str| StewardCheck {
+        name: "web view".to_owned(),
+        source: StewardCheckSource::CheckRun,
+        app_id: None,
+        status: status.to_owned(),
+        conclusion: (!conclusion.is_empty()).then(|| conclusion.to_owned()),
+        run_id: Some(run_id),
+        observed_at: None,
+        check_id: Some(check_id),
+        description: None,
+    };
+    let checks = [
+        check(4, 9, "completed", "cancelled"),
+        check(5, 10, "queued", ""),
+    ];
+    let observations = crate::app::merge_steward_cmd::must_not_be_red::unfinished_observations(
+        "web view", &checks,
+    );
+    assert_eq!(
+        observations
+            .iter()
+            .filter_map(|check| check.run_id)
+            .collect::<Vec<_>>(),
+        vec![5, 4]
+    );
+    let jobs = [StewardJob {
+        id: 8,
+        name: "web view".to_owned(),
+        status: "completed".to_owned(),
+        conclusion: Some("failure".to_owned()),
+        labels: Vec::new(),
+        runner_name: None,
+    }];
+    let (failure, cleared) =
+        crate::app::merge_steward_cmd::must_not_be_red::attempt_state(&observations[1], &jobs);
+    assert!(failure.is_some());
+    assert!(!cleared);
 }

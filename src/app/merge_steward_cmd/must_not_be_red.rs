@@ -18,10 +18,10 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 
 use super::{MutationApplyContext, ObservedPr, StewardLedger};
-use crate::merge_steward::StewardJob;
 use crate::merge_steward::must_not_be_red::{
     Judgement, MustNotBeRed, NamedCheck, is_failure, judge,
 };
+use crate::merge_steward::{StewardCheck, StewardJob};
 
 /// Mutation part and `blocked_on` kind of a head with a red named check.
 pub(super) const RED: &str = "must_not_be_red";
@@ -122,26 +122,64 @@ fn decide(
     }
 }
 
-/// The attempt of `check`'s job that failed and that no later attempt has
-/// cleared. `jobs` are all attempts in its run; a cancelled or unfinished one
-/// is no result.
-fn uncleared_failure(check: &NamedCheck, jobs: &[StewardJob]) -> Option<NamedCheck> {
+fn is_clearing(status: &str, conclusion: Option<&str>) -> bool {
+    status.eq_ignore_ascii_case("completed")
+        && conclusion.is_some_and(|conclusion| {
+            ["success", "neutral", "skipped"]
+                .iter()
+                .any(|clearing| conclusion.eq_ignore_ascii_case(clearing))
+        })
+}
+
+/// The latest meaningful attempt of `check`'s job. A cancelled or unfinished
+/// one is no result, so an earlier failed attempt remains uncleared.
+pub(crate) fn attempt_state(check: &NamedCheck, jobs: &[StewardJob]) -> (Option<NamedCheck>, bool) {
     let failed = |job: &StewardJob| is_failure(&job.status, job.conclusion.as_deref());
-    jobs.iter()
+    let latest = jobs
+        .iter()
         .filter(|job| job.name.trim() == check.name)
-        .filter(|job| {
-            failed(job)
-                || matches!(
-                    job.conclusion.as_deref(),
-                    Some("success" | "neutral" | "skipped")
-                )
+        .filter(|job| failed(job) || is_clearing(&job.status, job.conclusion.as_deref()))
+        .max_by_key(|job| job.id);
+    match latest {
+        Some(job) if failed(job) => (
+            Some(NamedCheck {
+                check_id: Some(job.id),
+                ..check.clone()
+            }),
+            false,
+        ),
+        Some(_) => (None, true),
+        None => (None, false),
+    }
+}
+
+/// Every unfinished observation of a named check, newest first. GitHub's
+/// rollup can retain a cancelled attempt from run A while a newer run B is
+/// queued; both runs must be inspected before admitting the head.
+pub(crate) fn unfinished_observations(name: &str, checks: &[StewardCheck]) -> Vec<NamedCheck> {
+    let mut observations = checks
+        .iter()
+        .filter(|check| check.name.trim() == name.trim())
+        .filter(|check| {
+            !is_failure(&check.status, check.conclusion.as_deref())
+                && !is_clearing(&check.status, check.conclusion.as_deref())
         })
-        .max_by_key(|job| job.id)
-        .filter(|job| failed(job))
-        .map(|job| NamedCheck {
-            check_id: Some(job.id),
-            ..check.clone()
+        .filter_map(|check| {
+            check.run_id.map(|_| NamedCheck {
+                name: check.name.trim().to_owned(),
+                check_id: check.check_id,
+                run_id: check.run_id,
+                observed_at: check.observed_at.clone(),
+            })
         })
+        .collect::<Vec<_>>();
+    observations.sort_by(|left, right| {
+        right
+            .check_id
+            .cmp(&left.check_id)
+            .then_with(|| right.observed_at.cmp(&left.observed_at))
+    });
+    observations
 }
 
 /// Whether the base's named checks let `pr` be enqueued now. `Err` is a base
@@ -194,8 +232,14 @@ pub(super) fn verdict(
     }
     // Only now: until the wait runs out the head is held either way.
     let mut red = Vec::new();
-    for check in &judgement.unfinished {
-        if let Some(run) = check.run_id {
+    let mut cleared = BTreeSet::new();
+    let mut seen_runs = BTreeSet::new();
+    for unfinished in &judgement.unfinished {
+        for check in unfinished_observations(&unfinished.name, &pr.fact.checks) {
+            let Some(run) = check.run_id else { continue };
+            if !seen_runs.insert((check.name.clone(), run)) || cleared.contains(&check.name) {
+                continue;
+            }
             let jobs = super::fetch_run_jobs(context.actions, repo, run).map_err(|error| {
                 format!(
                     "the earlier attempts of {} are unreadable, so a failure cannot be ruled \
@@ -203,7 +247,12 @@ pub(super) fn verdict(
                     check.describe()
                 )
             })?;
-            red.extend(uncleared_failure(check, &jobs));
+            let (failure, did_clear) = attempt_state(&check, &jobs);
+            if let Some(failure) = failure {
+                red.push(failure);
+            } else if did_clear {
+                cleared.insert(check.name);
+            }
         }
     }
     Ok(if red.is_empty() {
