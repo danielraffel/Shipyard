@@ -2522,6 +2522,7 @@ mod ownerless_facts;
 mod pass_budget;
 mod poison_pause;
 mod pr_mutations;
+mod queue_culprit;
 pub(super) mod queue_drain;
 mod queue_priority_recovery;
 pub(super) mod read_probe;

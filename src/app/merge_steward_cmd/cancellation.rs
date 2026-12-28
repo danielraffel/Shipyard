@@ -1056,6 +1056,20 @@ pub(super) fn apply_repo_plan_with_review(
             error,
         });
     }
+    // Last, so that its reads can only use time the work above left over.
+    let suspects = stall_pass.headgreen.as_ref().map(|queue| {
+        super::queue_culprit::find(
+            &|argv: &[String]| actions.run_gh(argv).map_err(|error| error.to_string()),
+            &|| super::pass_budget::deadline_passed(args.pass_deadline),
+            observation,
+            queue,
+        )
+    });
+    stall_lines.extend(
+        suspects
+            .iter()
+            .flat_map(super::queue_culprit::Report::lines),
+    );
     (
         RepoReport {
             base_poison: base_poison_report,
@@ -1065,7 +1079,8 @@ pub(super) fn apply_repo_plan_with_review(
                 "config_error": policy.ejection_guards.dequeue_doomed_groups_error,
                 "lines": stall_lines,
                 "entries": stall_pass.entries,
-                "reads": "three per queue entry whose group head has no active run; two (check runs, statuses) per entry whose group head has one, none under off; two more (job, log) per reported-failure candidate",
+                "reads": "three per queue entry whose group head has no active run; two (check runs, statuses) per entry whose group head has one, none under off; two more (job, log) per reported-failure candidate; when two neighbours in a HEADGREEN queue failed one context, one per group and the jobs and logs to compare",
+                "possible_culprits": suspects,
             })),
             uncertain_mutations,
             api_calls: None,
