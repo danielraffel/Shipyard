@@ -96,9 +96,9 @@ mod tests {
         assert!(schedule.due(cwd, &waiting, now));
         for minutes in [1, 2, 4, 8, 16, 30, 30] {
             schedule.looked(cwd, waiting.clone(), now);
-            let wait = Duration::from_mins(minutes);
-            assert!(!schedule.due(cwd, &waiting, now + wait - Duration::from_millis(1)));
-            now += wait;
+            now += Duration::from_mins(minutes);
+            let earlier = now.checked_sub(Duration::from_millis(1)).expect("earlier");
+            assert!(!schedule.due(cwd, &waiting, earlier));
             assert!(schedule.due(cwd, &waiting, now), "{minutes}");
         }
     }

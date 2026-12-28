@@ -422,25 +422,10 @@ impl ExecutionSupervisor {
         let (mut jobs_by_cwd, mut foreground_jobs_by_cwd, collection_complete) =
             Self::collect_merged_ship_jobs(&mut queue, &request_store, deadline)?;
         if collection_complete {
-            self.daemon_looks
-                .retain(|cwd| jobs_by_cwd.contains_key(cwd));
-            self.foreground_looks
-                .retain(|cwd| foreground_jobs_by_cwd.contains_key(cwd));
+            self.forget_checkouts_except(&jobs_by_cwd, &foreground_jobs_by_cwd);
         }
         if jobs_by_cwd.is_empty() && foreground_jobs_by_cwd.is_empty() {
-            if collection_complete {
-                self.merge_observers.clear();
-                self.foreground_observers.clear();
-            }
             return Ok(());
-        }
-
-        if collection_complete {
-            let active_cwds = jobs_by_cwd.keys().cloned().collect::<BTreeSet<_>>();
-            self.merge_observers
-                .retain(|cwd, _| active_cwds.contains(cwd));
-            self.foreground_observers
-                .retain(|cwd, _| foreground_jobs_by_cwd.contains_key(cwd));
         }
         let now = Instant::now();
         jobs_by_cwd.retain(|cwd, jobs| self.daemon_looks.due(cwd, &looked_for(jobs), now));
@@ -527,23 +512,29 @@ impl ExecutionSupervisor {
                 self.daemon_looks.looked(&cwd, jobs, Instant::now());
             }
         }
-        let foreground_looks: Vec<_> = foreground_jobs_by_cwd
-            .iter()
-            .map(|(cwd, jobs)| (cwd.clone(), looked_for(jobs)))
-            .collect();
         let (foreground_pending, foreground_running) = self.observe_foreground_merged_ship_jobs(
             foreground_jobs_by_cwd,
             &request_store,
             deadline,
         );
-        if Instant::now() < deadline {
-            for (cwd, jobs) in foreground_looks {
-                self.foreground_looks.looked(&cwd, jobs, Instant::now());
-            }
-        }
         pending.extend(foreground_pending);
         running.extend(foreground_running);
         self.apply_merge_cancellations(pending, running)
+    }
+
+    /// Drop what was remembered about checkouts that have no job any more.
+    fn forget_checkouts_except(
+        &mut self,
+        daemon: &MergedShipJobsByCwd,
+        foreground: &ForegroundMergedShipJobsByCwd,
+    ) {
+        self.merge_observers
+            .retain(|cwd, _| daemon.contains_key(cwd));
+        self.foreground_observers
+            .retain(|cwd, _| foreground.contains_key(cwd));
+        self.daemon_looks.retain(|cwd| daemon.contains_key(cwd));
+        self.foreground_looks
+            .retain(|cwd| foreground.contains_key(cwd));
     }
 
     fn observe_foreground_merged_ship_jobs(
@@ -555,13 +546,23 @@ impl ExecutionSupervisor {
         Vec<AlreadyMergedCancellation>,
         Vec<AlreadyMergedCancellation>,
     ) {
-        self.observe_foreground_with(
+        let looks: Vec<_> = foreground_jobs_by_cwd
+            .iter()
+            .map(|(cwd, jobs)| (cwd.clone(), looked_for(jobs)))
+            .collect();
+        let observed = self.observe_foreground_with(
             foreground_jobs_by_cwd,
             request_store,
             deadline,
             |provenance, cwd| provenance.validate(cwd).is_ok(),
             None,
-        )
+        );
+        if Instant::now() < deadline {
+            for (cwd, jobs) in looks {
+                self.foreground_looks.looked(&cwd, jobs, Instant::now());
+            }
+        }
+        observed
     }
 
     /// Observe foreground cancel-requested ships with a per-cwd observer that
