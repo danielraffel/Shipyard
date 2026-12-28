@@ -26,7 +26,7 @@ use crate::identity::RuntimeMode;
 use crate::job::{
     CancellationCause, CancellationProof, DEFAULT_RUNNING_JOB_STALE_SECONDS, Job, JobStatus,
 };
-use crate::queue::{DrainLock, Queue, QueueDeferredRequeue, QueueError, QueuePendingCancellation};
+use crate::queue::{Queue, QueueDeferredRequeue, QueueError, QueuePendingCancellation};
 use crate::queue_request::{
     QueueOutcomeStore, QueueRequestError, QueueRequestStore, QueuedExecutionEnvelope,
     QueuedExecutionKind, QueuedExecutionOutcome, QueuedExecutionOwner, QueuedExecutionRequest,
@@ -48,7 +48,7 @@ pub(crate) const MERGED_OBSERVATION_TICK_BUDGET: StdDuration = StdDuration::from
 const RUNNING_OBSERVATION_RESERVE: StdDuration = StdDuration::from_secs(2);
 const MAX_WORKERS: usize = 1;
 /// A live foreground job reports every 15 seconds.
-const FOREGROUND_SILENT_HOURS: i64 = 1;
+const FOREGROUND_SILENT_HOURS: i64 = 24;
 const MAX_METADATA_CONTROLLERS: usize = 4;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1068,31 +1068,47 @@ impl ExecutionSupervisor {
     /// End foreground jobs whose process is gone. One of them would hold the only worker slot
     /// for ever, and every waiting job behind it.
     ///
-    /// The process of a foreground job keeps the drain lock while the job runs. So whoever has
-    /// the lock knows that no such process is left; the next foreground drain relies on the same.
+    /// Foreground callers can execute without the drain lock. Silence and an
+    /// uncontested process inventory must both precede an exact state-lock recheck.
     fn end_dead_foreground_jobs(
         &self,
         queue: &mut Queue,
-        lock: &DrainLock,
         request_store: &QueueRequestStore,
     ) -> Result<(), SupervisorError> {
+        self.end_dead_foreground_jobs_with_inventory(
+            queue,
+            request_store,
+            related_process_inventory,
+        )
+    }
+
+    fn end_dead_foreground_jobs_with_inventory(
+        &self,
+        queue: &mut Queue,
+        request_store: &QueueRequestStore,
+        mut inventory: impl FnMut(&str, &Path) -> io::Result<Vec<String>>,
+    ) -> Result<(), SupervisorError> {
         let (now, silent) = (Utc::now(), Duration::hours(FOREGROUND_SILENT_HOURS));
-        let dead: Vec<String> = queue
-            .get_running()?
-            .into_iter()
-            .filter(|job| job.is_stale_running(now, silent))
-            .filter(|job| {
-                matches!(request_store.load(&job.id), Ok(Some(envelope))
-                    if envelope.job_id == job.id && envelope.is_foreground_owned())
-            })
-            .map(|job| job.id)
-            .collect();
-        if dead.is_empty() {
-            return Ok(());
-        }
-        for job in queue.recover_selected_running_jobs_for_drain(lock, &dead)? {
-            persist_terminal_outcome(&job, &self.state_dir)
-                .map_err(|error| SupervisorError::Outcome(error.to_string()))?;
+        for job in queue.get_running()? {
+            if !job.is_stale_running(now, silent) {
+                continue;
+            }
+            let Ok(Some(envelope)) = request_store.load(&job.id) else {
+                continue;
+            };
+            if envelope.job_id != job.id || !envelope.is_foreground_owned() {
+                continue;
+            }
+            let Ok(related) = inventory(&job.id, &envelope.cwd) else {
+                continue;
+            };
+            if !related.is_empty() {
+                continue;
+            }
+            if let Some(ended) = queue.finalize_dead_foreground_job(&job, Utc::now(), silent)? {
+                persist_terminal_outcome(&ended, &self.state_dir)
+                    .map_err(|error| SupervisorError::Outcome(error.to_string()))?;
+            }
         }
         Ok(())
     }
@@ -1108,7 +1124,7 @@ impl ExecutionSupervisor {
             return Ok(());
         };
         let request_store = QueueRequestStore::new(&self.state_dir)?;
-        self.end_dead_foreground_jobs(&mut queue, &lock, &request_store)?;
+        self.end_dead_foreground_jobs(&mut queue, &request_store)?;
         let running = queue.get_running()?;
         let running_resources = running_resource_claims(&running, &request_store)?;
         let mut occupied = running_resources.claims;
@@ -3671,49 +3687,103 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn silent_foreground_ship(state: &Path, id: &str) -> Job {
+        let pending = queued_ship_job_on(state, id, "gone", id);
+        let store = QueueRequestStore::new(state).expect("store");
+        let mut envelope = store.load(id).expect("load").expect("request");
+        envelope.execution_owner = QueuedExecutionOwner::Foreground;
+        store.save(&envelope).expect("foreground");
+        let mut running = pending.start().expect("start");
+        running.started_at = Some(Utc::now() - Duration::hours(26));
+        Queue::new(state)
+            .expect("queue")
+            .update(&running)
+            .expect("running");
+        running
+    }
+
+    #[cfg(unix)]
     #[test]
-    fn a_foreground_job_holds_the_slot_until_its_process_is_gone() {
+    fn surviving_validation_child_keeps_silent_foreground_claim() {
+        struct OwnedChild(Child);
+        impl Drop for OwnedChild {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
         let temp = tempfile::tempdir().expect("tempdir");
+        let supervisor = waiting_ships(temp.path(), 0);
         let state = temp.path().join("state");
-        let mut supervisor = waiting_ships(temp.path(), 2);
-        let old = queued_ship_job_on(&state, "old", "gone", "old");
+        let running = silent_foreground_ship(&state, "orphan-child");
+        let mut child = OwnedChild(
+            Command::new("sleep")
+                .arg("30")
+                .current_dir(&state)
+                .spawn()
+                .expect("own child"),
+        );
         let store = QueueRequestStore::new(&state).expect("store");
-        let mut request = store.load("old").expect("load").expect("request");
-        request.execution_owner = QueuedExecutionOwner::Foreground;
-        store.save(&request).expect("save");
-        let silent_for = |minutes: i64, cancelled: bool| {
-            let mut running = old.start().expect("start");
-            running.started_at = Some(Utc::now() - Duration::minutes(minutes));
-            running.cancel_requested_at = cancelled.then(Utc::now);
-            let mut queue = Queue::new(&state).expect("queue");
-            queue.update(&running).expect("running");
-        };
-        let started = || {
-            ["ship0", "ship1"].iter().any(|id| {
-                let job = job_named(temp.path(), id);
-                job.status != JobStatus::Pending || job.scheduler_defer_until.is_some()
+        let mut queue = Queue::new(&state).expect("queue");
+        supervisor
+            .end_dead_foreground_jobs_with_inventory(&mut queue, &store, |_, cwd| {
+                assert_eq!(cwd, state);
+                assert!(child.0.try_wait()?.is_none());
+                Ok(vec!["own validation child".to_owned()])
             })
-        };
-        let mut round = || {
-            supervisor.observe_merged_ship_jobs().expect("look");
-            supervisor.admit_pending().expect("admit");
-            supervisor.observe_merged_ship_jobs().expect("look");
-            supervisor.admit_pending().expect("admit");
-        };
-        silent_for(50, false);
-        round();
-        assert!(!started(), "it may still be alive");
-        assert_eq!(job_named(temp.path(), "old").status, JobStatus::Running);
-        silent_for(60 * 24 * 40, true);
-        let live = Queue::new(&state).expect("queue").acquire_drain_lock();
-        round();
-        assert!(!started(), "a foreground process has the drain lock");
-        assert_eq!(job_named(temp.path(), "old").status, JobStatus::Running);
-        drop(live);
-        round();
-        assert_eq!(job_named(temp.path(), "old").status, JobStatus::Completed);
-        assert!(!job_named(temp.path(), "old").passed());
-        assert!(started());
+            .expect("hold while child lives");
+        assert_eq!(queue.get(&running.id).expect("read"), Some(running.clone()));
+        supervisor
+            .end_dead_foreground_jobs_with_inventory(&mut queue, &store, |_, _| {
+                Err(io::Error::other("inventory unreadable"))
+            })
+            .expect("hold on unreadable inventory");
+        assert_eq!(queue.get(&running.id).expect("read"), Some(running.clone()));
+        child.0.kill().expect("stop only our child");
+        child.0.wait().expect("reap own child");
+        supervisor
+            .end_dead_foreground_jobs_with_inventory(&mut queue, &store, |_, _| Ok(Vec::new()))
+            .expect("end after child exits");
+        assert_eq!(
+            queue.get(&running.id).expect("read").expect("job").status,
+            JobStatus::Completed
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn silent_foreground_cancel_with_passing_targets_ends_cancelled() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let supervisor = waiting_ships(temp.path(), 0);
+        let state = temp.path().join("state");
+        let running = silent_foreground_ship(&state, "cancel-passed");
+        let mut queue = Queue::new(&state).expect("queue");
+        let store = QueueRequestStore::new(&state).expect("store");
+        let mut recent = running.clone();
+        recent.started_at = Some(Utc::now() - Duration::hours(23));
+        queue.update(&recent).expect("recent running");
+        supervisor
+            .end_dead_foreground_jobs_with_inventory(&mut queue, &store, |_, _| Ok(Vec::new()))
+            .expect("24 hour threshold");
+        assert_eq!(queue.get(&running.id).expect("read"), Some(recent));
+        queue.update(&running).expect("old running");
+        let mut passed = TargetResult::new("local", "macos", TargetStatus::Pass, "local");
+        passed.completed_at = Some(Utc::now() - Duration::hours(25));
+        let requested = running
+            .with_result(passed)
+            .request_cancel_with_reason(Some("operator cancel".to_owned()))
+            .expect("cancel request");
+        queue.update(&requested).expect("requested");
+        supervisor
+            .end_dead_foreground_jobs_with_inventory(&mut queue, &store, |_, _| Ok(Vec::new()))
+            .expect("end");
+        let ended = queue.get(&running.id).expect("read").expect("job");
+        assert_eq!(ended.status, JobStatus::Cancelled);
+        assert!(!ended.passed());
+        assert_eq!(
+            ended.cancellation_reason.as_deref(),
+            Some("operator cancel")
+        );
     }
 
     #[cfg(unix)]

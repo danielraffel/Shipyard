@@ -16,6 +16,11 @@ is owned work and must not be abandoned because hosts are busy.
 If publication fails, repeat submit: it republishes the saved head before
 queuing the durable `publishing` ticket.
 
+The daemon ends a silent foreground run or ship only after 24 hours, an empty
+related process inventory, and a fresh match of the running job under the queue
+state lock. A requested cancel ends as cancelled; unknown validation ends with
+an uncertain failure, never a pass.
+
 ## Relay stall sentinels are host-qualified
 
 Register a relay sentinel with its fleet host and cmux socket when the agent is
