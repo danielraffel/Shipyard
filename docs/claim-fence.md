@@ -420,6 +420,9 @@ synced to disk, and only then comments on the pull request. A failed comment
 does not lose the commit. It refuses a commit that does not descend from
 `--base-head`, and keeps nothing when `HEAD` is that head.
 
+The bundle leaves out what the repair merged from the default branch, because
+GitHub has it. `resume` and `retry` fetch those commits from `origin`.
+
 | `--blocker` | Means | What happens next |
 |---|---|---|
 | `push-check` | every gate and the review receipt passed at this commit, and only a check before the push could not be read | `shipyard claim retry` pushes it, or a lane resumes it |

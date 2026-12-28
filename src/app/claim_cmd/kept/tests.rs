@@ -406,6 +406,73 @@ fn a_repair_lane_resumes_the_kept_commit() {
 }
 
 #[test]
+fn a_repair_that_merged_main_in_a_partial_clone_is_kept_and_restored() {
+    let world = World::new();
+    // Two versions of a file on main: the merge checks out the second, so the clone never gets the first.
+    let author = world.lane();
+    git(&author, &["checkout", "-q", "main"]);
+    std::fs::write(author.join("late"), "first").expect("write");
+    git(&author, &["add", "-A"]);
+    git(&author, &["commit", "-q", "-m", "first"]);
+    let first = git(&author, &["rev-parse", "HEAD:late"]);
+    std::fs::write(author.join("late"), "second").expect("write");
+    git(&author, &["commit", "-q", "-a", "-m", "second"]);
+    git(&author, &["push", "-q", "origin", "main"]);
+    let url = format!("file://{}", world.remote().display());
+    let clone = |name: &str| {
+        let args = ["clone", "-q", "--filter=blob:none", "-b", "fix", &url, name];
+        git(world.temp.path(), &args);
+        world.temp.path().join(name)
+    };
+    let lane = clone("partial");
+    commit(&lane, "repair");
+    git(&lane, &["merge", "-q", "--no-edit", "origin/main"]);
+    let missing = git(&lane, &["rev-list", "--objects", "--missing=print", "HEAD"]);
+    assert!(missing.contains(&format!("?{first}")), "{missing}");
+    // As in a pass: git may not fetch what is missing.
+    let away = world.temp.path().join("away.git");
+    std::fs::rename(world.remote(), &away).expect("rename");
+    let record = world.keep_from(&lane, Blocker::PushCheck, "gates");
+    std::fs::rename(&away, world.remote()).expect("rename back");
+    let bundle = std::fs::read(world.store().bundle(&record)).expect("bundle");
+    let header = String::from_utf8_lossy(&bundle);
+    assert!(header.contains(&git(&author, &["rev-parse", "main"])));
+    // The next lane may hold the pull request branch alone.
+    git(world.temp.path(), &["init", "-q", "single"]);
+    let single = world.temp.path().join("single");
+    git(&single, &["remote", "add", "origin", &url]);
+    git(&single, &["fetch", "-q", "origin", "refs/heads/fix"]);
+    git(&single, &["checkout", "-q", "--detach", "FETCH_HEAD"]);
+    resume_command(
+        PR,
+        Some(REPO.to_owned()),
+        &single,
+        &world.state(),
+        &mut Vec::new(),
+    )
+    .expect("resumed");
+    assert_eq!(git(&single, &["rev-parse", "HEAD"]), record.commit);
+    assert_eq!(world.retry_at(now()), Outcome::Pushed);
+    assert_eq!(world.live_head(), record.commit);
+}
+
+#[test]
+fn a_try_that_was_killed_does_not_refuse_the_next_one() {
+    let world = World::new();
+    let repair = commit(&world.lane(), "repair");
+    let name = REPO.replace('/', "~");
+    let left = world.store().root().join(name).join(PR.to_string());
+    std::fs::create_dir_all(&left).expect("dir");
+    std::fs::write(left.join(format!("{repair}.partial.lock")), "").expect("lock");
+    let record = world.keep(Blocker::PushCheck);
+    assert_eq!(world.store().bundle(&record).parent(), Some(left.as_path()));
+    let scratch =
+        |entry: &std::fs::DirEntry| entry.file_name().to_string_lossy().starts_with(SCRATCH);
+    let entries = std::fs::read_dir(world.store().root()).expect("store");
+    assert_eq!(entries.flatten().filter(scratch).count(), 0);
+}
+
+#[test]
 fn a_closed_pull_request_keeps_its_commit_until_it_merges_or_stays_closed() {
     let world = World::new();
     commit(&world.lane(), "fix");

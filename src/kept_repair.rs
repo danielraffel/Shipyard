@@ -46,6 +46,8 @@ const MAX_PUSHES: u32 = 4;
 const CLOSED_DAYS: i64 = 30;
 /// The most of `--gate` a comment quotes. The record has all of it.
 const QUOTED_GATE_CHARS: usize = 200;
+/// Names a scratch directory in the store, so that a later pass can remove it.
+pub(crate) const SCRATCH: &str = ".push-";
 const READ_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// What stopped the lane from pushing.
@@ -359,14 +361,19 @@ pub(crate) fn keep(
     if let Some(parent) = bundle.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     }
-    let partial = bundle.with_extension("partial");
+    // A directory of its own: a killed git leaves `<name>.lock`, which refused every later
+    // try. `claim retry` removes what is left under this prefix.
+    let scratch = tempfile::Builder::new()
+        .prefix(SCRATCH)
+        .tempdir_in(store.root())
+        .map_err(|error| format!("{}: {error}", store.root().display()))?;
+    let partial = scratch.path().join("repair.bundle");
     git.bundle(worktree, &record.base_head, &partial)?;
     let bytes =
         std::fs::read(&partial).map_err(|error| format!("{}: {error}", partial.display()))?;
     record.bundle_sha256 = sha256(&bytes);
     crate::durable_file::replace(&bundle, &bytes)
         .map_err(|error| format!("{}: {error}", bundle.display()))?;
-    let _ = std::fs::remove_file(&partial);
     store.save(&record)?;
     Ok(Some(record))
 }

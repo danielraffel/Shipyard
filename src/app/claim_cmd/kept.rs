@@ -12,7 +12,7 @@ use super::super::CliFailure;
 use super::{WRITE_TIMEOUT, fleet_gh, git_here, git_ok, repo_or_origin, run_tool};
 use crate::claim_fence::{FenceIo, Read, Write as Post};
 use crate::kept_repair::{
-    Blocker, Git, KeepRequest, OWNER, Outcome, Record, Store, finish, finish_current,
+    Blocker, Git, KeepRequest, OWNER, Outcome, Record, SCRATCH, Store, finish, finish_current,
     keep_and_announce, over, read_pull, retry, sha256,
 };
 
@@ -20,8 +20,6 @@ use crate::kept_repair::{
 const GIT_TIMEOUT: Duration = Duration::from_mins(10);
 /// How often `keep` tries a busy lock again, a second each time.
 const LOCK_TRIES: u32 = 60;
-/// Names the scratch repository of one push, so a later pass can remove it.
-const SCRATCH: &str = ".push-";
 /// Tracked hooks a push from a bare repository would not run.
 const PUSH_HOOKS: [&str; 2] = [".githooks/pre-push", ".husky/pre-push"];
 
@@ -46,12 +44,24 @@ fn git_until(command: &mut std::process::Command, what: &str) -> Result<String, 
 }
 
 impl Git for RealGit<'_> {
+    /// Without what the repair merged from the default branch: GitHub has it, and a
+    /// partial clone lacks some of it. Git then searched every pack for each missing
+    /// file, for minutes in a large repository, and failed.
     fn bundle(&self, worktree: &Path, base_head: &str, bundle: &Path) -> Result<(), String> {
+        let merged = ["origin/HEAD", "origin/main"].iter().find_map(|branch| {
+            git_ok(git_here(worktree).args([
+                "merge-base",
+                "HEAD",
+                &format!("refs/remotes/{branch}"),
+            ]))
+            .ok()
+        });
         git_until(
             git_here(worktree)
                 .args(["bundle", "create", "--quiet"])
                 .arg(bundle)
-                .args(["HEAD", &format!("^{base_head}")]),
+                .args(["HEAD", &format!("^{base_head}")])
+                .args(merged.map(|commit| format!("^{commit}"))),
             "git bundle create",
         )
         .map(drop)
@@ -111,6 +121,7 @@ impl Git for RealGit<'_> {
                 record.base_head
             ));
         }
+        fetch_prerequisites(dir, bundle)?;
         git(
             &[
                 "fetch",
@@ -162,6 +173,41 @@ impl Git for RealGit<'_> {
         )?;
         Ok(listed.split('\t').next().unwrap_or_default().to_owned())
     }
+}
+
+/// Fetch from `origin` the commits that the bundle builds on and `dir` lacks. No filter: a
+/// partial clone uses its own, and a full one must stay full.
+fn fetch_prerequisites(dir: &Path, bundle: &Path) -> Result<(), String> {
+    let bytes = std::fs::read(bundle).map_err(|error| format!("{}: {error}", bundle.display()))?;
+    // The header is text and ends at the first empty line; `-<commit> <subject>` is one of these.
+    for line in bytes.split(|byte| *byte == b'\n') {
+        if line.is_empty() {
+            break;
+        }
+        let Some(commit) = line.strip_prefix(b"-") else {
+            continue;
+        };
+        let commit = commit
+            .split(|byte| *byte == b' ')
+            .next()
+            .unwrap_or_default();
+        if !matches!(commit.len(), 40 | 64) || !commit.iter().all(u8::is_ascii_hexdigit) {
+            return Err(format!("{} has an unreadable header", bundle.display()));
+        }
+        let commit = String::from_utf8_lossy(commit);
+        let has = git_here(dir)
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .args(["cat-file", "-e", &format!("{commit}^{{commit}}")])
+            .output()
+            .is_ok_and(|output| output.status.success());
+        if !has {
+            git_until(
+                git_here(dir).args(["fetch", "--quiet", "--no-tags", "origin", &commit]),
+                "git fetch what the kept commit builds on",
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn check_bundle(record: &Record, bundle: &Path) -> Result<(), String> {
@@ -360,6 +406,7 @@ pub(super) fn resume_command<W: Write>(
     let bundle = store.bundle(&record);
     let refused = |error: String| failed(format!("claim resume: {error}"));
     check_bundle(&record, &bundle).map_err(refused)?;
+    fetch_prerequisites(cwd, &bundle).map_err(refused)?;
     git_until(
         git_here(cwd)
             .args(["fetch", "--quiet", "--no-tags"])
