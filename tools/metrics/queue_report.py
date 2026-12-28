@@ -224,16 +224,21 @@ def failures_of(g, workflow, proof_job):
 
 
 def result_of(g, failure):
-    """"red", "passed" or "open": how an entry's newest settled attempt ended at this failure's step."""
+    """"red", "passed" or "open": how an entry's newest settled attempt ended at this failure's step. An attempt that
+    settled without the job leaves it open, whatever an older attempt showed."""
     path, job, step = failure
     if path in g["unread"]:
         return "open"
     tries = [a for a in g["tries"].get(path, []) if settled(a["conclusion"])]
     if not job:
         return "open" if not tries else "passed" if tries[-1]["conclusion"] == "success" else "red"
-    rows = [j for a in g["tries"].get(path, []) for j in a["jobs"] if j["name"] == job and settled(j["conclusion"])]
+    rows, newest = [], None
+    for a in g["tries"].get(path, []):
+        here = [j for j in a["jobs"] if j["name"] == job and settled(j["conclusion"])]
+        if here or settled(a["conclusion"]):
+            rows, newest = here, a
     if not rows:  # a green workflow whose jobs were not read, or none of this job
-        return "passed" if tries and tries[-1]["conclusion"] == "success" and not tries[-1]["jobs"] else "open"
+        return "passed" if newest and newest["conclusion"] == "success" and not newest["jobs"] else "open"
     if rows[-1]["conclusion"] == "success":
         return "passed"
     if failed_step(rows[-1]) == step:
@@ -282,11 +287,13 @@ def queue_report(data, workflow, proof_job, ignore):
     def state(sha, failure):
         """The one rule for every entry, wherever it is in a chain."""
         g = entries[sha]
+        if not pull(sha):
+            return "open"
         seen = result_of(g, failure)
         if seen == "open" and failure[0] not in g["unread"] and any(a["conclusion"] == "cancelled" for a in g["tries"][failure[0]][-1:]):
             # GitHub cancels an entry whose fate is settled; another entry of the same revision can still show it
             seen = "red" if failure in red_of.get((g["pr"], pull(sha).get("head")), ()) else "open"
-        return "open" if seen == "red" and not (pull(sha) and failure[1]) else seen
+        return "open" if seen == "red" and not failure[1] else seen
 
     def first_with(sha, failure):
         """The lowest entry of the unbroken chain from `sha` down that failed in this way, or None when an entry on the way
@@ -354,7 +361,7 @@ def queue_report(data, workflow, proof_job, ignore):
     out = {"entries_built": len(window), "failed_entries": len(failures), "failures": failures,
            "failed_entries_unknown": sum(f["kind"] == "unknown" or bool(f["unresolved"]) for f in failures),
            "failed_entries_passed_on_rerun": sum(f["kind"] == "passed_on_rerun" for f in failures),
-           "entries_unread": sum(bool(g["unread"]) and not g["failures"] for g in window.values()),
+           "entries_unread": sum(bool(g["unread"]) for g in window.values()),
            "admitted_with_red_check": red_heads, "admissions": len(admitted),
            "admissions_unread": sum(v is None for v in admitted.values()),
            "entries_without_admission": sum(not pull(sha).get("admitted") for sha in window)}

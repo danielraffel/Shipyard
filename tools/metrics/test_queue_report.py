@@ -203,6 +203,20 @@ class Queue(unittest.TestCase):
         f = w.report()["queue"]["failures"][-1]
         self.assertEqual((f["kind"], f["behind"], f["unresolved"]), ("behind", [4], ["proof / Test"]))
 
+    def test_a_rerun_that_settled_without_the_job_leaves_its_failure_unresolved(self):
+        failed = lambda w: ("failure", [w.job(conclusion="failure", step="Test")])
+        lint = lambda w, conclusion: w.job("lint", conclusion, start=30, step="Lint" if conclusion == "failure" else "")
+        for last, jobs, kinds in (("failure", lambda w: [lint(w, "failure")], ["culprit", "unknown"]),
+                                  ("failure", lambda w: [], ["unknown", "unknown"]),
+                                  ("success", lambda w: [lint(w, "success")], ["unknown", "unknown"]),
+                                  ("cancelled", lambda w: [], ["culprit", "behind"])):  # settled nothing
+            w = World()
+            w.group(1, 11, 10, last, tries=[failed(w), jobs(w)])
+            w.group(2, 12, 11, "failure", step="Test")
+            q = w.report()["queue"]
+            self.assertEqual([f["kind"] for f in q["failures"]], kinds, last)
+            self.assertEqual("proof / Test" in q["failures"][0]["unresolved"], last != "cancelled")
+
     def test_an_unresolved_failure_shows_beside_a_known_one(self):
         w = self.broken_chain()
         w.side(2, 12, 11, "failure", step="Lint")
@@ -235,7 +249,7 @@ class Queue(unittest.TestCase):
         w.d["attempts"][w.group(1, 11, 10, "failure")] = None
         w.d["attempts"][w.group(2, 12, 10)] = None  # it passed, but perhaps not at once
         q = w.report()["queue"]
-        self.assertEqual((q["failed_entries"], q["failed_entries_unknown"], q["culprits"], q["entries_unread"]), (1, 1, [], 1))
+        self.assertEqual((q["failed_entries"], q["failed_entries_unknown"], q["culprits"], q["entries_unread"]), (1, 1, [], 2))
 
     def test_a_workflow_that_failed_without_a_job_names_no_culprit(self):
         w = World()
@@ -253,6 +267,11 @@ class Queue(unittest.TestCase):
         w = self.broken_chain()
         w.d["pulls"][sha(13)] = None  # the last entry's
         self.assertEqual([f["kind"] for f in w.report()["queue"]["failures"]], ["culprit", "behind", "unknown"])
+        w = World()
+        w.group(1, 11, 10)
+        w.d["pulls"][sha(11)] = None  # it passed, but its place in the chain is not known
+        w.group(2, 12, 11, "failure", step="Test")
+        self.assertEqual([f["kind"] for f in w.report()["queue"]["failures"]], ["unknown"])
         w = World()
         w.group(1, 11, 10, landed=True)
         w.group(2, 12, 11, landed=True)
