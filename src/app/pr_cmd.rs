@@ -759,6 +759,20 @@ fn resolve_pr_gates(repo_root: &Path, config: &LoadedConfig) -> Result<PrGates, 
     })
 }
 
+/// The commit the versioning gates diff the branch against: where it left
+/// `origin/<base>`. The gates diff two-dot, so against a base that has moved on
+/// they report the base's own commits, such as a version assigned at land, as
+/// edits of this branch. Without a merge base the gate gets the ref and reports
+/// what is wrong with it.
+fn gate_base(repo_root: &Path, base: &str) -> String {
+    let base = format!("origin/{base}");
+    git_output(repo_root, &["merge-base", &base, "HEAD"])
+        .ok()
+        .map(|sha| sha.trim().to_owned())
+        .filter(|sha| !sha.is_empty())
+        .unwrap_or(base)
+}
+
 fn run_skill_sync<W: Write>(
     stdout: &mut W,
     python: &Path,
@@ -770,7 +784,7 @@ fn run_skill_sync<W: Write>(
         .map_err(|error| CliFailure::new(1, error.to_string()))?;
     let skill_output = Command::new(python)
         .arg(&gates.skill_sync)
-        .args(["--base", &format!("origin/{base}")])
+        .args(["--base", &gate_base(repo_root, base)])
         .arg("--config")
         .arg(&gates.versioning_config)
         .arg("--mode=report")
@@ -801,7 +815,7 @@ fn run_version_bump<W: Write>(
         .map_err(|error| CliFailure::new(1, error.to_string()))?;
     let version_output = Command::new(python)
         .arg(&gates.version_bump)
-        .args(["--base", &format!("origin/{}", args.base)])
+        .args(["--base", &gate_base(repo_root, &args.base)])
         .arg("--config")
         .arg(&gates.versioning_config)
         .arg("--mode=report")
@@ -2641,6 +2655,54 @@ exit 0
         let command_line = fs::read_to_string(log).expect("python log");
         assert!(command_line.contains("skill_sync_check.py --base origin/develop/next"));
         assert!(command_line.contains("--mode=report"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn both_gates_diff_from_where_the_branch_left_a_base_that_moved_on() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path();
+        git(root, &["init", "-b", "work"]);
+        for (key, value) in [
+            ("user.name", "test"),
+            ("user.email", "test@example.com"),
+            ("commit.gpgsign", "false"),
+        ] {
+            git(root, &["config", key, value]);
+        }
+        let commit = |message| git(root, &["commit", "--allow-empty", "-m", message]);
+        commit("left here");
+        let left = git_output(root, &["rev-parse", "HEAD"]).expect("fork point");
+        commit("a version assigned at land");
+        git(root, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        git(root, &["reset", "--hard", &left]);
+        commit("the change");
+
+        let log = root.join("gates.log");
+        let script = root.join("gate.py");
+        fs::write(
+            &script,
+            format!("printf '%s\\n' \"$2\" >> '{}'\n", log.display()),
+        )
+        .expect("write gate");
+        let gates = PrGates {
+            skill_sync: script.clone(),
+            version_bump: script,
+            versioning_config: root.join("versioning.json"),
+        };
+        let mut args = pr_args();
+        for base in ["main", "absent"] {
+            args.base = base.to_owned();
+            let (shell, out) = (Path::new("/bin/sh"), &mut Vec::new());
+            run_skill_sync(out, shell, &gates, root, base).expect("skill sync");
+            run_version_bump(out, shell, &gates, root, &args).expect("version bump");
+        }
+
+        let bases = fs::read_to_string(log).expect("gate log");
+        assert_eq!(
+            bases.lines().collect::<Vec<_>>(),
+            [&left, &left, "origin/absent", "origin/absent"]
+        );
     }
 
     #[cfg(unix)]
