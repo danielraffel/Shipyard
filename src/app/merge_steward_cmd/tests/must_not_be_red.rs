@@ -584,3 +584,86 @@ fn unfinished_observations_include_older_workflow_runs() {
     assert!(failure.is_some());
     assert!(!cleared);
 }
+
+/// Checks that cannot be read on the final read rule nothing out, whatever the
+/// pass saw before.
+#[cfg(unix)]
+#[test]
+fn a_head_whose_checks_cannot_be_read_is_not_enqueued() {
+    let green = [web(9, "completed", "success")];
+    for readable in [true, false] {
+        let temp = tempfile::tempdir().expect("temp");
+        let log = temp.path().join("calls");
+        let mut body = fake(&temp, &green, &green);
+        if !readable {
+            let (before, answer) = body.split_once("  \"pr view \"*)\n").expect("pr view");
+            let (_, after) = answer.split_once(";;\n").expect("answer");
+            body = format!("{before}  \"pr view \"*) echo 'HTTP 502' >&2; exit 1 ;;\n{after}");
+        }
+        let actions = fake_gh(&temp, &body);
+        let pr = pr_with(&green);
+        let observation = observation_for(pr.clone(), true);
+        let control = mutation_control(&temp, "studio", "studio");
+        let ledger_path = temp.path().join("ledger.json");
+        let mut context = mutation_apply_context(&actions, &observation, &ledger_path, &control);
+        context.ejection_guards = guards(NAMED);
+        let mut policy = queue_policy();
+        policy.ejection_guards = guards(NAMED);
+        let (mutation, error) = mutate_pr(
+            &context,
+            &pr,
+            &policy,
+            &StewardDecision::ArmMergeQueue,
+            &mut StewardLedger::default(),
+        );
+        let calls = fs::read_to_string(log).expect("calls");
+        assert_eq!(calls.contains("enqueuePullRequest"), readable, "{calls}");
+        assert_eq!(mutation.as_deref(), readable.then_some("enqueued"));
+        assert_eq!(
+            error.is_some_and(|error| error.contains("read failed") && error.contains("HTTP 502")),
+            !readable
+        );
+    }
+}
+
+/// The pass report carries the setting the pass read, so an operator can see
+/// that a base's list is live before any head is held on it.
+#[cfg(unix)]
+#[test]
+fn the_pass_report_shows_the_setting_it_read_from_the_base() {
+    let report = |config: &str| {
+        let temp = tempfile::tempdir().expect("temp");
+        let served = temp.path().join("config.toml");
+        fs::write(&served, config).expect("config");
+        let actions = fake_gh(
+            &temp,
+            &format!(
+                "# CONFIG_ERROR: this fixture serves its own policy file\ncase \"$*\" in\n *\"contents/.shipyard/config.toml\"*) cat '{}' ;;\n *) echo 'not served' >&2; exit 1 ;;\nesac\n",
+                served.display()
+            ),
+        );
+        let mut observation = observation_for(ready_pr(), true);
+        observation.prs.clear();
+        let mut args = super::api_budget::apply_args();
+        args.apply = false;
+        let (report, ..) = apply_repo_plan(
+            &actions,
+            &args,
+            &observation,
+            &temp.path().join("ledger.json"),
+            &mut StewardLedger::default(),
+            0,
+            None,
+            None,
+        );
+        serde_json::to_value(&report).expect("report")
+    };
+    let read = report(&format!("{NAMED}must_not_be_red_wait_minutes = 20\n"));
+    assert_eq!(
+        read["must_not_be_red"],
+        serde_json::json!({"checks": ["web view", "ios"], "wait_minutes": 20})
+    );
+    let unreadable = report("[auto_merge]\nmust_not_be_red = \"web view\"\n");
+    assert_eq!(unreadable["must_not_be_red"]["checks_unreadable"], true);
+    assert!(report("").get("must_not_be_red").is_none());
+}

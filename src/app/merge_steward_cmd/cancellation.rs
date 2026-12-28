@@ -1080,6 +1080,8 @@ pub(super) fn apply_repo_plan_with_review(
             flake_requeue: Some(flake_requeue_status),
             invariants: Vec::new(),
             solo_entry: solo_line,
+            must_not_be_red: Some(policy.ejection_guards.must_not_be_red.clone())
+                .filter(|setting| !setting.checks.is_empty() || setting.error.is_some()),
             recovery_store,
             repo: observation.repo.clone(),
             base: args.base.clone(),
