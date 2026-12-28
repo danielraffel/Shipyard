@@ -464,7 +464,7 @@ fn a_hold_at_the_exact_head_is_the_repair_lanes_move_with_the_record_linked() {
 #[cfg(unix)]
 #[test]
 fn open_pr_advice_warns_about_a_current_counted_hold() {
-    let (lines, calls) = run_open_pr_advice("main");
+    let (lines, calls) = run_open_pr_advice("main", 1);
     assert!(calls.contains("pr view 42"), "{calls}");
     assert!(
         lines.iter().any(|line| {
@@ -478,12 +478,24 @@ fn open_pr_advice_warns_about_a_current_counted_hold() {
 #[cfg(unix)]
 #[test]
 fn open_pr_advice_skips_hold_snapshots_for_non_default_bases() {
-    let (lines, calls) = run_open_pr_advice("release");
+    let (lines, calls) = run_open_pr_advice("release", 1);
     assert!(!calls.contains("pr view 42"), "{lines:?}\n{calls}");
 }
 
+/// #43 carries only the owner marker, and changes `src/app` like this branch.
 #[cfg(unix)]
-fn run_open_pr_advice(base: &str) -> (Vec<String>, String) {
+#[test]
+fn open_pr_advice_names_a_sibling_that_fits_and_counts_it() {
+    let named = |lines: &[String]| lines.iter().any(|line| line.contains("--fold sibling"));
+    let (lines, calls) = run_open_pr_advice("release", 990);
+    assert!(named(&lines), "{lines:?}\n{calls}");
+    assert!(calls.contains("name=repo -F number=43"), "{calls}");
+    let (lines, _) = run_open_pr_advice("release", 991);
+    assert!(!named(&lines), "1001 lines do not fit: {lines:?}");
+}
+
+#[cfg(unix)]
+fn run_open_pr_advice(base: &str, counted_lines: usize) -> (Vec<String>, String) {
     let temp = tempfile::tempdir().expect("temp");
     let git = |args: &[&str]| {
         let output = std::process::Command::new("git")
@@ -513,18 +525,35 @@ fn run_open_pr_advice(base: &str) -> (Vec<String>, String) {
         "Initial",
     ]);
     git(&["update-ref", &format!("refs/remotes/origin/{base}"), "HEAD"]);
+    fs::create_dir_all(temp.path().join("src/app")).expect("src");
+    fs::write(temp.path().join("src/app/a.rs"), "// a\n").expect("file");
+    git(&["add", "src"]);
+    git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-m",
+        "Change src/app",
+    ]);
     let log = temp.path().join("calls");
     let hold = format!(
         r#"{{"id":6544000001,"login":"shipyard-review[bot]","type":"Bot","at":"2026-11-01T11:00:00Z","body":"verdict: HOLD head:{HEAD}","performed_via_github_app_id":99}}"#
     );
+    let now = chrono::Utc::now().to_rfc3339();
     let list = r#"
-  *"pulls?state=open"*) printf '%s' '[[{"number":42,"head":{"ref":"held-branch"},"base":{"repo":{"default_branch":"main"}},"created_at":"2026-11-01T10:00:00Z","body":"<!-- whence {\"prov\":{\"session\":\"advice-session\"}} -->"}]]' ;;
-"#;
+  *"number=43"*) printf '%s' '{"data":{"repository":{"pullRequest":{"state":"OPEN","isInMergeQueue":false,"reviewDecision":null,"comments":{"totalCount":0,"nodes":[]},"files":{"totalCount":1,"nodes":[{"path":"src/app/b.rs","additions":10,"deletions":0}]}}}}}' ;;
+  *"pulls?state=open"*) printf '%s' '[[{"number":43,"head":{"ref":"sibling"},"draft":false,"auto_merge":null,"labels":[],"created_at":"NOW","body":"<!-- shipyard-owner: host=m5 client=other sid=advice-session at=NOW -->"},{"number":42,"head":{"ref":"held-branch"},"base":{"repo":{"default_branch":"main"}},"created_at":"2026-11-01T10:00:00Z","body":"<!-- whence {\"prov\":{\"session\":\"advice-session\"}} -->"}]]' ;;
+"#
+    .replace("NOW", &now);
     let body = script(
         &log,
         &pr_row("OPEN", "main", "CLEAN", 3, &green_rollup()),
         &hold,
-        list,
+        &list,
     );
     let actions = fake_gh(&temp, &body);
     let config = crate::config::LoadedConfig {
@@ -547,6 +576,7 @@ fn run_open_pr_advice(base: &str) -> (Vec<String>, String) {
             temp.path(),
             &config,
             base,
+            counted_lines,
             &paths,
             "advice-session",
             &mut |line| lines.push(line.to_owned()),

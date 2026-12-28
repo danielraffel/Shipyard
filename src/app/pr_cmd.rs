@@ -474,6 +474,7 @@ pub(super) fn pr_command<W: Write>(
         let folded = fold::fold_branches(cwd, &args.base, &args.fold)
             .map_err(|error| CliFailure::new(2, format!("--fold: {error}")))?;
         for branch in folded {
+            record_followed_advice(cwd, runtime_paths, &branch.branch);
             writeln!(
                 messages,
                 "▸ Folded {}: {} commit(s) picked, {} already here, {} version bump(s) left behind",
@@ -488,7 +489,7 @@ pub(super) fn pr_command<W: Write>(
         .map_err(|error| CliFailure::new(1, error.to_string()))?;
     }
 
-    enforce_size_after_fold(
+    let counted_lines = enforce_size_after_fold(
         config,
         cwd,
         &args.base,
@@ -542,7 +543,14 @@ pub(super) fn pr_command<W: Write>(
         .map_or_else(|| PathBuf::from("python3"), Path::to_path_buf);
 
     warn_missing_release_bot_token(&mut messages, cwd, config);
-    print_open_pr_advice(&mut messages, cwd, config, &args.base, runtime_paths);
+    print_open_pr_advice(
+        &mut messages,
+        cwd,
+        config,
+        &args.base,
+        counted_lines,
+        runtime_paths,
+    );
     if let Some(gates) = &gates {
         run_skill_sync(&mut messages, &python, gates, &repo_root, &args.base)?;
         // Version numbers are assigned by the single writer after the merge.
@@ -1054,6 +1062,7 @@ fn print_open_pr_advice<W: Write>(
     cwd: &Path,
     config: &LoadedConfig,
     base: &str,
+    counted_lines: usize,
     paths: &RuntimePaths,
 ) {
     let Some(session) = pr_fold::current_session(|name| std::env::var(name).ok()) else {
@@ -1063,16 +1072,37 @@ fn print_open_pr_advice<W: Write>(
         let _ = writeln!(messages, "{line}");
     };
     let actions = crate::cloud::GitHubActions::from_loaded_config(cwd, config);
-    if let Err(error) = open_pr_advice(actions, cwd, config, base, paths, &session, &mut warn) {
+    if let Err(error) = open_pr_advice(
+        actions,
+        cwd,
+        config,
+        base,
+        counted_lines,
+        paths,
+        &session,
+        &mut warn,
+    ) {
         warn(&format!("▸ Open PR check skipped: {error}"));
     }
 }
 
+/// Record that this branch took in `fold`, when an earlier run advised it.
+/// The count is a measurement, so a failure to write it stops nothing.
+fn record_followed_advice(cwd: &Path, paths: &RuntimePaths, fold: &str) {
+    if let Some(repo) = detect_repo_from_remote(cwd, None)
+        && let Ok(branch) = git_output(cwd, &["rev-parse", "--abbrev-ref", "HEAD"])
+    {
+        let _ = pr_fold::Ledger::at(&paths.state_dir).followed(&repo, &branch, fold);
+    }
+}
+
+#[allow(clippy::too_many_arguments)] // The branch, its size and the places to read and write.
 pub(super) fn open_pr_advice(
     actions: crate::cloud::GitHubActions,
     cwd: &Path,
     config: &LoadedConfig,
     base: &str,
+    counted_lines: usize,
     paths: &RuntimePaths,
     session: &str,
     warn: &mut impl FnMut(&str),
@@ -1081,12 +1111,6 @@ pub(super) fn open_pr_advice(
     let branch = git_output(cwd, &["rev-parse", "--abbrev-ref", "HEAD"])?;
     let deadline = std::time::Instant::now() + PR_ADVICE_TIME_LIMIT;
     let actions = actions.with_absolute_deadline(deadline);
-    let read = |path: String| -> Result<Value, String> {
-        let raw = actions
-            .run_gh(&["api".to_owned(), path])
-            .map_err(|error| error.to_string())?;
-        serde_json::from_str(&raw).map_err(|error| error.to_string())
-    };
     let raw = actions
         .run_gh(&[
             "api".to_owned(),
@@ -1129,7 +1153,53 @@ pub(super) fn open_pr_advice(
     } else if default_base.is_none() && !overdue.is_empty() {
         warn("▸ Repair deadline scan incomplete. The repository default branch is unavailable.");
     }
-    let noise: Vec<String> = config
+    let noise = fold_noise(config);
+    let diff = git_output(
+        cwd,
+        &["diff", "--name-only", &format!("origin/{base}...HEAD")],
+    )?;
+    let here = pr_fold::Here {
+        branch,
+        families: pr_fold::families(diff.lines(), &noise),
+        files: diff.lines().count(),
+        lines: counted_lines,
+    };
+    if here.families.is_empty() {
+        return Ok(());
+    }
+    let now = chrono::Utc::now();
+    let candidates: Vec<_> = pages
+        .iter()
+        .flat_map(|page| pr_fold::siblings(page, &repo, session, &here.branch, now))
+        .collect();
+    if candidates.is_empty() {
+        return Ok(());
+    }
+    let policy = crate::pr::PrSizePolicy::from_base_ref(config, cwd, base)
+        .map_err(|error| error.to_string())?;
+    let read = |number: u64| -> Result<Value, String> {
+        let raw = actions
+            .run_gh(&sibling_query(&repo, number))
+            .map_err(|error| error.to_string())?;
+        serde_json::from_str(&raw).map_err(|error| error.to_string())
+    };
+    let ledger = pr_fold::Ledger::at(&paths.state_dir);
+    print_fold_advice(
+        &here,
+        &candidates,
+        &repo,
+        &noise,
+        &policy,
+        &ledger,
+        &read,
+        warn,
+    );
+    Ok(())
+}
+
+/// Paths that say nothing about which changes belong together.
+fn fold_noise(config: &LoadedConfig) -> Vec<String> {
+    config
         .get(pr_fold::NOISE_CONFIG_KEY)
         .and_then(toml::Value::as_array)
         .map_or_else(
@@ -1146,49 +1216,58 @@ pub(super) fn open_pr_advice(
                     .map(str::to_owned)
                     .collect()
             },
-        );
-    let diff = git_output(
-        cwd,
-        &["diff", "--name-only", &format!("origin/{base}...HEAD")],
-    )?;
-    let here = pr_fold::families(diff.lines(), &noise);
-    if here.is_empty() {
-        return Ok(());
-    }
-    let candidates = pr_fold::session_candidates(&open, session, &branch, chrono::Utc::now());
-    print_fold_advice(&here, &candidates, &repo, &noise, &read, warn);
-    Ok(())
+        )
 }
 
+fn sibling_query(repo: &str, number: u64) -> Vec<String> {
+    let (owner, name) = repo.split_once('/').unwrap_or((repo, ""));
+    [
+        "api",
+        "graphql",
+        "-f",
+        &format!("query={}", pr_fold::SIBLING_QUERY),
+        "-f",
+        &format!("owner={owner}"),
+        "-f",
+        &format!("name={name}"),
+        "-F",
+        &format!("number={number}"),
+    ]
+    .map(str::to_owned)
+    .to_vec()
+}
+
+#[allow(clippy::too_many_arguments)] // The two sides, the policy, the ledger and the reader.
 fn print_fold_advice(
-    here: &std::collections::BTreeSet<String>,
-    candidates: &[&pr_fold::OpenPr],
+    here: &pr_fold::Here,
+    candidates: &[pr_fold::OpenPr],
     repo: &str,
     noise: &[String],
-    read: &impl Fn(String) -> Result<Value, String>,
+    policy: &crate::pr::PrSizePolicy,
+    ledger: &pr_fold::Ledger,
+    read: &impl Fn(u64) -> Result<Value, String>,
     warn: &mut impl FnMut(&str),
 ) {
-    let mut with_families = Vec::new();
+    let counted = |path: &str| !crate::pr::excluded_by_name(path, policy);
+    let mut siblings = Vec::new();
+    let mut unread = candidates.len().saturating_sub(PR_ADVICE_PR_LIMIT);
     for pr in candidates.iter().take(PR_ADVICE_PR_LIMIT) {
-        let Ok(files) = read(format!(
-            "repos/{repo}/pulls/{}/files?per_page=100",
-            pr.number
-        )) else {
-            break;
-        };
-        let names: Vec<&str> = files
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|file| file.get("filename").and_then(Value::as_str))
-            .collect();
-        with_families.push((*pr, pr_fold::families(names, noise)));
+        match read(pr.number) {
+            Ok(answer) => siblings.extend(pr_fold::Sibling::read(pr, &answer, noise, &counted)),
+            Err(_) => unread += 1,
+        }
     }
-    for line in pr_fold::render(&pr_fold::suggestions(here, &with_families)) {
-        warn(&line);
+    let limit = policy.refuse_threshold;
+    if let Some(sibling) = pr_fold::best(here, &siblings, limit, crate::pr::REVIEW_FILE_LIMIT) {
+        warn(&pr_fold::advice(here, sibling, limit, ledger.tally(repo)));
+        if let Err(error) = ledger.given(repo, &here.branch, &sibling.branch) {
+            warn(&format!("▸ Fold advice not counted: {error}"));
+        }
     }
-    if with_families.len() < candidates.len() {
-        warn("▸ Fold scan incomplete. The other matching PRs were not checked.");
+    if unread > 0 {
+        warn(&format!(
+            "▸ Fold scan incomplete. {unread} other matching PR(s) were not checked."
+        ));
     }
 }
 
@@ -1566,7 +1645,7 @@ mod tests {
     }
 
     #[test]
-    fn fold_advice_reports_when_the_pr_read_limit_is_reached() {
+    fn fold_advice_reads_eight_siblings_and_counts_what_it_says() {
         let open: Vec<_> = (1..=20)
             .map(|number| pr_fold::OpenPr {
                 number,
@@ -1575,26 +1654,75 @@ mod tests {
                 session: Some("session".to_owned()),
             })
             .collect();
-        let reads = std::cell::Cell::new(0);
-        let read = |_| {
-            reads.set(reads.get() + 1);
-            Ok(serde_json::json!([]))
+        let read = |number: u64| {
+            if number == 3 {
+                return Err("timeout".to_owned());
+            }
+            Ok(serde_json::json!({"data": {"repository": {"pullRequest": {
+                "state": "OPEN", "isInMergeQueue": number == 8, "reviewDecision": null,
+                "comments": {"totalCount": 0, "nodes": []},
+                "files": {"totalCount": 1, "nodes": [{"path": "src/app/a.rs", "additions": 9, "deletions": 1}]},
+            }}}}))
         };
+        let here = pr_fold::Here {
+            branch: "here".to_owned(),
+            families: pr_fold::families(["src/app/mod.rs"], &[]),
+            files: 1,
+            lines: 5,
+        };
+        let state = tempfile::tempdir().unwrap();
+        let ledger = pr_fold::Ledger::at(state.path());
         let mut lines = Vec::new();
-        let here = pr_fold::families(["src/app/mod.rs"], &[]);
         print_fold_advice(
             &here,
-            &open.iter().collect::<Vec<_>>(),
+            &open,
             "owner/repo",
             &[],
+            &crate::pr::PrSizePolicy::default(),
+            &ledger,
             &read,
             &mut |line| lines.push(line.to_owned()),
         );
-        assert_eq!(reads.get(), 8);
-        assert!(
-            lines.last().unwrap().contains("Fold scan incomplete"),
-            "{lines:?}"
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].contains("#7 (branch-7)"), "{lines:?}");
+        assert!(lines[0].contains("15 counted lines"), "{lines:?}");
+        assert!(lines[1].contains("incomplete. 13 other"), "{lines:?}");
+        assert_eq!(ledger.tally("owner/repo"), (1, 0));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn folding_an_advised_branch_counts_as_followed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        git(dir.path(), &["init", "--quiet", "-b", "here"]);
+        let url = "https://github.com/owner/repo.git";
+        git(dir.path(), &["remote", "add", "origin", url]);
+        for (key, value) in [("user.email", "t@example.test"), ("user.name", "t")] {
+            git(dir.path(), &["config", key, value]);
+        }
+        let commit = [
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "a",
+        ];
+        git(dir.path(), &commit);
+        let paths = RuntimePaths::for_platform(
+            crate::platform::Platform::current(),
+            dir.path(),
+            RuntimeMode::Shipyard,
         );
+        fs::create_dir_all(&paths.state_dir).expect("state");
+        let ledger = pr_fold::Ledger::at(&paths.state_dir);
+        ledger
+            .given("owner/repo", "here", "sibling")
+            .expect("write");
+        record_followed_advice(dir.path(), &paths, "another");
+        assert_eq!(ledger.tally("owner/repo"), (1, 0));
+        record_followed_advice(dir.path(), &paths, "sibling");
+        assert_eq!(ledger.tally("owner/repo"), (1, 1));
     }
 
     #[test]
