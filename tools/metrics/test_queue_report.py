@@ -181,6 +181,8 @@ class Queue(unittest.TestCase):
         w.d["attempts"][w.group(2, 12, 11)] = None
         w.group(3, 13, 12, "failure", step="Test")
         self.assertEqual(w.report()["queue"]["failures"][-1]["kind"], "unknown")
+        w.group(2, 12, 11)  # a second run of the same workflow was read
+        self.assertEqual(w.report()["queue"]["failures"][-1]["kind"], "unknown")
 
     def test_a_green_workflow_without_the_job_shows_no_pass(self):
         w = World()
@@ -209,6 +211,7 @@ class Queue(unittest.TestCase):
         for last, jobs, kinds in (("failure", lambda w: [lint(w, "failure")], ["culprit", "unknown"]),
                                   ("failure", lambda w: [], ["unknown", "unknown"]),
                                   ("success", lambda w: [lint(w, "success")], ["unknown", "unknown"]),
+                                  ("success", lambda w: [], ["unknown", "unknown"]),  # read, and empty
                                   ("cancelled", lambda w: [], ["culprit", "behind"])):  # settled nothing
             w = World()
             w.group(1, 11, 10, last, tries=[failed(w), jobs(w)])
@@ -216,6 +219,25 @@ class Queue(unittest.TestCase):
             q = w.report()["queue"]
             self.assertEqual([f["kind"] for f in q["failures"]], kinds, last)
             self.assertEqual("proof / Test" in q["failures"][0]["unresolved"], last != "cancelled")
+
+    def test_a_cancellation_does_not_hide_what_settled_before_it(self):
+        lint = lambda w, start: w.job("lint", "failure", start=start, step="Lint")
+        package = lambda w: w.job(conclusion="failure", start=30, step="Package")
+        for before, last, kind in (((), [], "behind"), ((("failure", [1]),), [], "unknown"), ((), [2], "unknown")):
+            w = self.broken_chain()
+            jobs = lambda ids: [{1: lint, 2: lambda w, s: package(w)}[i](w, 30) for i in ids]
+            w.group(1, 21, 10, "cancelled", start=30, tries=[*((c, jobs(ids)) for c, ids in before), jobs(last)])
+            w.group(2, 22, 21, "failure", step="Test", start=30)
+            self.assertEqual(w.report()["queue"]["failures"][-1]["kind"], kind, (before, last))
+
+    def test_a_job_that_a_green_workflow_tolerates_is_no_culprit(self):
+        w = World()
+        w.side(1, 11, 10, tries=[[w.job("lint", "failure", step="Lint")]])
+        w.group(1, 11, 10)
+        w.side(2, 12, 11, "failure", step="Lint")
+        w.group(2, 12, 11)
+        q = w.report()["queue"]
+        self.assertEqual(([(f["pr"], f["kind"]) for f in q["failures"]], q["culprits"]), ([(2, "unknown")], []))
 
     def test_an_unresolved_failure_shows_beside_a_known_one(self):
         w = self.broken_chain()
@@ -272,6 +294,15 @@ class Queue(unittest.TestCase):
         w.d["pulls"][sha(11)] = None  # it passed, but its place in the chain is not known
         w.group(2, 12, 11, "failure", step="Test")
         self.assertEqual([f["kind"] for f in w.report()["queue"]["failures"]], ["unknown"])
+        for kind, group in (("landed", dict(landed=True, step="Test")), ("passed_on_rerun", dict(tries=[
+                ("failure", [w.job(conclusion="failure", step="Test")]), [w.job(start=30)]]))):
+            w = World()
+            w.group(1, 11, 10, "failure" if kind == "landed" else "success", **group)
+            q = w.report()["queue"]
+            self.assertEqual((q["failures"][0]["kind"], q["failed_entries_unknown"]), (kind, 0))
+            w.d["pulls"][sha(11)] = None  # the outcome stands, its cause is unknown
+            q = w.report()["queue"]
+            self.assertEqual((q["failures"][0]["kind"], q["failed_entries_unknown"]), (kind, 1))
         w = World()
         w.group(1, 11, 10, landed=True)
         w.group(2, 12, 11, landed=True)

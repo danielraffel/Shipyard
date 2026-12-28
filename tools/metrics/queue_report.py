@@ -185,7 +185,8 @@ def settled(result):
 
 def build_entries(data, workflow, proof_job):
     """{sha: entry}. `tries` holds every attempt of a workflow path, oldest first; `unread` the paths whose attempts could
-    not be read; `own` every attempt of the proof job."""
+    not be read; `own` every attempt of the proof job. A job `counts` when its failure is one of the entry: a job may fail
+    without failing its run, but the proof job always counts."""
     entries = {}
     for r in sorted(data["runs"], key=lambda r: r["id"]):
         m = GROUP_RE.match(r["head_branch"] or "")
@@ -194,27 +195,29 @@ def build_entries(data, workflow, proof_job):
         g = entries.setdefault(r["head_sha"], {"pr": int(m[2]), "base": m[3], "at": r["created_at"], "own": [],
                                                "tries": collections.defaultdict(list), "unread": set()})
         g["at"] = min(g["at"], r["created_at"])
-        # the jobs of a workflow that passed at once are not read: its conclusion says enough
-        attempts = data["attempts"].get(r["id"], [{"conclusion": r["conclusion"], "ended": "", "jobs": []}])
+        # the jobs of a workflow that passed at once are not asked for: its conclusion says enough
+        attempts = data["attempts"].get(r["id"], [{"conclusion": r["conclusion"], "ended": "", "jobs": [], "unasked": True}])
         if attempts is None:
             g["unread"].add(r["path"])
             attempts = [{"conclusion": r["conclusion"], "ended": NO_TIME, "jobs": []}]
+        holds_proof = names(r["path"], workflow)
+        attempts = [dict(a, jobs=[dict(j, counts=a["conclusion"] in RED or holds_proof and j["name"] == proof_job) for j in a["jobs"]])
+                    for a in attempts]
         g["tries"][r["path"]] += attempts
-        if names(r["path"], workflow):
+        if holds_proof:
             g["own"] += [j for a in attempts for j in a["jobs"] if j["name"] == proof_job]
     for g in entries.values():
-        g["failures"] = failures_of(g, workflow, proof_job)
+        g["failures"] = failures_of(g)
     return entries
 
 
-def failures_of(g, workflow, proof_job):
+def failures_of(g):
     """{(workflow, job, step): [when, still failing]} over every attempt. A failed attempt without a failed job has the
-    empty job. A job may fail without failing its run, but the proof job always counts."""
+    empty job."""
     out = {}
     for path, tries in g["tries"].items():
         for a in tries:
-            red = [j for j in a["jobs"] if j["conclusion"] in RED
-                   and (a["conclusion"] in RED or names(path, workflow) and j["name"] == proof_job)]
+            red = [j for j in a["jobs"] if j["conclusion"] in RED and j["counts"]]
             seen = [((path, j["name"], failed_step(j)), j["completed_at"] or NO_TIME) for j in red]
             if a["conclusion"] in RED and not red:
                 seen = [((path, "", ""), a["ended"] or NO_TIME)]
@@ -237,12 +240,12 @@ def result_of(g, failure):
         here = [j for j in a["jobs"] if j["name"] == job and settled(j["conclusion"])]
         if here or settled(a["conclusion"]):
             rows, newest = here, a
-    if not rows:  # a green workflow whose jobs were not read, or none of this job
-        return "passed" if newest and newest["conclusion"] == "success" and not newest["jobs"] else "open"
+    if not rows:  # a green workflow whose jobs were not asked for, or none of this job
+        return "passed" if newest and newest["conclusion"] == "success" and newest.get("unasked") else "open"
     if rows[-1]["conclusion"] == "success":
         return "passed"
     if failed_step(rows[-1]) == step:
-        return "red"
+        return "red" if rows[-1]["counts"] else "open"
     got_past = any(x["name"] == step and x.get("conclusion") == "success" for x in rows[-1].get("steps") or [])
     return "passed" if got_past else "open"
 
@@ -290,7 +293,9 @@ def queue_report(data, workflow, proof_job, ignore):
         if not pull(sha):
             return "open"
         seen = result_of(g, failure)
-        if seen == "open" and failure[0] not in g["unread"] and any(a["conclusion"] == "cancelled" for a in g["tries"][failure[0]][-1:]):
+        tries = g["tries"].get(failure[0]) or [{"conclusion": None, "jobs": []}]
+        ended = [x["conclusion"] for a in tries for x in [a, *(j for j in a["jobs"] if j["name"] == failure[1])]]
+        if tries[-1]["conclusion"] == "cancelled" and not any(map(settled, ended)) and failure[0] not in g["unread"]:
             # GitHub cancels an entry whose fate is settled; another entry of the same revision can still show it
             seen = "red" if failure in red_of.get((g["pr"], pull(sha).get("head")), ()) else "open"
         return "open" if seen == "red" and not failure[1] else seen
@@ -338,7 +343,7 @@ def queue_report(data, workflow, proof_job, ignore):
             kind = "culprit" if sha in known else "behind" if known else "unknown"
         failures.append({"pr": g["pr"], "sha": sha, "at": g["at"], "kind": kind, "red": sorted(map(label, g["failures"])),
                          "behind": sorted({entries[x]["pr"] for x in roots.values() if x and x != sha}),
-                         "unresolved": unresolved + sorted(os.path.basename(p or "") for p in g["unread"])})
+                         "unresolved": unresolved + ["pull request"] * (not pull(sha)) + sorted(os.path.basename(p or "") for p in g["unread"])})
         for failure, root in roots.items():
             if root and root not in landed_shas:
                 c = culprits.setdefault(entries[root]["pr"], {"entries": set(), "red": set(), "admissions": set()})
@@ -376,7 +381,7 @@ def queue_report(data, workflow, proof_job, ignore):
         result = own_proof(g, workflow, merged)
         if result in own:
             own[result].append(row)
-        then = failures_of(as_of(g, merged), workflow, proof_job) if merged else {}
+        then = failures_of(as_of(g, merged)) if merged else {}
         if any(still and not (names(path, workflow) and job == proof_job) for (path, job, _), (_, still) in then.items()):
             other["red"].append(row)
         elif g["unread"] or not merged or any(when == NO_TIME for when, _ in g["failures"].values()):
