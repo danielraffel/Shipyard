@@ -5484,6 +5484,7 @@ reads `must_not_be_red_running:<checks>` for at most
 `must_not_be_red_wait_minutes` (default 30), then the head is enqueued with
 `unfinished_not_waited_for:<checks>`. A failure stands until a rerun has
 passed, however long the rerun is pending. An absent check has no effect.
+The pass's JSON report shows the setting it read as `repos[].must_not_be_red`.
 See `docs/automated-draining.md` "Ejection guards". The `ghapp`
 Python guard does not mirror this class, so do not expect a manual `ghapp` arm
 of such a head to pass.
