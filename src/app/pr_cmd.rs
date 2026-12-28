@@ -552,11 +552,7 @@ pub(super) fn pr_command<W: Write>(
         runtime_paths,
     );
     if let Some(gates) = &gates {
-        run_skill_sync(&mut messages, &python, gates, &repo_root, &args.base)?;
-        // Version numbers are assigned by the single writer after the merge.
-        // Keep the gate as a read-only check so this command can never create a
-        // competing version commit on an author branch.
-        run_version_bump(&mut messages, &python, gates, &repo_root, &args)?;
+        run_pr_gates(&mut messages, &python, gates, &repo_root, &args.base)?;
     } else {
         writeln!(
             messages,
@@ -759,6 +755,33 @@ fn resolve_pr_gates(repo_root: &Path, config: &LoadedConfig) -> Result<PrGates, 
     })
 }
 
+/// Resolve one unambiguous baseline before either gate runs. Failure must not
+/// fall back to a moving branch tip or allow either gate to report success.
+fn gate_base(repo_root: &Path, base: &str) -> Result<String, CliFailure> {
+    let base_ref = format!("refs/remotes/origin/{base}");
+    let sha = git_output(repo_root, &["merge-base", &base_ref, "HEAD"])
+        .map_err(|error| CliFailure::new(2, format!("cannot resolve gate merge base: {error}")))?;
+    if sha.is_empty() {
+        return Err(CliFailure::new(
+            2,
+            "cannot resolve gate merge base: empty result",
+        ));
+    }
+    Ok(sha)
+}
+
+fn run_pr_gates<W: Write>(
+    stdout: &mut W,
+    python: &Path,
+    gates: &PrGates,
+    repo_root: &Path,
+    base: &str,
+) -> Result<(), CliFailure> {
+    let baseline = gate_base(repo_root, base)?;
+    run_skill_sync(stdout, python, gates, repo_root, &baseline)?;
+    run_version_bump(stdout, python, gates, repo_root, &baseline)
+}
+
 fn run_skill_sync<W: Write>(
     stdout: &mut W,
     python: &Path,
@@ -770,7 +793,7 @@ fn run_skill_sync<W: Write>(
         .map_err(|error| CliFailure::new(1, error.to_string()))?;
     let skill_output = Command::new(python)
         .arg(&gates.skill_sync)
-        .args(["--base", &format!("origin/{base}")])
+        .args(["--base", base])
         .arg("--config")
         .arg(&gates.versioning_config)
         .arg("--mode=report")
@@ -795,13 +818,13 @@ fn run_version_bump<W: Write>(
     python: &Path,
     gates: &PrGates,
     repo_root: &Path,
-    args: &PrCommandArgs,
+    base: &str,
 ) -> Result<(), CliFailure> {
     writeln!(stdout, "▸ Version-bump report")
         .map_err(|error| CliFailure::new(1, error.to_string()))?;
     let version_output = Command::new(python)
         .arg(&gates.version_bump)
-        .args(["--base", &format!("origin/{}", args.base)])
+        .args(["--base", base])
         .arg("--config")
         .arg(&gates.versioning_config)
         .arg("--mode=report")
@@ -2639,8 +2662,94 @@ exit 0
         let output = String::from_utf8(stdout).expect("stdout");
         assert!(output.contains("Skill-sync check"));
         let command_line = fs::read_to_string(log).expect("python log");
-        assert!(command_line.contains("skill_sync_check.py --base origin/develop/next"));
+        assert!(command_line.contains("skill_sync_check.py --base develop/next"));
         assert!(command_line.contains("--mode=report"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn both_gates_diff_from_where_the_branch_left_a_base_that_moved_on() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path();
+        git(root, &["init", "-b", "work"]);
+        for (key, value) in [
+            ("user.name", "test"),
+            ("user.email", "test@example.com"),
+            ("commit.gpgsign", "false"),
+        ] {
+            git(root, &["config", key, value]);
+        }
+        let commit = |message| git(root, &["commit", "--allow-empty", "-m", message]);
+        commit("left here");
+        let left = git_output(root, &["rev-parse", "HEAD"]).expect("fork point");
+        commit("a version assigned at land");
+        git(root, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        git(root, &["reset", "--hard", &left]);
+        commit("the change");
+
+        let log = root.join("gates.log");
+        let script = root.join("gate.py");
+        fs::write(
+            &script,
+            format!("printf '%s\\n' \"$2\" >> '{}'\n", log.display()),
+        )
+        .expect("write gate");
+        let gates = PrGates {
+            skill_sync: script.clone(),
+            version_bump: script.clone(),
+            versioning_config: root.join("versioning.json"),
+        };
+        // A local branch with the abbreviated remote spelling points at HEAD.
+        // The remote-tracking ref still points at the divergent base.
+        git(root, &["update-ref", "refs/heads/origin/main", "HEAD"]);
+        assert_eq!(gate_base(root, "main").expect("qualified baseline"), left);
+
+        // Move the remote tracking ref after the first gate. The second must
+        // retain the already resolved commit, even if a fetch advanced it.
+        fs::write(
+            &script,
+            format!(
+                "printf '%s\\n' \"$2\" >> '{}'\ngit update-ref refs/remotes/origin/main HEAD\n",
+                log.display()
+            ),
+        )
+        .expect("write moving gate");
+        run_pr_gates(&mut Vec::new(), Path::new("/bin/sh"), &gates, root, "main")
+            .expect("both gates");
+        let bases = fs::read_to_string(&log).expect("gate log");
+        assert_eq!(bases.lines().collect::<Vec<_>>(), [&left, &left]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gate_resolution_failure_stops_both_checks() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path();
+        git(root, &["init", "-b", "work"]);
+        git(root, &["config", "user.name", "test"]);
+        git(root, &["config", "user.email", "test@example.com"]);
+        git(root, &["config", "commit.gpgsign", "false"]);
+        git(root, &["commit", "--allow-empty", "-m", "work"]);
+        let log = root.join("gates.log");
+        let script = root.join("gate.sh");
+        fs::write(&script, format!("touch '{}'\n", log.display())).expect("script");
+        let gates = PrGates {
+            skill_sync: script.clone(),
+            version_bump: script,
+            versioning_config: root.join("config"),
+        };
+        let run = |base| run_pr_gates(&mut Vec::new(), Path::new("/bin/sh"), &gates, root, base);
+        assert!(run("missing").is_err());
+        assert!(!log.exists(), "a gate ran with a missing ref");
+        git(root, &["checkout", "--orphan", "unrelated"]);
+        git(root, &["commit", "--allow-empty", "-m", "unrelated"]);
+        git(
+            root,
+            &["update-ref", "refs/remotes/origin/unrelated", "HEAD"],
+        );
+        git(root, &["checkout", "work"]);
+        assert!(run("unrelated").is_err());
+        assert!(!log.exists(), "a gate ran without a common ancestor");
     }
 
     #[cfg(unix)]
