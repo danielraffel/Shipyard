@@ -1989,6 +1989,10 @@ mutation-probe path, absent lease, daemon PID, and live process start identity
 still match at both workflow checkpoints. Never treat the deferral as a test
 failure, rerun the production work, or accept a missing/null receipt field.
 
+The check for a relay from an older version names the process that holds
+`relay.lock` from `lsof -FpR`. A child that the relay just started has the file open
+too, so a process whose parent is also listed is not the holder.
+
 On macOS, advisory-lock contention can briefly appear before `lsof` reports its
 holder, and a corrected daemon can briefly be the sole reported holder while it
 finishes one mutation-scoped write. The guardian may observe only those exact
