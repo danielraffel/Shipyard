@@ -61,6 +61,10 @@
 //! group ahead (#1022) had passed it at 05:08:58Z, and the GPU job then held
 //! a runner from 05:41Z for a group that could never merge.
 //!
+//! **`HEADGREEN` queues.** A failed group dooms nothing there, so the entry is
+//! only reported. [`super::queue_culprit`] names the entry that broke the
+//! queue as soon as the entry behind it failed at the same step.
+//!
 //! **Act** (`[merge_queue] dequeue_doomed_groups`, `off | dry-run | on`,
 //! default `dry-run`). A doomed entry only is removed from the queue through
 //! the guarded steward dequeue (audit `defect-fix`; a steward removal never
@@ -260,7 +264,7 @@ fn newest_results<'a>(
 /// otherwise the larger id is (a status over a check run when reported
 /// together). A newer pending result therefore hides an older failure or
 /// success: the context is being rerun.
-fn newest_result<'a>(
+pub(super) fn newest_result<'a>(
     results: &'a [ContextResult],
     rule: &RequiredCheck,
 ) -> Option<&'a ContextResult> {
@@ -863,6 +867,10 @@ pub(super) struct StallPass {
     pub(super) other_doomed: BTreeMap<u64, Vec<FailedProducer>>,
     /// Entries whose group could not be read, with why.
     pub(super) unread: BTreeMap<u64, String>,
+    /// Who broke a `HEADGREEN` queue ([`super::queue_culprit`]): reported,
+    /// never removed.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) culprits: Vec<super::queue_culprit::Culprit>,
     /// The queue-removals ledger after reconciliation
     /// ([`super::defect_fix_removals`]).
     pub(super) defect_fix: super::defect_fix_removals::Reading,
@@ -895,6 +903,10 @@ impl StallPass {
         }
     }
 
+    fn culprit(&self, pr: u64) -> Option<&super::queue_culprit::Culprit> {
+        self.culprits.iter().find(|culprit| culprit.pr == pr)
+    }
+
     fn failures<'a>(
         &'a self,
         entry: &Entry,
@@ -915,6 +927,9 @@ impl StallPass {
                 waits_on,
             } = &entry.verdict
             {
+                if self.culprit(entry.pr).is_some() {
+                    continue; // its own line says why it is blamed
+                }
                 let at = since.map_or_else(|| "unknown".to_owned(), |at| at.to_rfc3339());
                 lines.push(match waits_on {
                     None => format!(
@@ -962,6 +977,14 @@ impl StallPass {
                 ));
             }
         }
+        lines.extend(self.culprits.iter().map(|culprit| {
+            format!(
+                "merge-group-culprit #{} group {}: {}",
+                culprit.pr,
+                short(&culprit.group_sha),
+                culprit.describe()
+            )
+        }));
         for (pr, error) in &self.unread {
             lines.push(format!(
                 "merge-group-stalled #{pr}: group unread, nothing decided: {error}"
@@ -1182,7 +1205,45 @@ pub(super) fn observe(
             }
         }
     }
+    pass.culprits = culprits(run_gh, observation, mode, &queued, &results);
     pass
+}
+
+/// The entries that broke a `HEADGREEN` queue. Only the gapless front of the
+/// queue whose groups were read is judged; nothing is read under `off`.
+fn culprits(
+    run_gh: &dyn Fn(&[String]) -> Result<String, String>,
+    observation: &RepoObservation,
+    mode: PoisonHold,
+    queued: &[(u64, &ObservedPr)],
+    results: &BTreeMap<u64, Vec<ContextResult>>,
+) -> Vec<super::queue_culprit::Culprit> {
+    if mode == PoisonHold::Off
+        || !observation
+            .merge_queue_grouping
+            .as_deref()
+            .is_some_and(|grouping| grouping.eq_ignore_ascii_case("HEADGREEN"))
+    {
+        return Vec::new();
+    }
+    let front = queued
+        .iter()
+        .zip(1..)
+        .map_while(|((position, pr), slot)| {
+            let pr = (*position == slot).then_some(pr.fact.number)?;
+            Some(super::queue_culprit::Group {
+                pr,
+                sha: observation.merge_group_heads.get(&pr)?,
+                results: results.get(&pr)?,
+            })
+        })
+        .collect::<Vec<_>>();
+    super::queue_culprit::find(
+        run_gh,
+        &observation.repo,
+        &observation.required_checks,
+        &front,
+    )
 }
 
 /// The checks a reported failure must pass before it dooms a group, on top
@@ -1426,6 +1487,12 @@ pub(super) fn annotate(pass: &StallPass, reports: &mut [PrReport]) {
                 waits_on.as_deref(),
                 group_sha,
             );
+            if let Some(culprit) = pass.culprit(report.number) {
+                report.blocked.blocked_detail = Some(format!(
+                    "this entry broke the queue: {}",
+                    culprit.describe()
+                ));
+            }
             continue;
         }
         let Some(entry) = pass.stalled(report.number) else {

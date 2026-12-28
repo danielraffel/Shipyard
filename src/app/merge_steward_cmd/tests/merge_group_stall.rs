@@ -276,6 +276,7 @@ fn doomed_pass(mode: PoisonHold) -> StallPass {
         )]),
         other_doomed: BTreeMap::new(),
         unread: BTreeMap::new(),
+        culprits: Vec::new(),
         defect_fix: crate::app::merge_steward_cmd::defect_fix_removals::Reading::default(),
     }
 }

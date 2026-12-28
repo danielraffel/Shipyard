@@ -1153,6 +1153,22 @@ held a runner from 05:41Z. Under this rule it is doomed at 05:10:27Z, and
 #1037 behind it (which carried #1031 and failed the same check) waits on
 #1031.
 
+Under `HEADGREEN` a failed group dooms nothing, because a later green group that
+contains the entry still lands it. GitHub removes a failed entry only after
+every entry behind it failed too. The steward names the culprit earlier, in a
+`merge-group-culprit` line and in the row's `blocked_detail`. An entry is the
+culprit when all of these hold:
+
+- A job of a required context failed on its group.
+- The group directly behind it is built on it and failed at the same step.
+- Every entry ahead got past that step. For the front entry, the branch commit
+  beneath it passed the context.
+- Neither failure reads as an environment failure, a service outage or a step
+  timeout.
+
+This is a report under `dry-run` and `on`; it removes nothing. A group that
+could not be read, or a queue that is being rebuilt, names nobody.
+
 ```toml
 [merge_queue]
 dequeue_doomed_groups = "dry-run"   # off | dry-run (default) | on
