@@ -310,3 +310,30 @@ and 0 fleet minutes; Vellum push is 1,096 runs, 2,952 fleet and 4,803 hosted min
 is 7,881 fleet minutes, 2,080 of them in groups that never landed; Vellum pull-request `sterile-consumer` is 86.9
 queue hours over 2026-11-15 to 2026-11-17. The Vellum `Locked macOS GPU proof` read was partial for two runs that
 were still queued.
+
+## Proof report
+
+`tools/metrics/proof_report.py` counts, for one repository and any UTC window, the proof jobs that ran a full
+proof and those that passed without one. It is read-only and nothing calls it. It counts jobs and runs and never
+estimates a saving.
+
+```
+python3 -I tools/metrics/proof_report.py --repo acme/app --workflow build.yml --proof-job macos \
+  --since 2026-01-01T10:00Z --until 2026-01-02T10:00Z --json-out proof.json --md-out proof.md
+```
+
+| Figure | Definition |
+| --- | --- |
+| Runs | Runs of `--workflow` created in the window: pull requests for any base branch, pushes to `--branch` (default `main`) and queue entries for `--branch`. |
+| Without proof job | Runs in which no attempt created the proof job. |
+| Unfinished runs | Runs that had not completed. One of them can be a rerun that has yet to create its proof job. |
+| Proof ran | Proof jobs that spent at least `--proof-minutes` (default 5) on a self-hosted macOS runner, whatever their result. This is a proxy: a job that failed during a long setup counts too. |
+| Passed without proof | Proof jobs that succeeded in less: the job reused an earlier proof, found the change unaffected, or left the proof to the queue. |
+| No result | Proof jobs that failed or were skipped or cancelled in less. |
+| Contradicted reuse | One commit both passed without a proof and failed a proof that ran. Most reused results are never proved again, so zero does not show that every reuse was right. |
+
+The report counts the proof jobs it can see, reruns included, so one run can add several. It does not read attempt
+records: an attempt that created no proof job, because it failed at startup or has not started, is not counted.
+`partial` lists what was not read in full. A run with unread jobs counts as unread, and its Mac hours are missing. An
+unread run listing leaves all figures of its event out: `null` in the JSON and "not read" in the table. Either one
+leaves contradicted reuse out.

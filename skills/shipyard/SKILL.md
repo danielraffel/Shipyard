@@ -5482,7 +5482,8 @@ which a named check that is not required is red is not enqueued. It reads
 `next_action`; fix it, or rerun it, since a pass clears it. An unfinished one
 reads `must_not_be_red_running:<checks>` for at most
 `must_not_be_red_wait_minutes` (default 30), then the head is enqueued with
-`unfinished_not_waited_for:<checks>`. An absent check has no effect.
+`unfinished_not_waited_for:<checks>`. A failure stands until a rerun has
+passed, however long the rerun is pending. An absent check has no effect.
 See `docs/automated-draining.md` "Ejection guards". The `ghapp`
 Python guard does not mirror this class, so do not expect a manual `ghapp` arm
 of such a head to pass.

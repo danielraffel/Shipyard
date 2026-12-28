@@ -8,7 +8,9 @@
 //! The wait is counted from the first apply pass that found the check
 //! unfinished on an approved head, per observation, in the ledger. A rerun is
 //! a new observation and starts a new wait, so a head whose red check is being
-//! rerun is not enqueued on the time its first run took.
+//! rerun is not enqueued on the time its first run took. Nor on the time the
+//! rerun takes: before a wait runs out, the earlier attempts of the job are
+//! read, and a failure no attempt has cleared since keeps the head red.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -16,7 +18,10 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 
 use super::{MutationApplyContext, ObservedPr, StewardLedger};
-use crate::merge_steward::must_not_be_red::{Judgement, MustNotBeRed, NamedCheck, judge};
+use crate::merge_steward::must_not_be_red::{
+    Judgement, MustNotBeRed, NamedCheck, is_failure, judge,
+};
+use crate::merge_steward::{StewardCheck, StewardJob};
 
 /// Mutation part and `blocked_on` kind of a head with a red named check.
 pub(super) const RED: &str = "must_not_be_red";
@@ -117,8 +122,69 @@ fn decide(
     }
 }
 
+fn is_clearing(status: &str, conclusion: Option<&str>) -> bool {
+    status.eq_ignore_ascii_case("completed")
+        && conclusion.is_some_and(|conclusion| {
+            ["success", "neutral", "skipped"]
+                .iter()
+                .any(|clearing| conclusion.eq_ignore_ascii_case(clearing))
+        })
+}
+
+/// The latest meaningful attempt of `check`'s job. A cancelled or unfinished
+/// one is no result, so an earlier failed attempt remains uncleared.
+pub(crate) fn attempt_state(check: &NamedCheck, jobs: &[StewardJob]) -> (Option<NamedCheck>, bool) {
+    let failed = |job: &StewardJob| is_failure(&job.status, job.conclusion.as_deref());
+    let latest = jobs
+        .iter()
+        .filter(|job| job.name.trim() == check.name)
+        .filter(|job| failed(job) || is_clearing(&job.status, job.conclusion.as_deref()))
+        .max_by_key(|job| job.id);
+    match latest {
+        Some(job) if failed(job) => (
+            Some(NamedCheck {
+                check_id: Some(job.id),
+                ..check.clone()
+            }),
+            false,
+        ),
+        Some(_) => (None, true),
+        None => (None, false),
+    }
+}
+
+/// Every unfinished observation of a named check, newest first. GitHub's
+/// rollup can retain a cancelled attempt from run A while a newer run B is
+/// queued; both runs must be inspected before admitting the head.
+pub(crate) fn unfinished_observations(name: &str, checks: &[StewardCheck]) -> Vec<NamedCheck> {
+    let mut observations = checks
+        .iter()
+        .filter(|check| check.name.trim() == name.trim())
+        .filter(|check| {
+            !is_failure(&check.status, check.conclusion.as_deref())
+                && !is_clearing(&check.status, check.conclusion.as_deref())
+        })
+        .filter_map(|check| {
+            check.run_id.map(|_| NamedCheck {
+                name: check.name.trim().to_owned(),
+                check_id: check.check_id,
+                run_id: check.run_id,
+                observed_at: check.observed_at.clone(),
+            })
+        })
+        .collect::<Vec<_>>();
+    observations.sort_by(|left, right| {
+        right
+            .check_id
+            .cmp(&left.check_id)
+            .then_with(|| right.observed_at.cmp(&left.observed_at))
+    });
+    observations
+}
+
 /// Whether the base's named checks let `pr` be enqueued now. `Err` is a base
-/// config or a list in it that cannot be read, which never admits.
+/// config, a list in it or a job's earlier attempts that cannot be read, which
+/// never admits.
 pub(super) fn verdict(
     context: &MutationApplyContext<'_>,
     setting: &MustNotBeRed,
@@ -151,14 +217,49 @@ pub(super) fn verdict(
     if setting.checks.is_empty() {
         return Ok(Verdict::Clear);
     }
-    Ok(decide(
-        &judge(&pr.fact, setting),
+    let judgement = judge(&pr.fact, setting);
+    let repo = &context.observation.repo;
+    let verdict = decide(
+        &judgement,
         setting,
         &mut ledger.must_not_be_red_waits,
-        ledger_key(&context.observation.repo, pr.fact.number),
+        ledger_key(repo, pr.fact.number),
         &pr.fact.head_sha,
         now,
-    ))
+    );
+    if !matches!(verdict, Verdict::Overdue(_)) {
+        return Ok(verdict);
+    }
+    // Only now: until the wait runs out the head is held either way.
+    let mut red = Vec::new();
+    let mut cleared = BTreeSet::new();
+    let mut seen_runs = BTreeSet::new();
+    for unfinished in &judgement.unfinished {
+        for check in unfinished_observations(&unfinished.name, &pr.fact.checks) {
+            let Some(run) = check.run_id else { continue };
+            if !seen_runs.insert((check.name.clone(), run)) || cleared.contains(&check.name) {
+                continue;
+            }
+            let jobs = super::fetch_run_jobs(context.actions, repo, run).map_err(|error| {
+                format!(
+                    "the earlier attempts of {} are unreadable, so a failure cannot be ruled \
+                     out: {error}",
+                    check.describe()
+                )
+            })?;
+            let (failure, did_clear) = attempt_state(&check, &jobs);
+            if let Some(failure) = failure {
+                red.push(failure);
+            } else if did_clear {
+                cleared.insert(check.name);
+            }
+        }
+    }
+    Ok(if red.is_empty() {
+        verdict
+    } else {
+        Verdict::Hold(part(RED, &red))
+    })
 }
 
 /// Whether the `--arm-unqueued` backstop may be offered pull request `number`:
