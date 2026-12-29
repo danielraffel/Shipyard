@@ -261,6 +261,13 @@ retargeted automatically.
 
 The steward clears a stale `stacked:<n>` label: when PR `<n>` is merged or closed and the labelled PR targets the steward's base, the pass removes the label and reports `stacked_label_cleared=#<pr>`; an unreadable parent or child keeps it. A retargeted head whose required checks never ran reads `required_never_ran` with actor `repair`: the repair lane merges `origin/<base>` once and pushes so they run (the steward does not push; the base change already voided the approval).
 
+## A queue entry may leave its proof to one behind it: `scripts/queue_cover.py`
+
+`queue_cover.decide` is the only place for the rule of when a slow merge-queue proof can wait under `HEADGREEN`. A workflow
+that wants it carries the file unchanged and asks it, instead of writing its own waiting rule. "Hold" means that the check stays
+pending. Never turn that into a pass by pointing at the covering run: the cover can still leave the queue. Nothing in this
+repository calls it. The rules are in `docs/automated-draining.md` ("One proof for a chain of queue entries").
+
 ## Autonomy mode: `[autonomy]` and `shipyard autonomy status`
 
 A repository's base `.shipyard/config.toml` may carry `[autonomy] mode = "off" | "shadow" | "full"` and an `epoch`. Absent or malformed means `off`, which changes nothing. `shadow` moves preset knobs left unset to their recording value (today only `mq_stall_recover = "shadow"` on a merge-queue base); `full` acts only for knobs in the compiled `GRADUATED` list, which is empty, so `full` behaves like `shadow`. An explicit key always wins over the mode, and the mode never sets an approval, reviewer, governance or machine-only key.
@@ -1051,7 +1058,7 @@ the push fence instead of repeating a successful write. The pre-push hook is
 hard-fail by default; `SHIPYARD_ENFORCE_PREPUSH=0` is an explicit diagnostic
 escape only.
 
-The hook diffs the version and skill gates against the merge-base of `origin/main` and `HEAD` (`scripts/resolve_diff_base.py --event pre_push`), not two-dot `origin/main`; a branch cut before main gained a version-at-land bump would otherwise be blamed for that bump. `SHIPYARD_PREPUSH_BASE` overrides the base, and the PR size gate keeps measuring against `origin/main`.
+The hook diffs the version and skill gates against the merge-base of `origin/main` and `HEAD` (`scripts/resolve_diff_base.py --event pre_push`), not two-dot `origin/main`; a branch cut before main gained a version-at-land bump would otherwise be blamed for that bump. `shipyard pr` gives both gates one merge base; it matches the hook when both use the same base ref. `SHIPYARD_PREPUSH_BASE` overrides the base, and the PR size gate keeps measuring against `origin/main`.
 
 The Rust pre-push gate resolves `cargo`, `rustc`, and `rustup` together from
 `$HOME/.cargo/bin` first, then from the directory containing `cargo` on `PATH`.
