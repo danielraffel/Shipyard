@@ -1243,18 +1243,19 @@ and any pre-push hook that runs `shipyard claim check-push "$1" "$2"`
 (Shipyard's own does) refuse a push when an open pull request for the branch
 has another owner's live `repair-claim: <owner> [(<note>)] until <time>`.
 To claim a pull request for this session, run `shipyard claim post --pr <n>
---owner <id> --until 2h` (posts `repair-claim: <id> until <T>` and records that
-comment in this worktree's own git config). The fence also reads a matching
-private proof already held by this worktree when a claim comment carries a
-proof marker; a proof-bearing claim never matches by owner name alone. Claims
-without a proof count by record or name as before.
-`shipyard claim release --pr <n>` ends the recorded claim.
+--owner <id> --until 2h` (posts the claim plus a private worktree proof and
+records that comment in this worktree's own git config); the matching
+worktree proof counts for a proof-bearing claim even if the record is missing
+or stale, and `shipyard claim release
+--pr <n>` ends it.
 `ghapp` refuses a comment whose `repair-claim:` line has no owner or time.
 A record for another comment, pull request or worktree, or for an expired,
 released or taken claim, counts for nothing. The fleet runner's
 `SHIPYARD_CLAIM_OWNER` still names its own claims. On a refusal, take the claim:
 `shipyard claim take --from <owner> --reason "..."`, with the owner exactly as
-written; it posts `repair-claim-taken: <you> from <owner> reason=...`.
+written; it posts `repair-claim-taken: <you> from <owner> reason=...` with a
+proof and stores the new proof and record in the taker's worktree. A failed
+post or take preserves earlier claim files.
 When a committed repair waits for a host or receipt, set `SHIPYARD_CLAIM_OWNER`
 to the repair claim owner and run `shipyard claim pending --pr <n> --head <sha>
 --reason needs-host --gate <gate> --until 3h`. Use `needs-receipt` for a missing

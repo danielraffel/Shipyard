@@ -42,6 +42,8 @@ pub(crate) const RETRY_DELAY: Duration = Duration::from_secs(2);
 pub(crate) const DEADLINE: Duration = Duration::from_secs(15);
 /// A claim whose time is unreadable ends this long after it was posted.
 pub(crate) const UNREADABLE_TIME_LIFETIME_HOURS: i64 = 4;
+/// After this instant, an exported owner name does not prove a legacy claim.
+pub(crate) const CLAIM_NAME_CUTOFF: &str = "2027-01-11T00:00:00Z";
 
 /// The same record shape `shipyard advance` reads comments in.
 const COMMENT_RECORD_JQ: &str = ".[] | {id: .id, type: .user.type, login: .user.login, association: .author_association, at: .created_at, edited: (.updated_at != .created_at), body: .body}";
@@ -440,7 +442,7 @@ fn judge(
             }
             let foreign = live
                 .iter()
-                .filter(|claim| !claim_is_owned(env, &proofs, repo, pr, claim, notes));
+                .filter(|claim| !claim_is_owned(env, &proofs, repo, pr, claim, io.now, notes));
             // A repair lane helps a pull request and never outranks its
             // owner: a repair-lane claim binds only another repair lane.
             // Every other foreign claim binds every pusher.
@@ -473,6 +475,7 @@ fn claim_is_owned(
     repo: &str,
     pr: u64,
     claim: &HeldClaim,
+    now: chrono::DateTime<Utc>,
     notes: &mut Vec<String>,
 ) -> bool {
     let record = env
@@ -496,9 +499,29 @@ fn claim_is_owned(
         }
         ClaimProof::Invalid => false,
         ClaimProof::Missing => {
-            record.is_some() || env.owner.as_deref() == Some(claim.owner.as_str())
+            if record.is_some() {
+                return true;
+            }
+            if env.owner.as_deref() == Some(claim.owner.as_str())
+                && (now < claim_name_cutoff() || is_repair_lane(&claim.owner))
+            {
+                if now < claim_name_cutoff() {
+                    notes.push(
+                        "claim-fence: this claim should be posted with `shipyard claim post`"
+                            .to_owned(),
+                    );
+                }
+                return true;
+            }
+            false
         }
     }
+}
+
+fn claim_name_cutoff() -> chrono::DateTime<Utc> {
+    chrono::DateTime::parse_from_rfc3339(CLAIM_NAME_CUTOFF)
+        .expect("valid claim name cutoff")
+        .with_timezone(&Utc)
 }
 
 fn head_commit_identity(io: &FenceIo<'_>, repo: &str, pr: u64) -> Option<String> {
@@ -724,6 +747,7 @@ pub(crate) struct TakeError(pub(crate) String);
 /// Take `from`'s live claim on `repo#pr`: post
 /// `repair-claim-taken: <owner> from <from> reason=<reason>` through `write`
 /// and read the posted comment back from the response.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn take(
     io: &FenceIo<'_>,
     write: Write<'_>,
@@ -732,7 +756,8 @@ pub(crate) fn take(
     pr: u64,
     from: &str,
     reason: &str,
-) -> Result<String, TakeError> {
+    proof_digest: Option<&str>,
+) -> Result<(ClaimRecord, String), TakeError> {
     let owner = env.owner.as_deref().ok_or_else(|| {
         TakeError(format!(
             "{OWNER_ENV} is unset: set it to the name the claim should pass to"
@@ -764,7 +789,8 @@ pub(crate) fn take(
         .into_iter()
         .filter(|claim| claim.live_at(io.now, Some(lifetime)))
         .collect();
-    if !live.iter().any(|claim| claim.owner == from) {
+    let taken = live.iter().find(|claim| claim.owner == from);
+    if taken.is_none() {
         let held = if live.is_empty() {
             "none".to_owned()
         } else {
@@ -778,32 +804,25 @@ pub(crate) fn take(
         )));
     }
     let take_line = format!("repair-claim-taken: {owner} from {from} reason={reason}");
-    let response = write(
-        repo,
-        &[
-            "api".to_owned(),
-            format!("repos/{repo}/issues/{pr}/comments"),
-            "--raw-field".to_owned(),
-            format!("body={take_line}"),
-        ],
-    )
-    .map_err(|error| TakeError(format!("posting the take failed: {error}")))?;
-    let posted: Value = serde_json::from_str(response.trim())
-        .map_err(|error| TakeError(format!("the take's response was unreadable: {error}")))?;
-    let body = posted.get("body").and_then(Value::as_str).unwrap_or("");
-    if !body
-        .lines()
-        .any(|posted_line| posted_line.trim() == take_line)
-    {
-        return Err(TakeError(
-            "the posted comment does not carry the take line; check the pull request".to_owned(),
-        ));
-    }
-    let url = posted
-        .get("html_url")
-        .and_then(Value::as_str)
-        .unwrap_or("(no url)");
-    Ok(format!("{take_line}\nposted: {url}"))
+    let proof_line =
+        proof_digest.map(|digest| format!("<!-- repair-claim-proof: sha256:{digest} -->"));
+    let body = proof_line.as_ref().map_or_else(
+        || take_line.clone(),
+        |proof| format!("{take_line}\n{proof}"),
+    );
+    let expected = proof_line.as_deref().map_or_else(
+        || vec![take_line.as_str()],
+        |proof| vec![take_line.as_str(), proof],
+    );
+    let (comment_id, url) = post_comment(write, repo, pr, &body, &expected)?;
+    let record = ClaimRecord {
+        repo: repo.to_ascii_lowercase(),
+        pr,
+        owner: owner.to_owned(),
+        until: taken.expect("checked above").until.clone(),
+        comment_id,
+    };
+    Ok((record, format!("{take_line}\nposted: {url}")))
 }
 
 /// An owner id both claim checkers read the same way: Pulp's
@@ -877,23 +896,37 @@ pub(crate) fn post_line(
     pr: u64,
     line: &str,
 ) -> Result<(u64, String), TakeError> {
+    post_comment(write, repo, pr, line, &[line])
+}
+
+fn post_comment(
+    write: Write<'_>,
+    repo: &str,
+    pr: u64,
+    body: &str,
+    lines: &[&str],
+) -> Result<(u64, String), TakeError> {
     let response = write(
         repo,
         &[
             "api".to_owned(),
             format!("repos/{repo}/issues/{pr}/comments"),
             "--raw-field".to_owned(),
-            format!("body={line}"),
+            format!("body={body}"),
         ],
     )
     .map_err(|error| TakeError(format!("posting failed: {error}")))?;
     let posted: Value = serde_json::from_str(response.trim())
         .map_err(|error| TakeError(format!("the comment's response was unreadable: {error}")))?;
-    let body = posted.get("body").and_then(Value::as_str).unwrap_or("");
-    if !body.lines().any(|posted_line| posted_line.trim() == line) {
-        return Err(TakeError(format!(
-            "the posted comment does not carry `{line}`; check the pull request"
-        )));
+    let posted_body = posted.get("body").and_then(Value::as_str).unwrap_or("");
+    if !lines.iter().all(|line| {
+        posted_body
+            .lines()
+            .any(|posted_line| posted_line.trim() == *line)
+    }) {
+        return Err(TakeError(
+            "the posted comment is missing a requested line; check the pull request".to_owned(),
+        ));
     }
     let id = posted
         .get("id")
@@ -910,6 +943,7 @@ pub(crate) fn post_line(
 /// Post `repair-claim: <owner> until <time>` on `repo#pr` and return the
 /// record that names it. Refused while another owner holds a live claim
 /// there: that is what `shipyard claim take` is for.
+#[cfg(test)]
 pub(crate) fn post(
     io: &FenceIo<'_>,
     write: Write<'_>,
@@ -917,6 +951,20 @@ pub(crate) fn post(
     pr: u64,
     owner: &str,
     until: DateTime<Utc>,
+) -> Result<(ClaimRecord, String), TakeError> {
+    post_with_proof(io, write, repo, pr, owner, until, None)
+}
+
+/// Post a claim, optionally carrying the local proof digest.
+pub(crate) fn post_with_proof(
+    io: &FenceIo<'_>,
+    write: Write<'_>,
+    repo: &str,
+    pr: u64,
+    owner: &str,
+    until: DateTime<Utc>,
+    // The new claim's digest, and the proofs this worktree already holds.
+    proof: Option<(&str, &[ClaimProofRecord])>,
 ) -> Result<(ClaimRecord, String), TakeError> {
     if !claim_owner_ok(owner) {
         return Err(TakeError(
@@ -937,9 +985,37 @@ pub(crate) fn post(
             other.owner, other.until, other.comment_id, other.owner
         )));
     }
+    // The same name is not enough either: a new post would replace the proof
+    // of the worktree that holds the claim.
+    let held = proof.map_or(&[][..], |(_, held)| held);
+    if let Some(other) = held_claims_in_records(&comments).into_iter().find(|claim| {
+        claim.live_at(io.now, Some(lifetime))
+            && match &claim.proof {
+                ClaimProof::Missing => false,
+                ClaimProof::Invalid => true,
+                ClaimProof::Digest(digest) => {
+                    !held.iter().any(|proof| proof.matches(repo, pr, digest))
+                }
+            }
+    }) {
+        return Err(TakeError(format!(
+            "another worktree holds the claim {owner} on {repo}#{pr} until {} (comment {}). Push \
+             from there, claim under another name after it ends, or take it over under another \
+             name with `shipyard claim take --repo {repo} --pr {pr} --from {owner} --reason \"...\"`",
+            other.until, other.comment_id
+        )));
+    }
     let until = claim_time(until);
     let line = format!("repair-claim: {owner} until {until}");
-    let (comment_id, url) = post_line(write, repo, pr, &line)?;
+    let proof_line =
+        proof.map(|(digest, _)| format!("<!-- repair-claim-proof: sha256:{digest} -->"));
+    let body = proof_line
+        .as_ref()
+        .map_or_else(|| line.clone(), |proof| format!("{line}\n{proof}"));
+    let expected = proof_line
+        .as_deref()
+        .map_or_else(|| vec![line.as_str()], |proof| vec![line.as_str(), proof]);
+    let (comment_id, url) = post_comment(write, repo, pr, &body, &expected)?;
     let record = ClaimRecord {
         repo: repo.to_ascii_lowercase(),
         pr,
@@ -954,19 +1030,25 @@ pub(crate) fn post(
 /// only while that exact comment still holds the claim. A stale record (the
 /// claim expired into another session's re-claim under the same name, was
 /// released, or was taken) posts nothing, since a release by name would end
-/// someone else's claim; the caller just drops the record.
+/// someone else's claim; the caller just drops the record. A later comment by
+/// the same owner, such as `pending-head:`, carries the claim's proof on; one
+/// of `proofs` then shows that the claim is still this worktree's.
 pub(crate) fn release(
     io: &FenceIo<'_>,
     write: Write<'_>,
     repo: &str,
     record: &ClaimRecord,
+    proofs: &[ClaimProofRecord],
 ) -> Result<String, TakeError> {
     let comments = read_comments(io, repo, record.pr).map_err(TakeError)?;
     let held = held_claims_in_records(&comments);
-    if !held
-        .iter()
-        .any(|claim| record.names(repo, record.pr, claim))
-    {
+    let mine = |claim: &HeldClaim| {
+        record.names(repo, record.pr, claim)
+            || claim.owner == record.owner
+                && matches!(&claim.proof, ClaimProof::Digest(digest)
+                    if proofs.iter().any(|proof| proof.matches(repo, record.pr, digest)))
+    };
+    if !held.iter().any(mine) {
         return Ok(format!(
             "comment {} no longer holds {}'s claim on {repo}#{}; posted nothing and dropped this worktree's record",
             record.comment_id, record.owner, record.pr
