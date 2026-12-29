@@ -654,6 +654,62 @@ fn a_repair_kept_during_an_outage_outlives_its_head() {
     }
 }
 
+/// During an outage it is not known which branch is the default one. The repair merged a branch that has
+/// its usual name but is not it.
+#[test]
+fn an_outage_leaves_out_only_what_every_possible_default_branch_holds() {
+    for default in ["master", "develop"] {
+        let world = World::new();
+        let lane = world.lane();
+        let main = git(&lane, &["rev-parse", "main"]);
+        git(&lane, &["checkout", "-q", "-b", "side", "main"]);
+        let side = commit(&lane, "side");
+        git(&lane, &["checkout", "-q", "fix"]);
+        git(&lane, &["merge", "-q", "--no-edit", "side"]);
+        let seen = format!("refs/remotes/origin/{default}");
+        git(&lane, &["update-ref", "refs/remotes/origin/main", &side]);
+        git(&lane, &["update-ref", &seen, &main]);
+        git(&lane, &["symbolic-ref", "refs/remotes/origin/HEAD", &seen]);
+        let fix = commit(&lane, "fix");
+        let away = world.temp.path().join("away.git");
+        std::fs::rename(world.remote(), &away).expect("offline");
+        let record = world.keep_from(&lane, Blocker::NeedsHost, "gates");
+        std::fs::rename(&away, world.remote()).expect("back");
+        let bundle = std::fs::read(world.store().bundle(&record)).expect("bundle");
+        let header = String::from_utf8_lossy(&bundle);
+        assert!(header.contains(&format!("-{main}")), "{default}");
+        assert!(!header.contains(&format!("-{side}")), "{default}");
+        its_head_goes_away(&world, &fix);
+    }
+}
+
+/// A crash between the two files of a commit that is kept again must not cost the stored one.
+#[test]
+fn a_commit_that_is_kept_again_keeps_its_stored_bundle() {
+    let world = World::new();
+    let lane = world.lane();
+    commit(&lane, "fix");
+    for copy in ["second", "third"] {
+        git(world.temp.path(), &["clone", "-q", "lane", copy]);
+    }
+    let copy = |name| world.temp.path().join(name);
+    let old = world.keep(Blocker::NeedsHost);
+    // Now main has a commit that the first bundle holds, so a new bundle is another file.
+    git(
+        &world.remote(),
+        &["update-ref", "refs/heads/main", &world.base],
+    );
+    let path = world.store().bundle(&old);
+    let again = world.keep_from(&copy("second"), Blocker::NeedsHost, "again");
+    assert_eq!(again.commit, old.commit);
+    check_bundle(&old, &path).expect("the old record is still good");
+    // Control: a stored bundle that does not match its record is replaced.
+    std::fs::write(&path, "damaged").expect("write");
+    let new = world.keep_from(&copy("third"), Blocker::NeedsHost, "again");
+    check_bundle(&new, &path).expect("replaced");
+    assert_ne!(new.bundle_sha256, old.bundle_sha256);
+}
+
 /// Files that only GitHub has cannot be bundled during an outage. Nothing is stored then, so the runner
 /// keeps the worktree and asks again.
 #[test]

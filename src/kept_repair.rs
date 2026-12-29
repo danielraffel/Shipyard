@@ -444,8 +444,17 @@ pub(crate) fn publish(
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     }
-    crate::durable_file::replace(&path, &bundle)
-        .map_err(|error| format!("{}: {error}", path.display()))?;
+    // Two files cannot be replaced at once. When the commit is stored already, its bundle stays:
+    // a crash before the record is written would leave the old record with a bundle it refuses.
+    let on_disk = std::fs::read(&path).map(|stored| sha256(&stored)).ok();
+    let mut records = store.of(&record.repo, record.pr).into_iter();
+    match records
+        .find(|old| old.commit == record.commit && Some(&old.bundle_sha256) == on_disk.as_ref())
+    {
+        Some(old) => record.bundle_sha256 = old.bundle_sha256,
+        None => crate::durable_file::replace(&path, &bundle)
+            .map_err(|error| format!("{}: {error}", path.display()))?,
+    }
     store.write(&record)?;
     Ok(record)
 }

@@ -244,11 +244,19 @@ fn seen_default(worktree: &Path, repo: &str, remote: &str) -> Option<String> {
     if origin != remote && !slug.is_some_and(|slug| slug.eq_ignore_ascii_case(repo)) {
         return None;
     }
-    // By name: `origin/HEAD` is local and may point to any branch, also to the pull request's.
-    ["main", "master"].iter().find_map(|name| {
+    let seen = |name: &str| {
         let commit = format!("refs/remotes/origin/{name}^{{commit}}");
         git_ok(git_here(worktree).args(["rev-parse", "--verify", "--quiet", &commit])).ok()
-    })
+    };
+    let named: Vec<String> = ["main", "master"].into_iter().filter_map(seen).collect();
+    if named.is_empty() {
+        return None;
+    }
+    // Which one is the default is not known here, and `origin/HEAD` is local: it may point to any
+    // branch, also to the pull request's. So only what all of them hold is left out.
+    let mut common = git_here(worktree);
+    common.args(["merge-base", "--octopus"]).args(named);
+    git_ok(common.args(seen("HEAD"))).ok()
 }
 
 /// An empty repository at `dir` that reads the objects of others, with no config of theirs.
