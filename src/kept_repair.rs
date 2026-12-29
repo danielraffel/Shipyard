@@ -247,7 +247,7 @@ impl Store {
     /// not the current one then.
     pub(crate) fn save(&self, record: &Record) -> Result<(), String> {
         let _files = self.files()?;
-        if self.kept_again(record) {
+        if self.kept_again(record)? {
             return Err(format!("{} was kept again meanwhile", record.commit));
         }
         self.write(record)
@@ -262,14 +262,25 @@ impl Store {
             .map_err(|error| format!("{}: {error}", self.root.display()))
     }
 
+    /// The stored record of the same commit. An error when one is there and cannot be read: its
+    /// bundle may be the only whole one, so nothing is replaced or removed then.
+    fn stored(&self, record: &Record) -> Result<Option<Record>, String> {
+        let path = self.path(record);
+        let raw = match std::fs::read(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            read => read.unwrap_or_default(),
+        };
+        let stored = serde_json::from_slice::<Record>(&raw).ok();
+        let stored = stored.filter(|stored| stored.schema == SCHEMA);
+        let error = || format!("{}: the kept record cannot be read", path.display());
+        stored.ok_or_else(error).map(Some)
+    }
+
     /// Whether the store now holds the commit of `record` from another `keep`.
-    fn kept_again(&self, record: &Record) -> bool {
-        std::fs::read(self.path(record))
-            .ok()
-            .and_then(|raw| serde_json::from_slice::<Record>(&raw).ok())
-            .is_some_and(|stored| {
-                stored.kept_at != record.kept_at || stored.bundle_sha256 != record.bundle_sha256
-            })
+    fn kept_again(&self, record: &Record) -> Result<bool, String> {
+        Ok(self.stored(record)?.is_some_and(|stored| {
+            stored.kept_at != record.kept_at || stored.bundle_sha256 != record.bundle_sha256
+        }))
     }
 
     fn write(&self, record: &Record) -> Result<(), String> {
@@ -297,7 +308,7 @@ impl Store {
     /// stay when the same commit was kept again meanwhile.
     pub(crate) fn remove(&self, record: &Record) -> Result<(), String> {
         let _files = self.files()?;
-        if self.kept_again(record) {
+        if self.kept_again(record)? {
             return Ok(());
         }
         let path = self.path(record);
@@ -514,8 +525,7 @@ pub(crate) fn publish(
 ) -> Result<Record, String> {
     let (mut record, mut bundle) = (prepared.record, prepared.bundle);
     let _files = store.files()?;
-    let mut stored = store.of(&record.repo, record.pr).into_iter();
-    if let Some(old) = stored.find(|old| old.commit == record.commit) {
+    if let Some(old) = store.stored(&record)? {
         if old.kept_at > record.kept_at {
             return Ok(old);
         }
@@ -563,8 +573,7 @@ pub(crate) fn keep_and_announce(
         }
         lock = store.lock();
         // The pass that held it may have announced or ended the record.
-        let mut stored = store.of(&record.repo, record.pr).into_iter();
-        match stored.find(|stored| stored.commit == record.commit) {
+        match store.stored(&record)? {
             Some(stored) => record = stored,
             None => return Ok(Some((record, Ok(())))),
         }

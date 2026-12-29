@@ -230,6 +230,16 @@ impl World {
         run(&store, &git)
     }
 
+    /// The same with something that happens while the bundle is made.
+    fn during<T>(&self, meanwhile: &dyn Fn(), run: impl FnOnce(&RealGit<'_>) -> T) -> T {
+        let remote = |_: &str| {
+            meanwhile();
+            format!("file://{}", self.remote().display())
+        };
+        let (store, remote) = (&self.store(), &remote);
+        run(&RealGit { store, remote })
+    }
+
     fn retry_at(&self, at: DateTime<Utc>) -> Outcome {
         let read = |_: &str, args: &[String], _: Duration| self.read(args);
         let write = |_: &str, args: &[String]| {
@@ -588,6 +598,12 @@ fn a_commit_that_is_kept_again_does_not_overwrite_the_stored_bundle() {
         std::fs::rename(&aside, path).expect("rename");
     };
     in_the_way(&store.path(&old));
+    // The same with a damaged record, which could be replaced. Its bundle may be the only whole one.
+    let text = std::fs::read(store.path(&old)).expect("read");
+    std::fs::write(store.path(&old), "{").expect("damaged");
+    again().expect_err("it cannot be read");
+    store.remove(&old).expect_err("nor can this");
+    std::fs::write(store.path(&old), text).expect("repaired");
     check_bundle(&old, &store.bundle(&old)).expect("still there");
     let new = again().expect("kept").expect("a commit");
     check_bundle(&new, &store.bundle(&new)).expect("the new one");
@@ -638,7 +654,7 @@ fn late_repair(contains_the_newer: bool) {
     };
     let (mut late, refused) = world.with_git(|_, git| {
         let meanwhile = || keep(git, &current, &head, 1).1.expect("announced");
-        keep(&During(git, &meanwhile), &stale, &world.base, 0)
+        world.during(&meanwhile, |git| keep(git, &stale, &world.base, 0))
     });
     refused.expect_err("it waits");
     let store = world.store();
@@ -672,34 +688,6 @@ fn an_outage_refuses_a_repair_whose_files_the_clone_lacks() {
     assert!(world.store().all().0.is_empty());
     std::fs::rename(&away, world.remote()).expect("back");
     assert!(try_keep().expect("kept").is_some());
-}
-
-/// [`RealGit`] with something that happens while the bundle is made.
-struct During<'a>(&'a RealGit<'a>, &'a dyn Fn());
-
-impl Git for During<'_> {
-    fn bundle(&self, tree: &Path, record: &Record, dir: &Path, to: &Path) -> Result<(), String> {
-        (self.1)();
-        self.0.bundle(tree, record, dir, to)
-    }
-    fn head(&self, tree: &Path) -> Result<String, String> {
-        self.0.head(tree)
-    }
-    fn descends(&self, tree: &Path, base: &str, commit: &str) -> Result<bool, String> {
-        self.0.descends(tree, base, commit)
-    }
-    fn has_push_hook(&self, tree: &Path, commit: &str) -> Result<bool, String> {
-        self.0.has_push_hook(tree, commit)
-    }
-    fn prepare(&self, _: &Record, _: &Path, _: &str) -> Result<tempfile::TempDir, String> {
-        unreachable!("keep pushes nothing")
-    }
-    fn push(&self, _: &Path, _: &Record, _: &str) -> Result<(), String> {
-        unreachable!("keep pushes nothing")
-    }
-    fn remote_head(&self, _: &Path, _: &str) -> Result<String, String> {
-        unreachable!("keep pushes nothing")
-    }
 }
 
 /// A fetch can take minutes. Another repair can be ended meanwhile, the scratch directory is
@@ -741,9 +729,8 @@ fn a_slow_bundle_blocks_no_other_repair_and_does_not_use_up_the_claim() {
     let request = world.request("gate");
     let clock = || later(minutes.get());
     let (record, announced) = world
-        .with_git(|store, git| {
-            let git = During(git, &slow);
-            keep_and_announce(store, &git, &write, &lane, &request, &clock, 0)
+        .during(&slow, |git| {
+            keep_and_announce(&store, git, &write, &lane, &request, &clock, 0)
         })
         .expect("kept")
         .expect("a new commit");
