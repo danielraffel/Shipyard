@@ -800,7 +800,7 @@ impl ExecutionSupervisor {
                 })
                 .collect::<Vec<_>>();
             let cancelled = queue.cancel_pending_jobs_for_drain(&lock, &pending)?;
-            self.merged_pending.clear();
+            self.merged_running.append(&mut self.merged_pending); // Some may run by now.
             for job in &cancelled {
                 let _ = persist_terminal_outcome(job, &self.state_dir);
             }
@@ -3785,19 +3785,19 @@ mod tests {
         let ended = queued_ship_job(temp.path(), "ended", "merged").start();
         let ended = ended.expect("start").complete().expect("complete");
         queue.update(&ended).expect("completed");
-        for id in ["waits", "runs"] {
-            queued_ship_job_on(temp.path(), id, "another", id);
+        queued_ship_job_on(temp.path(), "waits", "another", "waits");
+        for (id, sha) in [("runs", "another"), ("started", "merged")] {
+            let job = queued_ship_job_on(temp.path(), id, sha, id);
+            queue.update(&job.start().expect("start")).expect("running");
         }
-        let runs = queue.get("runs").expect("read").expect("job");
-        let runs = runs.start().expect("start");
-        queue.update(&runs).expect("running");
-        supervisor.merged_pending = vec![proof("waits")];
+        supervisor.merged_pending = vec![proof("waits"), proof("started")];
         supervisor.merged_running = vec![proof("runs"), proof("ended"), proof("gone")];
         supervisor.record_merges().expect("one of them ended");
         assert!(supervisor.merged_pending.is_empty() && supervisor.merged_running.is_empty());
         let job = |queue: &mut Queue, id| queue.get(id).expect("read").expect("job");
         assert_eq!(job(&mut queue, "waits").status, JobStatus::Pending);
         assert!(job(&mut queue, "runs").cancel_requested_at.is_none());
+        assert!(job(&mut queue, "started").cancel_requested_at.is_some());
     }
 
     #[cfg(unix)]
