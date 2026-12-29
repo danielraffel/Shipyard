@@ -420,11 +420,11 @@ synced to disk, and only then comments on the pull request. A failed comment
 does not lose the commit. It refuses a commit that does not descend from
 `--base-head`, and keeps nothing when `HEAD` is that head.
 
-The bundle holds the pull request's own commits and what the repair merged, because
-both branches can be replaced; `keep` fetches the files that the clone lacks. It
-leaves out what the pull request's head already shared with the default branch:
-`resume` and `retry` fetch that from there. When GitHub does not answer it leaves out
-nothing, and a clone that lacks files is refused: keep the worktree and try later.
+The bundle holds the pull request's own commits and what the repair merged; `keep`
+fetches the files that the clone lacks. It leaves out what the pull request's head
+already shared with the default branch, and `resume` and `retry` fetch that from there:
+that branch must refuse force pushes and deletion. When GitHub does not answer it leaves
+out nothing. A clone that lacks files is then refused: keep the worktree and try later.
 
 | `--blocker` | Means | What happens next |
 |---|---|---|

@@ -81,9 +81,9 @@ impl Git for RealGit<'_> {
             &["update-ref", "--no-deref", "HEAD", &record.commit],
             "git update-ref",
         )?;
-        // Only what the pull request had in common with the default branch stays out. The history
-        // that the repair merged goes in, because that branch can be rewound, and so does the pull
-        // request's own, because its author can replace it. Without an answer nothing stays out.
+        // Only what the pull request had in common with the default branch stays out: that branch
+        // must refuse force pushes and deletion. The pull request's own history goes in, because
+        // its author can replace it, and so does what the repair merged. No answer: all goes in.
         let known = main.as_ref().ok().and_then(|_| {
             let args = ["merge-base", &record.base_head, "refs/kept/main"];
             git_ok(git_here(&live).args(args)).ok()
