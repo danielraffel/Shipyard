@@ -384,6 +384,7 @@ fn refusal_text_keeps_words_but_cannot_be_a_verdict_or_terminal_command() {
     assert!(!refuses_verdict_text(&safe));
     assert!(!safe.chars().any(char::is_control));
     // Negative control: ordinary wording needs no loss of useful text.
+    assert_eq!(safe_relay_text("a\u{7f}b"), "a b");
     assert_eq!(
         safe_relay_text("Base branch was modified"),
         "Base branch was modified"

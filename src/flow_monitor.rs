@@ -62,12 +62,16 @@ pub struct Ledger {
     pub pending_digests: BTreeMap<String, Value>,
 }
 
+/// One head alerts for this many different refusal texts and then stays silent,
+/// so no text is ever sent twice and the ledger stays small.
+const MAX_DELIVERED_TEXTS: usize = 8;
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct EnqueueRefusal {
     pub head: String,
     pub message: String,
     pub passes: u8,
-    /// Messages already delivered for this head, oldest first, newest eight.
+    /// Messages already delivered for this head, at most [`MAX_DELIVERED_TEXTS`].
     #[serde(default)]
     pub delivered_texts: Vec<String>,
 }
@@ -115,9 +119,6 @@ impl Ledger {
             };
             if !streak.delivered_texts.iter().any(|text| text == message) {
                 streak.delivered_texts.push(message.to_owned());
-                if streak.delivered_texts.len() > 8 {
-                    streak.delivered_texts.remove(0);
-                }
             }
         }
     }
@@ -462,7 +463,10 @@ fn enqueue_refusal_pass(
             }
             streak.message.clone_from(&message);
             streak.passes = streak.passes.saturating_add(1);
-            if streak.passes >= 2 && !streak.delivered_texts.iter().any(|text| text == &message) {
+            if streak.passes >= 2
+                && streak.delivered_texts.len() < MAX_DELIVERED_TEXTS
+                && !streak.delivered_texts.iter().any(|text| text == &message)
+            {
                 let alert_key = format!("enqueue_refused:{key}");
                 let reason = format!("GitHub refused to enqueue: \"{message}\"");
                 let next_action = pr
@@ -863,16 +867,18 @@ mod tests {
             let message = format!("text {index}");
             ledger = run(&refusal("a", &message), ledger).ledger;
             let result = run(&refusal("a", &message), ledger);
-            assert_eq!(result.alerts.len(), 1, "{message}");
+            // A and B were the first two of the eight.
+            assert_eq!(result.alerts.len(), usize::from(index < 6), "{message}");
             ledger = result.ledger;
-            ledger.attempted(&result.alerts[0].key, true, now);
+            if let Some(alert) = result.alerts.first() {
+                ledger.attempted(&alert.key, true, now);
+            }
         }
         assert_eq!(ledger.enqueue_refusals["o/r#7"].delivered_texts.len(), 8);
-        assert!(
-            !ledger.enqueue_refusals["o/r#7"]
-                .delivered_texts
-                .contains(&"A".to_owned())
-        );
+        ledger = run(&refusal("a", "A"), ledger).ledger;
+        let repeated = run(&refusal("a", "A"), ledger);
+        assert!(repeated.alerts.is_empty(), "A is never sent twice");
+        ledger = repeated.ledger;
         let fresh = run(&refusal("b", "B"), ledger);
         assert!(fresh.alerts.is_empty());
         assert!(

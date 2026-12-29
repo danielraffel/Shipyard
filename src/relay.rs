@@ -576,7 +576,7 @@ pub(crate) fn safe_relay_text(text: &str) -> String {
         .map(|character| {
             let code = character as u32;
             if code <= 0x1f
-                || (0x80..=0x9f).contains(&code)
+                || (0x7f..=0x9f).contains(&code)
                 || (0x202a..=0x202e).contains(&code)
                 || (0x2066..=0x2069).contains(&code)
             {
