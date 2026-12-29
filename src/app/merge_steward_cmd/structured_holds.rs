@@ -63,7 +63,7 @@ pub(super) const INDEX_QUERY: &str = "query($owner:String!,$name:String!){reposi
 /// One read of a held pull request.
 pub(super) const HOLD_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){number state headRefOid labels(first:100){pageInfo{hasNextPage} nodes{name}} comments(last:100){pageInfo{hasPreviousPage} nodes{databaseId createdAt body isMinimized authorAssociation author{__typename login}}} timelineItems(itemTypes:[LABELED_EVENT,UNLABELED_EVENT],last:100){nodes{__typename ... on LabeledEvent{createdAt label{name}} ... on UnlabeledEvent{createdAt label{name}}}}}}}";
 /// One read of a condition's target and the metadata needed to validate it.
-const TARGET_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){defaultBranchRef{name} pullRequest:issueOrPullRequest(number:$number){__typename ... on Issue{number issueState:state closedBy{__typename login}} ... on PullRequest{number state merged baseRefName}}}}";
+const TARGET_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){defaultBranchRef{name} pullRequest:issueOrPullRequest(number:$number){__typename ... on Issue{number issueState:state timelineItems(last:1,itemTypes:[CLOSED_EVENT]){nodes{... on ClosedEvent{actor{__typename login}}}}} ... on PullRequest{number state merged baseRefName}}}}";
 
 /// What the row says about a hold.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -890,7 +890,7 @@ pub(super) fn parse_target(repository: &Value, number: u64) -> Result<TargetStat
                 Some("OPEN") => Ok(TargetState::IssueOpen),
                 Some("CLOSED") => {
                     let closed_by = pull
-                        .pointer("/closedBy")
+                        .pointer("/timelineItems/nodes/0/actor")
                         .ok_or("closed issue has no closer")?;
                     let typename = closed_by.get("__typename").and_then(Value::as_str);
                     let login = closed_by.get("login").and_then(Value::as_str);
@@ -911,7 +911,7 @@ pub(super) fn parse_target(repository: &Value, number: u64) -> Result<TargetStat
             }
         }
         "PullRequest" => {
-            if pull.get("issueState").is_some() || pull.get("closedBy").is_some() {
+            if pull.get("issueState").is_some() || pull.get("timelineItems").is_some() {
                 return Err("pull request response contains issue fields".to_owned());
             }
             let default = repository
