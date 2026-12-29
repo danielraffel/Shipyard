@@ -36,7 +36,8 @@ use crate::queue_scheduler::{AlreadyMergedCancellation, AlreadyMergedObserver};
 use crate::checkout_schedule::{CheckoutSchedule, Jobs};
 use crate::ship::persist_terminal_outcome;
 use crate::worker_process_custody::{
-    ProcessLiveness, related_process_inventory, terminate_child_tree as terminate_owned_child_tree,
+    ProcessLiveness, related_process_inventory, related_process_inventory_since,
+    terminate_child_tree as terminate_owned_child_tree,
 };
 
 /// Absolute deadline for daemon already-merged provider observations.
@@ -49,6 +50,7 @@ const RUNNING_OBSERVATION_RESERVE: StdDuration = StdDuration::from_secs(2);
 const MAX_WORKERS: usize = 1;
 /// A live foreground job reports every 15 seconds.
 const FOREGROUND_SILENT_HOURS: i64 = 24;
+const FOREGROUND_INVENTORY_WAIT: StdDuration = StdDuration::from_mins(10);
 const MAX_METADATA_CONTROLLERS: usize = 4;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -194,6 +196,8 @@ pub struct ExecutionSupervisor {
     /// When to look at the checkouts of daemon jobs and of cancelled foreground jobs again.
     daemon_looks: CheckoutSchedule,
     foreground_looks: CheckoutSchedule,
+    /// Last inventory look that found a related process for a dead foreground job.
+    foreground_inventory_looks: BTreeMap<String, Instant>,
     next_queue_absent_recovery: std::time::Instant,
     queue_absent_recovery_in_flight: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// This host's current boot ([`crate::boot_identity::current`]).
@@ -240,6 +244,7 @@ impl ExecutionSupervisor {
             merge_observer_cwd_cursor: None,
             daemon_looks: CheckoutSchedule::default(),
             foreground_looks: CheckoutSchedule::default(),
+            foreground_inventory_looks: BTreeMap::new(),
             next_queue_absent_recovery: std::time::Instant::now(),
             queue_absent_recovery_in_flight: std::sync::Arc::new(
                 std::sync::atomic::AtomicBool::new(false),
@@ -1071,19 +1076,22 @@ impl ExecutionSupervisor {
     /// Foreground callers can execute without the drain lock. Silence and an
     /// uncontested process inventory must both precede an exact state-lock recheck.
     fn end_dead_foreground_jobs(
-        &self,
+        &mut self,
         queue: &mut Queue,
         request_store: &QueueRequestStore,
     ) -> Result<(), SupervisorError> {
-        self.end_dead_foreground_jobs_with_inventory(
-            queue,
-            request_store,
-            related_process_inventory,
-        )
+        let started_at = queue
+            .get_running()?
+            .into_iter()
+            .map(|job| (job.id, job.started_at))
+            .collect::<BTreeMap<_, _>>();
+        self.end_dead_foreground_jobs_with_inventory(queue, request_store, |job_id, cwd| {
+            related_process_inventory_since(job_id, cwd, started_at.get(job_id).copied().flatten())
+        })
     }
 
     fn end_dead_foreground_jobs_with_inventory(
-        &self,
+        &mut self,
         queue: &mut Queue,
         request_store: &QueueRequestStore,
         mut inventory: impl FnMut(&str, &Path) -> io::Result<Vec<String>>,
@@ -1099,12 +1107,22 @@ impl ExecutionSupervisor {
             if envelope.job_id != job.id || !envelope.is_foreground_owned() {
                 continue;
             }
+            if self
+                .foreground_inventory_looks
+                .get(&job.id)
+                .is_some_and(|last| last.elapsed() < FOREGROUND_INVENTORY_WAIT)
+            {
+                continue;
+            }
             let Ok(related) = inventory(&job.id, &envelope.cwd) else {
                 continue;
             };
             if !related.is_empty() {
+                self.foreground_inventory_looks
+                    .insert(job.id.clone(), Instant::now());
                 continue;
             }
+            self.foreground_inventory_looks.remove(&job.id);
             if let Some(ended) = queue.finalize_dead_foreground_job(&job, Utc::now(), silent)? {
                 persist_terminal_outcome(&ended, &self.state_dir)
                     .map_err(|error| SupervisorError::Outcome(error.to_string()))?;
@@ -3713,7 +3731,7 @@ mod tests {
             }
         }
         let temp = tempfile::tempdir().expect("tempdir");
-        let supervisor = waiting_ships(temp.path(), 0);
+        let mut supervisor = waiting_ships(temp.path(), 0);
         let state = temp.path().join("state");
         let running = silent_foreground_ship(&state, "orphan-child");
         let mut child = OwnedChild(
@@ -3741,6 +3759,12 @@ mod tests {
         assert_eq!(queue.get(&running.id).expect("read"), Some(running.clone()));
         child.0.kill().expect("stop only our child");
         child.0.wait().expect("reap own child");
+        supervisor.foreground_inventory_looks.insert(
+            running.id.clone(),
+            Instant::now()
+                .checked_sub(FOREGROUND_INVENTORY_WAIT + StdDuration::from_secs(1))
+                .expect("earlier inventory look"),
+        );
         supervisor
             .end_dead_foreground_jobs_with_inventory(&mut queue, &store, |_, _| Ok(Vec::new()))
             .expect("end after child exits");
@@ -3752,9 +3776,51 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn related_foreground_inventory_is_throttled_with_a_new_daemon_negative_control() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let state = temp.path().join("state");
+        let running = silent_foreground_ship(&state, "inventory-throttle");
+        let store = QueueRequestStore::new(&state).expect("store");
+        let mut queue = Queue::new(&state).expect("queue");
+        let mut supervisor = waiting_ships(temp.path(), 0);
+        let looks = std::cell::Cell::new(0);
+        let mut related = |_: &str, _: &Path| {
+            looks.set(looks.get() + 1);
+            Ok(vec!["related child".to_owned()])
+        };
+
+        supervisor
+            .end_dead_foreground_jobs_with_inventory(&mut queue, &store, &mut related)
+            .expect("first look");
+        supervisor
+            .end_dead_foreground_jobs_with_inventory(&mut queue, &store, &mut related)
+            .expect("throttled look");
+        // Negative control: a related job is not inventoried again in the next tick.
+        assert_eq!(looks.get(), 1);
+
+        supervisor.foreground_inventory_looks.insert(
+            running.id.clone(),
+            Instant::now()
+                .checked_sub(FOREGROUND_INVENTORY_WAIT + StdDuration::from_secs(1))
+                .expect("earlier inventory look"),
+        );
+        supervisor
+            .end_dead_foreground_jobs_with_inventory(&mut queue, &store, &mut related)
+            .expect("look after ten minutes");
+        assert_eq!(looks.get(), 2);
+
+        let mut new_daemon = waiting_ships(temp.path(), 0);
+        new_daemon
+            .end_dead_foreground_jobs_with_inventory(&mut queue, &store, &mut related)
+            .expect("new daemon look");
+        assert_eq!(looks.get(), 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn silent_foreground_cancel_with_passing_targets_ends_cancelled() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let supervisor = waiting_ships(temp.path(), 0);
+        let mut supervisor = waiting_ships(temp.path(), 0);
         let state = temp.path().join("state");
         let running = silent_foreground_ship(&state, "cancel-passed");
         let mut queue = Queue::new(&state).expect("queue");

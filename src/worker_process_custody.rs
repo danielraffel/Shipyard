@@ -15,6 +15,9 @@ use std::time::Duration;
 #[cfg(unix)]
 use std::time::Instant;
 
+#[cfg(unix)]
+use chrono::{DateTime, Local, NaiveDateTime, TimeZone, Utc};
+
 use wait_timeout::ChildExt;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -38,6 +41,17 @@ pub(crate) enum ProcessLiveness {
 /// receiptless cancellation whose external effect is already authenticated.
 #[cfg(unix)]
 pub(crate) fn related_process_inventory(job_id: &str, cwd: &Path) -> io::Result<Vec<String>> {
+    related_process_inventory_since(job_id, cwd, None)
+}
+
+/// Inventory a checkout for one job, ignoring cwd-only processes that clearly
+/// started before the job. A command line containing the job id always wins.
+#[cfg(unix)]
+pub(crate) fn related_process_inventory_since(
+    job_id: &str,
+    cwd: &Path,
+    job_started_at: Option<DateTime<Utc>>,
+) -> io::Result<Vec<String>> {
     let mut related = Vec::new();
     let ps = Command::new("/bin/ps")
         .args(["-axo", "pid=,ppid=,command="])
@@ -45,10 +59,17 @@ pub(crate) fn related_process_inventory(job_id: &str, cwd: &Path) -> io::Result<
     if !ps.status.success() {
         return Err(io::Error::other("process inventory ps failed"));
     }
+    let mut commands = std::collections::BTreeMap::new();
     for line in String::from_utf8_lossy(&ps.stdout).lines() {
         if line.contains("execution-worker") && line.contains(job_id) {
             related.push(line.trim().to_owned());
         }
+        let mut fields = line.split_whitespace();
+        let Some(pid) = fields.next().and_then(|value| value.parse::<u32>().ok()) else {
+            continue;
+        };
+        let _ppid = fields.next();
+        commands.insert(pid, fields.collect::<Vec<_>>().join(" "));
     }
     let lsof_path = ["/usr/sbin/lsof", "/usr/bin/lsof"]
         .into_iter()
@@ -81,7 +102,25 @@ pub(crate) fn related_process_inventory(job_id: &str, cwd: &Path) -> io::Result<
             if (path == canonical || path.starts_with(&canonical) || deleted_or_descendant)
                 && pid.as_deref() != Some(current_pid.as_str())
             {
-                related.push(format!("pid={} cwd={value}", pid.as_deref().unwrap_or("?")));
+                if job_started_at.is_none() {
+                    related.push(format!("pid={} cwd={value}", pid.as_deref().unwrap_or("?")));
+                    continue;
+                }
+                let Some(pid_text) = pid.as_deref() else {
+                    continue;
+                };
+                let pid_number = pid_text.parse::<u32>().ok();
+                let command = pid_number
+                    .and_then(|number| commands.get(&number))
+                    .map_or("", String::as_str);
+                let process_started = if job_started_at.is_some() && !command.contains(job_id) {
+                    pid_number.and_then(process_started_at)
+                } else {
+                    None
+                };
+                if cwd_process_is_related_to_job(job_id, command, job_started_at, process_started) {
+                    related.push(format!("pid={pid_text} cwd={value}"));
+                }
             }
         }
     }
@@ -90,8 +129,47 @@ pub(crate) fn related_process_inventory(job_id: &str, cwd: &Path) -> io::Result<
     Ok(related)
 }
 
+#[cfg(unix)]
+fn cwd_process_is_related_to_job(
+    job_id: &str,
+    command: &str,
+    job_started_at: Option<DateTime<Utc>>,
+    process_started_at: Option<DateTime<Utc>>,
+) -> bool {
+    if command.contains(job_id) {
+        return true;
+    }
+    let Some(job_started_at) = job_started_at else {
+        return true;
+    };
+    process_started_at
+        .is_none_or(|started| started >= job_started_at - chrono::Duration::seconds(2))
+}
+
+#[cfg(unix)]
+fn process_started_at(pid: u32) -> Option<DateTime<Utc>> {
+    let identity = process_start_identity(pid).ok()??;
+    let text = std::str::from_utf8(&identity).ok()?.trim();
+    let local = NaiveDateTime::parse_from_str(text, "%a %b %e %H:%M:%S %Y").ok()?;
+    Local
+        .from_local_datetime(&local)
+        .single()
+        .map(|time| time.with_timezone(&Utc))
+}
+
 #[cfg(not(unix))]
 pub(crate) fn related_process_inventory(_job_id: &str, _cwd: &Path) -> io::Result<Vec<String>> {
+    Err(io::Error::other(
+        "receiptless orphan process inventory is unsupported on this platform",
+    ))
+}
+
+#[cfg(not(unix))]
+pub(crate) fn related_process_inventory_since(
+    _job_id: &str,
+    _cwd: &Path,
+    _job_started_at: Option<chrono::DateTime<chrono::Utc>>,
+) -> io::Result<Vec<String>> {
     Err(io::Error::other(
         "receiptless orphan process inventory is unsupported on this platform",
     ))
@@ -354,5 +432,40 @@ mod windows_tests {
             process_id_liveness(std::process::id()),
             ProcessLiveness::Unknown
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod unix_tests {
+    use super::*;
+
+    #[test]
+    fn cwd_process_cutoff_has_job_id_and_unreadable_start_controls() {
+        let job_started_at = Utc::now();
+        // Negative control: an old cwd-only process is not related to this job.
+        assert!(!cwd_process_is_related_to_job(
+            "job-42",
+            "editor",
+            Some(job_started_at),
+            Some(job_started_at - chrono::Duration::seconds(3)),
+        ));
+        assert!(cwd_process_is_related_to_job(
+            "job-42",
+            "editor --job-42",
+            Some(job_started_at),
+            Some(job_started_at - chrono::Duration::seconds(3)),
+        ));
+        assert!(cwd_process_is_related_to_job(
+            "job-42",
+            "editor",
+            Some(job_started_at),
+            None,
+        ));
+        assert!(cwd_process_is_related_to_job(
+            "job-42",
+            "editor",
+            Some(job_started_at),
+            Some(job_started_at - chrono::Duration::seconds(1)),
+        ));
     }
 }
