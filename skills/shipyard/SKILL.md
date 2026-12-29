@@ -472,7 +472,9 @@ reason="<text>" placer=<id>`, through the steward's GitHub client. Use it to
 stop a queued PR: converting to draft does not dequeue. It succeeds only after
 a new non-merge queue removal with the PR still open; exit 1 with `NOT
 stopped` means it may still merge, or did. `--until head-changed` fits a plain
-stop. A `manual` queue removal while `shipyard:hold` was on is not counted as an
+stop; `--until released:<owner/repo>@<tag>` waits for a published release (a
+tag or a draft does not count). A row with `check_reason:<cond>` has a met
+condition and a reason that names another PR: decide it by hand. A `manual` queue removal while `shipyard:hold` was on is not counted as an
 ejection. Hold label events are read in a window of their own, the PR's last
 100 label events; a removal with no hold label in that window still counts.
 Conditions:

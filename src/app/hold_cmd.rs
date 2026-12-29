@@ -323,11 +323,15 @@ pub(super) fn place(
     if !state.open {
         return Err(format!("{} is not open", target.label()));
     }
-    let marker = Marker {
+    let mut marker = Marker {
         condition: condition(until, &state.head)?,
         reason: reason.to_owned(),
         placer: placer.to_owned(),
+        only: false,
     };
+    // `hold_command` lets such a reason through only with
+    // `--only-this-condition`; the marker says so, for the steward.
+    marker.only = !other_targets(reason, target, &marker.condition).is_empty();
     let line = marker.render();
     let notes = placing_notes(&github.mode(target, &state.base), &marker.condition);
     let mut report = Report {
@@ -839,6 +843,33 @@ mod tests {
         let comment = &fake.writes.borrow()[1];
         assert!(comment.contains("the merge steward removes `shipyard:hold`"));
         assert!(comment.contains("only an issue that the fleet App closes counts"));
+    }
+
+    #[test]
+    fn a_release_hold_s_comment_says_what_counts_as_published() {
+        let fake = Fake::new(true, false);
+        let until = "released:acme/app@v1.2.0";
+        place(&fake, &target(), until, "after the release", "lead", false).expect("placed");
+        let comment = &fake.writes.borrow()[1];
+        assert!(comment.contains("not the tag alone and not a draft"));
+        assert!(comment.contains("until=released:acme/app@v1.2.0 "));
+        assert!(!comment.contains("only=yes"));
+    }
+
+    /// `hold_command` refuses this reason without `--only-this-condition`.
+    #[test]
+    fn a_confirmed_reason_is_marked_for_the_steward() {
+        let fake = Fake::new(true, false);
+        place(
+            &fake,
+            &target(),
+            "merged:o/r#5",
+            "also acme/engine#9",
+            "lead",
+            false,
+        )
+        .expect("placed");
+        assert!(fake.writes.borrow()[1].ends_with(" placer=lead only=yes"));
     }
 
     #[test]
