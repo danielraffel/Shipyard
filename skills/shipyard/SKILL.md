@@ -347,6 +347,7 @@ sources are shown as unavailable, without failing the report. Older snapshots
 without full fleet rows are marked incomplete.
 
 Before guessing what to work on, read the steward's own answer:
+An `enqueue_refused:` next action quotes GitHub's refusal and names the repair; when a required status check is expected, make the newest run report that check and correct the workflow. Two consecutive refusals of an approved, green head raise one lead alert per message through the existing flow monitor relay, up to eight delivered messages per head, even if GitHub names a passing condition. The steward retries on each pass without changing who admits the pull request.
 `shipyard next [--repo R] [--json]` lists the five pull requests closest to
 mergeable (stack bases first, then approved green, approved pending, green
 needing review; a stack base must itself be approved to rank first), each

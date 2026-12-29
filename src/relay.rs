@@ -565,6 +565,36 @@ pub(crate) fn quotable(text: &str) -> Option<&str> {
         .then_some(text)
 }
 
+static RELAY_MARKER: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+static RELAY_SESSION: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+
+/// Keep contributor-controlled text readable in a relay message without
+/// letting it look like a verdict or carry terminal control characters.
+pub(crate) fn safe_relay_text(text: &str) -> String {
+    let mut safe: String = crate::diagnostics::strip_ansi_and_groups(text)
+        .chars()
+        .map(|character| {
+            let code = character as u32;
+            if code <= 0x1f
+                || (0x7f..=0x9f).contains(&code)
+                || (0x202a..=0x202e).contains(&code)
+                || (0x2066..=0x2069).contains(&code)
+            {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect();
+    let marker = RELAY_MARKER.get_or_init(|| {
+        Regex::new(r"(?i)(verdict|reviewed|post-merge)\s*:").expect("relay marker regex")
+    });
+    safe = marker.replace_all(&safe, "$1 -").into_owned();
+    let session = RELAY_SESSION
+        .get_or_init(|| Regex::new(r"(?i)<!--\s*session\s*:").expect("relay session regex"));
+    session.replace_all(&safe, "session -").into_owned()
+}
+
 /// A comment author whose verdict or claim the relay repeats: a repository
 /// owner, member or collaborator, or a GitHub App (the fleet's reviewers and
 /// lanes post through one). Outside contributors are not.
