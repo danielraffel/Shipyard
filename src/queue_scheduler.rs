@@ -230,6 +230,25 @@ impl AlreadyMergedObserver {
         })
     }
 
+    /// The jobs for which GitHub answered, and when. A failed or skipped question is no answer.
+    pub(crate) fn answers(
+        &self,
+        jobs: &[Job],
+        request_store: &QueueRequestStore,
+    ) -> Vec<(String, Instant)> {
+        let answer = |job: &Job| {
+            let envelope = request_store.load(&job.id).ok().flatten()?;
+            let QueuedExecutionRequest::Ship(request) = envelope.request else {
+                return None;
+            };
+            let key = (canonical_repository(&request.repo), request.pr);
+            let cached = self.observations.get(&key)?;
+            (!matches!(cached.result, MergedPrObservation::Unknown))
+                .then(|| (job.id.clone(), cached.observed_at))
+        };
+        jobs.iter().filter_map(answer).collect()
+    }
+
     pub(crate) fn observe_pending_with(
         &mut self,
         jobs: &[Job],

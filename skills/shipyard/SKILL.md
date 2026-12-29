@@ -624,6 +624,12 @@ running job every 30 seconds. A job that is added, changed or about to start get
 a new look at once, so a merged pull request can stay in the list for up to ten
 minutes, and its job still does not start.
 
+A ship job starts only when GitHub answered for that job within the last 45
+seconds. Without an answer it is asked again every 30 seconds, and after two
+minutes the job starts all the same, so an outage of GitHub delays a start and
+does not stop it. A merge that was found while another process held the queue is
+kept, and its job does not start. Run jobs do not wait for an answer.
+
 ## Local commands that cannot start are deferred
 
 The local executor treats exit 75 (`EX_TEMPFAIL`) as a start deferral, because
