@@ -347,6 +347,7 @@ sources are shown as unavailable, without failing the report. Older snapshots
 without full fleet rows are marked incomplete.
 
 Before guessing what to work on, read the steward's own answer:
+An `enqueue_refused:` next action quotes GitHub's refusal and names the repair; when a required status check is expected, make the newest run report that check and correct the workflow. Two consecutive refusals of an approved, green head raise one lead alert per message through the existing flow monitor relay, up to eight delivered messages per head, even if GitHub names a passing condition. The steward retries on each pass without changing who admits the pull request.
 `shipyard next [--repo R] [--json]` lists the five pull requests closest to
 mergeable (stack bases first, then approved green, approved pending, green
 needing review; a stack base must itself be approved to rank first), each
@@ -617,6 +618,18 @@ time. The queue's locked mutation helpers save the file only when the serialized
 job list changes. An empty pending cancellation request skips the queue read.
 A nonempty request can still save the file if it trims terminal jobs, even when
 no pending job matches.
+
+The supervisor reads the git state of a waiting job's checkout one minute after
+the last look, then after twice that wait, up to ten minutes. When it has no answer
+from GitHub about each waiting job, and for a running job, it looks after 30 seconds.
+A job that is added, changed or about to start gets a new look at once, so a merged
+pull request can stay in the list for ten minutes, and its job still does not start.
+
+A ship job starts only when GitHub answered for that job within the last 45
+seconds. Without an answer it is asked again every 30 seconds, and after two
+minutes the job starts all the same, so an outage of GitHub delays a start and
+does not stop it. A merge that was found while another process held the queue is
+kept, and its job does not start. Run jobs do not wait for an answer.
 
 ## Local commands that cannot start are deferred
 
