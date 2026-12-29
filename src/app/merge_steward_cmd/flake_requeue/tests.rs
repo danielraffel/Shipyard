@@ -35,6 +35,7 @@ fn verdict(group: &str, check: &str, tests: &[&str]) -> EnvironmentRequeue {
             reading: StepReading::NoSignature,
             infra: None,
             failed_tests: tests.iter().map(|test| (*test).to_owned()).collect(),
+            follow_on: false,
         }],
         attribution: vec![CheckAttribution {
             check: check.to_owned(),
