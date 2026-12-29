@@ -42,6 +42,15 @@ fn commit(dir: &Path, file: &str) -> String {
     git(dir, &["rev-parse", "HEAD"])
 }
 
+/// Two commits, each with another version of `file`.
+fn two_versions(dir: &Path, file: &str) {
+    for text in ["first", "second"] {
+        std::fs::write(dir.join(file), text).expect("write");
+        git(dir, &["add", "-A"]);
+        git(dir, &["commit", "-q", "-m", text]);
+    }
+}
+
 /// Store `HEAD` of `lane` without announcing it.
 fn keep(
     store: &Store,
@@ -135,6 +144,14 @@ impl World {
             &["clone", "-q", "-b", "fix", &url, "next"],
         );
         self.temp.path().join("next")
+    }
+
+    /// A clone that has only the files it checks out.
+    fn partial_clone(&self, name: &str) -> PathBuf {
+        let url = format!("file://{}", self.remote().display());
+        let args = ["clone", "-q", "--filter=blob:none", "-b", "fix", &url, name];
+        git(self.temp.path(), &args);
+        self.temp.path().join(name)
     }
 
     fn state(&self) -> PathBuf {
@@ -437,20 +454,11 @@ fn a_repair_that_merged_main_in_a_partial_clone_is_kept_and_restored() {
     // Two versions of a file on main: the merge checks out the second, so the clone never gets the first.
     let author = world.lane();
     git(&author, &["checkout", "-q", "main"]);
-    std::fs::write(author.join("late"), "first").expect("write");
-    git(&author, &["add", "-A"]);
-    git(&author, &["commit", "-q", "-m", "first"]);
-    let first = git(&author, &["rev-parse", "HEAD:late"]);
-    std::fs::write(author.join("late"), "second").expect("write");
-    git(&author, &["commit", "-q", "-a", "-m", "second"]);
+    two_versions(&author, "late");
+    let first = git(&author, &["rev-parse", "HEAD~:late"]);
     git(&author, &["push", "-q", "origin", "main"]);
     let url = format!("file://{}", world.remote().display());
-    let clone = |name: &str| {
-        let args = ["clone", "-q", "--filter=blob:none", "-b", "fix", &url, name];
-        git(world.temp.path(), &args);
-        world.temp.path().join(name)
-    };
-    let lane = clone("partial");
+    let lane = world.partial_clone("partial");
     commit(&lane, "repair");
     git(&lane, &["merge", "-q", "--no-edit", "origin/main"]);
     let missing = git(&lane, &["rev-list", "--objects", "--missing=print", "HEAD"]);
@@ -553,24 +561,9 @@ fn a_repair_that_cannot_be_restored_is_refused_and_not_announced() {
     let world = World::new();
     let author = world.lane();
     git(&author, &["checkout", "-q", "main"]);
-    std::fs::write(author.join("late"), "first").expect("write");
-    git(&author, &["add", "-A"]);
-    git(&author, &["commit", "-q", "-m", "first"]);
-    std::fs::write(author.join("late"), "second").expect("write");
-    git(&author, &["commit", "-q", "-a", "-m", "second"]);
+    two_versions(&author, "late");
     git(&author, &["push", "-q", "origin", "main"]);
-    let url = format!("file://{}", world.remote().display());
-    let args = [
-        "clone",
-        "-q",
-        "--filter=blob:none",
-        "-b",
-        "fix",
-        &url,
-        "partial",
-    ];
-    git(world.temp.path(), &args);
-    let lane = world.temp.path().join("partial");
+    let lane = world.partial_clone("partial");
     git(&lane, &["merge", "-q", "--no-edit", "origin/main"]);
     git(&author, &["push", "-q", "-f", "origin", "main~2:main"]);
     git(&world.remote(), &["prune", "--expire=now"]);
@@ -602,17 +595,11 @@ fn a_kept_repair_outlives_the_head_it_was_made_on() {
 fn a_repair_kept_from_a_partial_clone_outlives_its_head() {
     let mut world = World::new();
     let author = world.lane();
-    for text in ["first", "second"] {
-        std::fs::write(author.join("two"), text).expect("write");
-        git(&author, &["commit", "-q", "-a", "-m", text]);
-    }
+    two_versions(&author, "two");
     git(&author, &["push", "-q", "origin", "fix"]);
     world.base = git(&author, &["rev-parse", "HEAD"]);
     outlives_its_head(&world, |world| {
-        let url = format!("file://{}", world.remote().display());
-        let args = ["clone", "-q", "--filter=blob:none", "-b", "fix"];
-        git(world.temp.path(), &[&args[..], &[&url, "partial"]].concat());
-        let lane = world.temp.path().join("partial");
+        let lane = world.partial_clone("partial");
         let missing = git(&lane, &["rev-list", "--objects", "--missing=print", "HEAD"]);
         assert!(missing.contains('?'), "{missing}");
         // What it lacks comes from the repository of the pull request.
@@ -624,7 +611,8 @@ fn a_repair_kept_from_a_partial_clone_outlives_its_head() {
 /// The same during an outage: the clone's own view of main is all that may be left out.
 #[test]
 fn a_repair_kept_during_an_outage_outlives_its_head() {
-    for case in ["", "a fork", "HEAD is the fix", "main is the fix"] {
+    let cases = ["", "a fork", "HEAD is the fix", "main is the fix"];
+    for case in cases.into_iter().chain(["master", "develop"]) {
         let world = World::new();
         let lane = world.lane();
         let main = git(&lane, &["rev-parse", "main"]);
@@ -634,7 +622,21 @@ fn a_repair_kept_during_an_outage_outlives_its_head() {
             "a fork" => git(&lane, &["remote", "set-url", "origin", "/fork"]),
             "HEAD is the fix" => git(&lane, &["symbolic-ref", "refs/remotes/origin/HEAD", fix]),
             "main is the fix" => git(&lane, &["update-ref", "refs/remotes/origin/main", fix]),
-            _ => String::new(),
+            "" => String::new(),
+            // This is the default branch. Main is another one, which the repair merged.
+            default => {
+                git(&lane, &["checkout", "-q", "-b", "side", "main"]);
+                let side = commit(&lane, "side");
+                git(&lane, &["update-ref", "refs/remotes/origin/main", &side]);
+                git(&lane, &["checkout", "-q", "fix"]);
+                git(&lane, &["merge", "-q", "--no-edit", "side"]);
+                let default = format!("refs/remotes/origin/{default}");
+                git(&lane, &["update-ref", &default, &main]);
+                git(
+                    &lane,
+                    &["symbolic-ref", "refs/remotes/origin/HEAD", &default],
+                )
+            }
         };
         let leaves_out_main = !matches!(case, "a fork" | "main is the fix");
         let fix = commit(&lane, "fix");
@@ -650,35 +652,6 @@ fn a_repair_kept_during_an_outage_outlives_its_head() {
             "{case}"
         );
         assert!(!header.contains(&format!("-{}", world.base)), "{case}");
-        its_head_goes_away(&world, &fix);
-    }
-}
-
-/// During an outage it is not known which branch is the default one. The repair merged a branch that has
-/// its usual name but is not it.
-#[test]
-fn an_outage_leaves_out_only_what_every_possible_default_branch_holds() {
-    for default in ["master", "develop"] {
-        let world = World::new();
-        let lane = world.lane();
-        let main = git(&lane, &["rev-parse", "main"]);
-        git(&lane, &["checkout", "-q", "-b", "side", "main"]);
-        let side = commit(&lane, "side");
-        git(&lane, &["checkout", "-q", "fix"]);
-        git(&lane, &["merge", "-q", "--no-edit", "side"]);
-        let seen = format!("refs/remotes/origin/{default}");
-        git(&lane, &["update-ref", "refs/remotes/origin/main", &side]);
-        git(&lane, &["update-ref", &seen, &main]);
-        git(&lane, &["symbolic-ref", "refs/remotes/origin/HEAD", &seen]);
-        let fix = commit(&lane, "fix");
-        let away = world.temp.path().join("away.git");
-        std::fs::rename(world.remote(), &away).expect("offline");
-        let record = world.keep_from(&lane, Blocker::NeedsHost, "gates");
-        std::fs::rename(&away, world.remote()).expect("back");
-        let bundle = std::fs::read(world.store().bundle(&record)).expect("bundle");
-        let header = String::from_utf8_lossy(&bundle);
-        assert!(header.contains(&format!("-{main}")), "{default}");
-        assert!(!header.contains(&format!("-{side}")), "{default}");
         its_head_goes_away(&world, &fix);
     }
 }
@@ -716,16 +689,10 @@ fn a_commit_that_is_kept_again_keeps_its_stored_bundle() {
 fn an_outage_refuses_a_repair_whose_files_the_clone_lacks() {
     let mut world = World::new();
     let author = world.lane();
-    for text in ["first", "second"] {
-        std::fs::write(author.join("two"), text).expect("write");
-        git(&author, &["commit", "-q", "-a", "-m", text]);
-    }
+    two_versions(&author, "two");
     git(&author, &["push", "-q", "origin", "fix"]);
     world.base = git(&author, &["rev-parse", "HEAD"]);
-    let url = format!("file://{}", world.remote().display());
-    let args = ["clone", "-q", "--filter=blob:none", "-b", "fix"];
-    git(world.temp.path(), &[&args[..], &[&url, "partial"]].concat());
-    let lane = world.temp.path().join("partial");
+    let lane = world.partial_clone("partial");
     commit(&lane, "fix");
     let request = KeepRequest {
         repo: REPO,
