@@ -209,25 +209,36 @@ fn new_claim_secret(verb: &str) -> Result<([u8; 32], String), CliFailure> {
 const MAX_SECRETS: usize = 8;
 
 /// Post a claim or a take through `post`, which gets the digest of a new
-/// secret. The secret is on disk before the comment exists, beside the earlier
-/// ones, so whatever fails afterwards this worktree can still prove a claim
-/// that reached GitHub. A confirmed comment drops the earlier ones.
+/// secret and a write that stores it first. The secret is on disk before the
+/// comment exists, beside the earlier ones, so whatever fails afterwards this
+/// worktree can still prove a claim that reached GitHub. A refusal before the
+/// write stores nothing. A confirmed comment drops the earlier ones, so the
+/// oldest secret is the last confirmed claim's and is never the one dropped.
 fn with_new_proof(
     cwd: &Path,
     repo: &str,
     pr: u64,
     verb: &str,
-    post: impl FnOnce(&str) -> Result<(ClaimRecord, String), crate::claim_fence::TakeError>,
+    write: crate::claim_fence::Write<'_>,
+    post: impl FnOnce(
+        &str,
+        crate::claim_fence::Write<'_>,
+    ) -> Result<(ClaimRecord, String), crate::claim_fence::TakeError>,
 ) -> Result<(ClaimRecord, String), CliFailure> {
     let (secret, digest) = new_claim_secret(verb)?;
     let refused = |error: String| CliFailure::new(1, format!("claim {verb} refused: {error}"));
     let path = claim_proof_path(cwd, repo, pr).map_err(&refused)?;
     let mut secrets = vec![secret];
     secrets.extend(read_secrets(&path));
-    secrets.truncate(MAX_SECRETS);
-    write_claim_proof(&path, &secrets)
-        .map_err(|error| refused(format!("the proof could not be stored: {error}")))?;
-    let (record, posted) = post(&digest).map_err(|error| refused(error.0))?;
+    if secrets.len() > MAX_SECRETS {
+        secrets.drain(MAX_SECRETS - 1..secrets.len() - 1);
+    }
+    let storing_write = |repo: &str, args: &[String]| {
+        write_claim_proof(&path, &secrets)
+            .map_err(|error| format!("the proof could not be stored: {error}"))?;
+        write(repo, args)
+    };
+    let (record, posted) = post(&digest, &storing_write).map_err(|error| refused(error.0))?;
     // Only tidying: the new secret is stored already.
     let _ = write_claim_proof(&path, &[secret]);
     write_record(cwd, &record).map_err(|error| {
@@ -254,7 +265,7 @@ fn post_proven_claim(
     until: chrono::DateTime<Utc>,
 ) -> Result<(ClaimRecord, String), CliFailure> {
     let held = read_claim_proofs(cwd, repo, pr);
-    with_new_proof(cwd, repo, pr, "post", |digest| {
+    with_new_proof(cwd, repo, pr, "post", write, |digest, write| {
         post_with_proof(io, write, repo, pr, owner, until, Some((digest, &held)))
     })
 }
@@ -270,7 +281,7 @@ fn take_proven_claim(
     from: &str,
     reason: &str,
 ) -> Result<String, CliFailure> {
-    with_new_proof(cwd, repo, pr, "take", |digest| {
+    with_new_proof(cwd, repo, pr, "take", write, |digest, write| {
         take(io, write, env, repo, pr, from, reason, Some(digest))
     })
     .map(|(_, posted)| posted)
