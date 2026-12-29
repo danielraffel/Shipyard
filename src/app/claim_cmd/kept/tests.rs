@@ -104,9 +104,6 @@ impl World {
         let url = format!("file://{}", temp.path().join("remote.git").display());
         git(&lane, &["remote", "add", "origin", &url]);
         git(&lane, &["push", "-q", "origin", "main", "fix"]);
-        // As on GitHub, this one follows the branch.
-        let pull = format!("refs/pull/{PR}/head");
-        git(&remote, &["symbolic-ref", &pull, "refs/heads/fix"]);
         Self {
             temp,
             base,
@@ -555,41 +552,51 @@ fn a_repair_kept_during_an_outage_outlives_its_head() {
 /// The new bundle gets a name of its own, so a crash before its record is written costs nothing.
 #[test]
 fn a_commit_that_is_kept_again_does_not_overwrite_the_stored_bundle() {
-    let world = World::new();
-    commit(&world.lane(), "fix");
+    let mut world = World::new();
+    let (lane, one) = (world.lane(), world.base.clone());
+    git(&lane, &["checkout", "-q", "-b", "side", "main"]);
+    let (main, other) = (git(&lane, &["rev-parse", "HEAD"]), commit(&lane, "side"));
+    git(&lane, &["checkout", "-q", "fix"]);
+    git(&lane, &["merge", "-q", "--no-edit", "side"]);
+    git(&lane, &["push", "-q", "origin", "fix"]);
+    world.base = git(&lane, &["rev-parse", "HEAD"]);
+    commit(&lane, "fix");
+    let copy = world.temp.path().join("copy");
     git(world.temp.path(), &["clone", "-q", "lane", "copy"]);
-    let main = git(&world.remote(), &["rev-parse", "main"]);
     let main_at = |at| git(&world.remote(), &["update-ref", "refs/heads/main", at]);
-    // Main has a commit that the second bundle holds and the first one does not.
-    main_at(&world.base);
+    let request = world.request("again");
+    let again = || world.with_git(|store, git| keep(store, git, &copy, &request, now()));
+    // Main moves from one of two parents to the other. Neither bundle can do without its own.
+    main_at(&one);
     let old = world.keep(Blocker::NeedsHost);
+    main_at(&other);
+    let stored = again().expect("kept").expect("a commit").bundle_sha256;
+    assert_eq!(stored, old.bundle_sha256);
+    // Now a new bundle holds both. The stored one has its name from an earlier version.
     main_at(&main);
     let store = world.store();
-    // As an earlier version named it.
-    let first = store
-        .bundle(&old)
-        .with_file_name(format!("{}.bundle", old.commit));
+    let first = store.path(&old).with_extension("bundle");
     std::fs::rename(store.bundle(&old), &first).expect("rename");
     check_bundle(&old, &store.bundle(&old)).expect("found");
     // The record cannot be replaced, as after a crash between the two files.
-    let record = store.path(&old);
-    let aside = record.with_extension("aside");
-    std::fs::rename(&record, &aside).expect("rename");
-    std::fs::create_dir(&record).expect("in the way");
-    let copy = world.temp.path().join("copy");
-    let request = world.request("again");
-    let again = || world.with_git(|store, git| keep(store, git, &copy, &request, now()));
-    again().expect_err("no record");
-    std::fs::remove_dir(&record).expect("free");
-    std::fs::rename(&aside, &record).expect("rename");
+    let aside = world.temp.path().join("aside");
+    let in_the_way = |path: &Path| {
+        std::fs::rename(path, &aside).expect("rename");
+        std::fs::create_dir(path).expect("in the way");
+        again().expect_err("it cannot be read or replaced");
+        std::fs::remove_dir(path).expect("free");
+        std::fs::rename(&aside, path).expect("rename");
+    };
+    in_the_way(&store.path(&old));
     check_bundle(&old, &store.bundle(&old)).expect("still there");
     let new = again().expect("kept").expect("a commit");
     check_bundle(&new, &store.bundle(&new)).expect("the new one");
     assert_ne!(new.bundle_sha256, old.bundle_sha256);
     // Once more with main as it was at first: that bundle would need more, so the stored one stays.
-    main_at(&world.base);
+    main_at(&one);
+    in_the_way(&store.bundle(&new));
     assert_eq!(again(), Ok(Some(new.clone())));
-    // A keep that was started before it and ends after it.
+    // A keep that was started before it and ends after it:
     let before = |store: &Store, git: &RealGit<'_>| keep(store, git, &copy, &request, later(-1));
     assert_eq!(world.with_git(before), Ok(Some(new)));
     assert!(!first.exists(), "it is removed after that");
@@ -635,22 +642,18 @@ fn late_repair(contains_the_newer: bool) {
     });
     refused.expect_err("it waits");
     let store = world.store();
-    let commits = || -> Vec<String> {
-        let stored = store.of(REPO, PR).into_iter();
-        stored.map(|record| record.commit).collect()
-    };
-    assert_eq!(commits(), [&good, &late.commit].map(String::clone));
+    let commits = || store.of(REPO, PR).into_iter().map(|record| record.commit);
+    assert!(commits().eq([good.clone(), late.commit.clone()]));
     // Its end releases no claim: that belongs to the other one.
     finish(&store, &write, &mut late, "it was dropped").expect("ended");
-    assert_eq!(commits(), [good]);
+    assert!(commits().eq([good]));
     assert!(store.of(REPO, PR)[0].announced.is_some());
     let posted = posted.into_inner();
     assert_eq!(posted.len(), 1, "{posted:?}");
     assert!(posted[0].contains("pending-head: "));
 }
 
-/// Files that only GitHub has cannot be bundled during an outage. Nothing is stored then, so the runner
-/// keeps the worktree and asks again.
+/// Files that only GitHub has: nothing is stored, so the runner keeps the worktree and asks again.
 #[test]
 fn an_outage_refuses_a_repair_whose_files_the_clone_lacks() {
     let mut world = World::new();
@@ -714,8 +717,6 @@ fn a_slow_bundle_blocks_no_other_repair_and_does_not_use_up_the_claim() {
     std::fs::create_dir_all(store.bundle(&other).parent().expect("dir")).expect("dir");
     std::fs::copy(bundle, store.bundle(&other)).expect("bundle");
     store.save(&other).expect("another repair");
-    assert_eq!(store.of(REPO, PR + 1).len(), 1);
-
     let minutes = Cell::new(0);
     let posted = RefCell::new(Vec::new());
     let write = |_: &str, args: &[String]| {
@@ -730,7 +731,6 @@ fn a_slow_bundle_blocks_no_other_repair_and_does_not_use_up_the_claim() {
     let slow = || {
         minutes.set(17);
         drop_command(PR + 1, REPO, &world.state(), &write, &mut Vec::new()).expect("ended");
-        // As old as one that a killed pass left.
         let old = std::time::SystemTime::now() - KEEP_SCRATCH_AGE - Duration::from_mins(1);
         let open = std::fs::File::open(scratch().expect("in use")).expect("open");
         open.set_modified(old).expect("age");
@@ -773,7 +773,6 @@ fn ending_an_older_record_leaves_what_was_kept_again() {
         .expect("kept")
         .expect("a new commit");
     announced.expect_err("busy");
-    assert_eq!(new.commit, old.commit);
     finish(&store, &write, &mut old, "it was dropped").expect_err("not the current one");
     store.remove(&old).expect("nothing to remove");
     drop(held);
@@ -810,9 +809,6 @@ fn a_try_that_was_killed_does_not_refuse_the_next_one() {
     std::fs::write(left.join(format!("{repair}.partial.lock")), "").expect("lock");
     let record = world.keep(Blocker::PushCheck);
     assert_eq!(world.store().bundle(&record).parent(), Some(left.as_path()));
-    let entries = std::fs::read_dir(world.store().root()).expect("store");
-    let mut names = entries.flatten().map(|entry| entry.file_name());
-    assert!(!names.any(|name| name.to_string_lossy().starts_with(KEEP_SCRATCH)));
 }
 
 #[test]

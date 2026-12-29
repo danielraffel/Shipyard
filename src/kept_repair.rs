@@ -212,10 +212,14 @@ impl Store {
         }
     }
 
-    /// What the bundle of a stored record holds, if it is there and whole.
-    fn intact(&self, record: &Record) -> Option<Vec<u8>> {
-        let bytes = std::fs::read(self.bundle(record)).ok()?;
-        (sha256(&bytes) == record.bundle_sha256).then_some(bytes)
+    /// What the bundle of a stored record holds. `None` when it is certain that it is gone or damaged.
+    fn intact(&self, record: &Record) -> Result<Option<Vec<u8>>, String> {
+        let path = self.bundle(record);
+        match std::fs::read(&path) {
+            Ok(bytes) => Ok((sha256(&bytes) == record.bundle_sha256).then_some(bytes)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(format!("{}: {error}", path.display())),
+        }
     }
 
     pub(crate) fn path(&self, record: &Record) -> PathBuf {
@@ -491,17 +495,17 @@ pub(crate) fn builds_on(bundle: &[u8]) -> Option<Vec<String>> {
         .collect()
 }
 
-/// Whether everything that `bundle` needs from GitHub is history that `other` needs too.
+/// Whether everything that `bundle` needs from GitHub is surely history that `other` needs too.
 fn needs_no_more(git: &dyn Git, worktree: &Path, bundle: &[u8], other: &[u8]) -> bool {
-    let (Some(needs), Some(others)) = (builds_on(bundle), builds_on(other)) else {
-        return false;
-    };
     let within = |need: &str, other: &String| git.descends(worktree, need, other) == Ok(true);
-    (needs.iter()).all(|need| others.iter().any(|other| within(need, other)))
+    let both = builds_on(bundle).zip(builds_on(other));
+    both.is_some_and(|(needs, others)| {
+        (needs.iter()).all(|need| others.iter().any(|other| within(need, other)))
+    })
 }
 
 /// Put a prepared commit into the store, unless a later `keep` of the same commit did so. It is
-/// on disk before this returns. A stored bundle that needs no more than the new one stays.
+/// on disk before this returns. A stored bundle stays unless the new one surely needs no more.
 pub(crate) fn publish(
     store: &Store,
     git: &dyn Git,
@@ -515,8 +519,8 @@ pub(crate) fn publish(
         if old.kept_at > record.kept_at {
             return Ok(old);
         }
-        if let Some(bytes) = store.intact(&old)
-            && needs_no_more(git, worktree, &bytes, &bundle)
+        if let Some(bytes) = store.intact(&old)?
+            && !needs_no_more(git, worktree, &bundle, &bytes)
         {
             (record.bundle_sha256, bundle) = (old.bundle_sha256, bytes);
         }
@@ -568,11 +572,11 @@ pub(crate) fn keep_and_announce(
     let announced = lock.and_then(|_lock| {
         // A stored repair ends only when it was started earlier, its own commit is an ancestor of
         // this one, and this bundle needs no more from GitHub: nothing is lost. Any other stays.
-        let bundle = store.intact(&record).ok_or("its bundle is damaged")?;
+        let bundle = store.intact(&record)?.ok_or("its bundle is damaged")?;
         for old in store.of(&record.repo, record.pr) {
             if old.kept_at < record.kept_at
                 && git.descends(worktree, &old.commit, &record.commit) == Ok(true)
-                && (store.intact(&old))
+                && (store.intact(&old)?)
                     .is_none_or(|old| needs_no_more(git, worktree, &bundle, &old))
             {
                 finish_current(store, write, &old, "replaced by a newer kept repair")?;

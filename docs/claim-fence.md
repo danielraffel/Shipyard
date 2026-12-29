@@ -487,7 +487,7 @@ A record ends when `claim kept` or `claim retry` finds that the pull request
 contains the commit, has merged, or has been closed for 30 days: it posts
 `repair-claim-released: repair-lane/kept`, deletes the bundle and stops listing
 it. A pull request that GitHub cannot answer for still counts as kept. `claim keep`
-ends the earlier commits that the new one contains, unless their bundles need less from
+ends the earlier commits that the new one contains, when its bundle needs no more from
 GitHub. Only the one started last is announced and retried; the next follows it.
 
 What the runner that owns the lanes has to do:
