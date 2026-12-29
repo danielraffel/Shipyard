@@ -619,8 +619,8 @@ A nonempty request can still save the file if it trims terminal jobs, even when
 no pending job matches.
 
 The supervisor reads the git state of a waiting job's checkout one minute after
-the last look, then after twice that wait, up to ten minutes. When GitHub gave no
-answer about a waiting job, and for a running job, it looks again after 30 seconds.
+the last look, then after twice that wait, up to ten minutes. When it has no answer
+from GitHub about each waiting job, and for a running job, it looks after 30 seconds.
 A job that is added, changed or about to start gets a new look at once, so a merged
 pull request can stay in the list for ten minutes, and its job still does not start.
 

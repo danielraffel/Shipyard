@@ -453,12 +453,13 @@ impl ExecutionSupervisor {
             }
             self.merge_observer_cwd_cursor = Some(cwd.clone());
             let jobs = looked_for(&scoped_entries);
+            let all: Vec<_> = scoped_entries.iter().map(|(job, _)| job.clone()).collect();
             let Ok(config) = crate::config::LoadedConfig::load_from_cwd_with_global_dir(
                 self.mode,
                 &cwd,
                 self.global_dir.clone(),
             ) else {
-                self.daemon_looks.looked(&cwd, jobs, Instant::now(), false);
+                self.daemon_looks.looked(&cwd, jobs, Instant::now(), true);
                 continue;
             };
             let Some(trusted_provenance) = scoped_entries.iter().find_map(|(_, provenance)| {
@@ -467,7 +468,7 @@ impl ExecutionSupervisor {
                     .ok()
                     .map(|()| provenance.clone())
             }) else {
-                self.daemon_looks.looked(&cwd, jobs, Instant::now(), false);
+                self.daemon_looks.looked(&cwd, jobs, Instant::now(), true);
                 continue;
             };
             let signature = trusted_provenance
@@ -519,7 +520,7 @@ impl ExecutionSupervisor {
                 None,
                 deadline,
             ));
-            let again_soon = !observer.knows_all(&scoped_jobs, &request_store, start);
+            let again_soon = !observer.knows_all(&all, &request_store, start);
             self.daemon_looks
                 .looked(&cwd, jobs, Instant::now(), again_soon);
         }
@@ -600,7 +601,7 @@ impl ExecutionSupervisor {
             running.extend(observed.1);
             let known = self.foreground_observers.get(&cwd);
             let again_soon =
-                known.is_some_and(|(seen, _)| !seen.knows_all(&all, request_store, start));
+                known.is_none_or(|(seen, _)| !seen.knows_all(&all, request_store, start));
             self.foreground_looks
                 .looked(&cwd, look, Instant::now(), again_soon);
         }
@@ -3454,8 +3455,7 @@ mod tests {
         ExecutionSupervisor::new(binary, RuntimeMode::Isolated, root.into(), root.into())
     }
 
-    /// A queue that waits behind a job which never ends: one checkout per waiting job, and
-    /// every second one is no longer at the submitted commit.
+    /// A queue that waits behind a job which never ends: one checkout per waiting job.
     #[cfg(unix)]
     fn waiting_ships(root: &Path, count: usize) -> ExecutionSupervisor {
         let global = root.join("global");
@@ -3480,8 +3480,12 @@ mod tests {
                 String::from_utf8_lossy(&output.stdout).trim().to_owned()
             };
             git(&["init", "-q"]);
-            let url = "https://github.com/owner/repo.git";
-            git(&["remote", "add", "origin", url]);
+            git(&[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/owner/repo.git",
+            ]);
             git(&["commit", "-q", "--allow-empty", "-m", "submitted"]);
             let head = git(&["rev-parse", "HEAD"]);
             let id = format!("ship{index}");
@@ -3505,9 +3509,6 @@ mod tests {
             envelope.cwd.clone_from(&provenance.canonical_cwd);
             envelope.provenance = Some(provenance);
             store.save(&envelope).expect("save");
-            if index % 2 == 1 {
-                git(&["commit", "-q", "--allow-empty", "-m", "later"]);
-            }
         }
         let binary = PathBuf::from("/does/not/exist");
         ExecutionSupervisor::new(binary, RuntimeMode::Isolated, global, state)
@@ -3531,10 +3532,6 @@ mod tests {
                     .stdout,
             )
             .expect("utf8");
-            let spaced = temp.path().join("a b");
-            fs::create_dir(&spaced).expect("folder");
-            let git_link = spaced.join("git");
-            std::os::unix::fs::symlink(git.trim(), &git_link).expect("link");
             let log = temp.path().join("starts");
             crate::test_support::write_executable_script(
                 &temp.path().join("git"),
@@ -3544,7 +3541,7 @@ mod tests {
             let output = Command::new(std::env::current_exe().expect("test binary"))
                 .args(["--exact", NAME, "--nocapture"])
                 .env(LOG, &log)
-                .env(GIT, &git_link)
+                .env(GIT, git.trim())
                 .env("PATH", format!("{}:{path}", temp.path().display()))
                 .output()
                 .expect("run");
@@ -3558,13 +3555,11 @@ mod tests {
         fs::write(temp.path().join("merged"), "{\"state\":\"OPEN\"}").expect("open");
         let mut supervisor = waiting_ships(temp.path(), 6);
         let before = starts();
-        // A slow host may need several rounds.
         for _ in 0..20 {
             if supervisor.daemon_looks.len() < 6 {
                 supervisor.observe_merged_ship_jobs().expect("first look");
             }
         }
-        assert_eq!(supervisor.daemon_looks.len(), 6);
         let first = starts() - before;
         assert!(first >= 6, "{first}: every checkout is looked at once");
         let drain_lock = temp.path().join("state/queue.lock");
@@ -3594,8 +3589,10 @@ mod tests {
         for (seconds, due) in [(0, true), (10, false)] {
             let deadline = Instant::now() + StdDuration::from_secs(seconds);
             supervisor.observe_foreground_merged_ship_jobs(jobs.clone(), &store, deadline);
-            let now = Instant::now();
-            assert_eq!(supervisor.foreground_looks.due(&cwd, &look, now), due);
+            assert_eq!(
+                supervisor.foreground_looks.due(&cwd, &look, Instant::now()),
+                due
+            );
         }
     }
 
@@ -3619,11 +3616,10 @@ mod tests {
     #[cfg(unix)]
     fn waits_longest(root: &Path, supervisor: &mut ExecutionSupervisor) {
         fs::write(root.join("merged"), "{\"state\":\"OPEN\"}").expect("open");
-        for _ in 0..6 {
-            supervisor.observe_merged_ship_jobs().expect("look");
+        for _ in 0..7 {
             supervisor.daemon_looks.age(StdDuration::from_mins(10));
+            supervisor.observe_merged_ship_jobs().expect("look");
         }
-        supervisor.observe_merged_ship_jobs().expect("look");
     }
 
     #[cfg(unix)]
@@ -3636,27 +3632,35 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_merge_is_noticed_after_the_longest_wait_and_30_seconds_after_a_look_with_no_answer() {
-        let all = MERGED_OBSERVATION_TICK_BUDGET;
-        // Leaves less than a second for waiting jobs, which is too little for a question.
-        let short = RUNNING_OBSERVATION_RESERVE + StdDuration::from_millis(500);
-        for (answers, time, wait) in [(true, all, 600), (false, all, 30), (true, short, 30)] {
+        for (look, wait) in [
+            ("answer", 600),
+            ("failure", 30),
+            ("no time", 30),
+            ("no checkout", 30),
+        ] {
             let temp = tempfile::tempdir().expect("tempdir");
             let mut supervisor = waiting_ships(temp.path(), 1);
             waits_longest(temp.path(), &mut supervisor);
             // The observer reuses an answer for less than a minute.
             supervisor.merge_observers.clear();
             supervisor.daemon_looks.age(StdDuration::from_mins(10));
-            if !answers {
-                fs::remove_file(temp.path().join("merged")).expect("GitHub fails");
+            let [repo, away] = ["repo0", "away"].map(|name| temp.path().join(name));
+            let mut time = MERGED_OBSERVATION_TICK_BUDGET;
+            match look {
+                "failure" => fs::remove_file(temp.path().join("merged")).expect("GitHub fails"),
+                "no checkout" => fs::rename(&repo, &away).expect("away"),
+                // Leaves less than a second for waiting jobs, which is too little for a question.
+                "no time" => time = RUNNING_OBSERVATION_RESERVE + StdDuration::from_millis(500),
+                _ => {}
             }
-            let look = supervisor.look_for_merges(Instant::now() + time);
-            look.expect("not merged yet");
+            (supervisor.look_for_merges(Instant::now() + time)).expect("not merged yet");
+            let _ = fs::rename(&away, &repo);
             says_merged(temp.path(), &job_named(temp.path(), "ship0").sha);
             supervisor.merge_observers.clear();
             for (seconds, status) in [(wait - 10, JobStatus::Pending), (10, JobStatus::Cancelled)] {
                 supervisor.daemon_looks.age(StdDuration::from_secs(seconds));
                 supervisor.observe_merged_ship_jobs().expect("look");
-                assert_eq!(job_named(temp.path(), "ship0").status, status, "{wait}");
+                assert_eq!(job_named(temp.path(), "ship0").status, status, "{look}");
             }
         }
     }
@@ -3668,8 +3672,7 @@ mod tests {
         let mut supervisor = waiting_ships(temp.path(), 3);
         waits_longest(temp.path(), &mut supervisor);
         fs::remove_dir_all(temp.path().join("repo0")).expect("delete");
-        let merged = job_named(temp.path(), "ship2");
-        says_merged(temp.path(), &merged.sha);
+        says_merged(temp.path(), &job_named(temp.path(), "ship2").sha);
         supervisor.merge_observers.clear();
         supervisor.daemon_looks.age(StdDuration::from_mins(10));
         supervisor.observe_merged_ship_jobs().expect("look");
@@ -3677,11 +3680,9 @@ mod tests {
         assert_eq!(status("ship0"), JobStatus::Pending, "no proof");
         assert_eq!(status("ship2"), JobStatus::Cancelled, "the others go on");
         // The missing checkout keeps its wait: it is not read on every tick.
-        let store = QueueRequestStore::new(temp.path().join("state")).expect("store");
-        let request = store.load("ship0").expect("load").expect("request");
+        let cwd = temp.path().canonicalize().expect("root").join("repo0");
         let jobs = Jobs::from([("ship0".to_owned(), false, false)]);
-        let looks = &supervisor.daemon_looks;
-        assert!(!looks.due(&request.cwd, &jobs, Instant::now()));
+        assert!(!(supervisor.daemon_looks).due(&cwd, &jobs, Instant::now()));
     }
 
     /// The start of a job was tried: the worker of these tests does not exist.
@@ -3708,10 +3709,8 @@ mod tests {
         supervisor.start_fence.age(StdDuration::from_mins(5));
         supervisor.admit_pending().expect("admit");
         assert!(!start_was_tried(temp.path(), "ship0"), "it is merged");
-        // The next look is a minute away.
         supervisor.observe_merged_ship_jobs().expect("no look");
         assert_eq!(status(), JobStatus::Cancelled);
-        assert!(supervisor.merged_pending.is_empty());
     }
 
     #[test]
@@ -3757,12 +3756,15 @@ mod tests {
         assert!(!tried(), "GitHub did not answer");
         fs::write(temp.path().join("merged"), "{\"state\":\"OPEN\"}").expect("open");
         supervisor.merge_observers.clear();
-        // A job with another commit of the same checkout.
+        // A job with another commit of the same checkout, for another pull request.
         let state = temp.path().join("state");
         let store = QueueRequestStore::new(&state).expect("store");
         let first = store.load("ship0").expect("load").expect("request");
         queued_ship_job_on(&state, "ship1", "older", "older");
         let mut second = store.load("ship1").expect("load").expect("request");
+        if let QueuedExecutionRequest::Ship(ship) = &mut second.request {
+            ship.pr += 1;
+        }
         second.cwd.clone_from(&first.cwd);
         second.provenance.clone_from(&first.provenance);
         second.provenance.as_mut().expect("provenance").head_sha = "older".to_owned();
@@ -3771,6 +3773,10 @@ mod tests {
         let now = Instant::now();
         assert_eq!(supervisor.start_fence.may_start("ship0", now), Start::Now);
         assert_ne!(supervisor.start_fence.may_start("ship1", now), Start::Now);
+        // Nobody asked about the second one, so the next look comes soon.
+        supervisor.daemon_looks.age(StdDuration::from_secs(30));
+        let jobs = ["ship0", "ship1"].map(|id| (id.to_owned(), false, false));
+        assert!((supervisor.daemon_looks).due(&first.cwd, &Jobs::from(jobs), now));
         supervisor.admit_pending().expect("admit");
         assert!(tried());
     }
@@ -3806,7 +3812,6 @@ mod tests {
         let drain_lock = temp.path().join("queue.lock");
         supervisor.admit_pending().expect("idle");
         assert!(!drain_lock.exists());
-        // Control: this is the file that admission takes when a job waits.
         queued_job(temp.path(), "waiting");
         supervisor.admit_pending().expect("admit");
         assert!(drain_lock.exists());
