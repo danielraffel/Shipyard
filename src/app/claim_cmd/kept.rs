@@ -1,7 +1,6 @@
 //! `shipyard claim keep`, `kept`, `resume`, `retry` and `drop`: the process and git
 //! work around [`crate::kept_repair`], which holds the decisions.
 
-use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -48,9 +47,8 @@ fn git_until(command: &mut std::process::Command, what: &str) -> Result<String, 
 }
 
 impl Git for RealGit<'_> {
-    /// A repair that merged the default branch, in a partial clone: the clone lacks older
-    /// file versions of that branch. So those commits stay out of the bundle, and only
-    /// because the live branch has them: anyone who restores it can fetch them.
+    /// In a partial clone a repair that merged the default branch lacks older file versions of
+    /// it, so they are fetched.
     /// The work is done beside the clone. In it, git searched every pack for each missing
     /// file, for minutes in a large repository, and its config is the lane's.
     fn bundle(
@@ -85,36 +83,26 @@ impl Git for RealGit<'_> {
             &["update-ref", "--no-deref", "HEAD", &record.commit],
             "git update-ref",
         )?;
-        // Without an answer, the default branch as this clone last saw it: GitHub keeps that
-        // history. The head the repair was made on is no such thing, because its author can
-        // replace it, so it always goes into the bundle.
-        let known = match &main {
-            Ok(_) => Some(git_ok(
-                git_here(&live).args(["rev-parse", "refs/kept/main"]),
-            )?),
-            Err(_) => match seen_default(worktree, &record.repo, &remote) {
-                // It holds the pull request's head, so it is not what its name says.
-                Some(seen) if is_ancestor(worktree, &record.base_head, &seen)? => None,
-                seen => seen,
-            },
-        };
+        // Only what the pull request already had in common with the default branch stays out. The
+        // newer history that the repair merged goes in, because that branch can be rewound; and
+        // so does the pull request's own, because its author can replace it. Without an answer
+        // from GitHub nothing is known to be there, so nothing stays out.
+        let known = main.as_ref().ok().and_then(|_| {
+            let args = ["merge-base", &record.base_head, "refs/kept/main"];
+            git_ok(git_here(&live).args(args)).ok()
+        });
         let mut range = vec!["HEAD".to_owned()];
         range.extend(known.map(|commit| format!("^{commit}")));
         let range: Vec<&str> = range.iter().map(String::as_str).collect();
         let path = bundle.to_string_lossy();
+        // Git refuses here when an object is missing: this repository fetches nothing by itself.
         let write = || {
             git(
                 &[&["bundle", "create", "--quiet", &path], &range[..]].concat(),
                 "git bundle create",
-            )?;
-            git(
-                &[&["rev-list", "--objects", "--no-object-names"], &range[..]].concat(),
-                "git rev-list",
             )
         };
-        // With the pull request's own commits, and the files of them that the clone lacks:
-        // its author may replace them, and GitHub may drop them then.
-        let needed = write().or_else(|error| {
+        write().or_else(|error| {
             if let Err(why) = &main {
                 return Err(format!(
                     "{error} (the default branch could not be read: {why})"
@@ -123,10 +111,7 @@ impl Git for RealGit<'_> {
             fetch_files(&whole, &range, &remote)?;
             write()
         })?;
-        let held = objects_in(&whole, bundle)?;
-        first_missing(&needed, &held).map_or(Ok(()), |object| {
-            Err(format!("the bundle does not hold {object}"))
-        })
+        read_back(&whole, bundle)
     }
 
     fn head(&self, worktree: &Path) -> Result<String, String> {
@@ -237,28 +222,6 @@ impl Git for RealGit<'_> {
     }
 }
 
-/// The default branch of `repo` as the clone at `worktree` last saw it, when `origin` is that repository.
-fn seen_default(worktree: &Path, repo: &str, remote: &str) -> Option<String> {
-    let origin = git_ok(git_here(worktree).args(["remote", "get-url", "origin"])).ok()?;
-    let slug = crate::app::ship_cmd::git_repo_slug(worktree);
-    if origin != remote && !slug.is_some_and(|slug| slug.eq_ignore_ascii_case(repo)) {
-        return None;
-    }
-    let seen = |name: &str| {
-        let commit = format!("refs/remotes/origin/{name}^{{commit}}");
-        git_ok(git_here(worktree).args(["rev-parse", "--verify", "--quiet", &commit])).ok()
-    };
-    let named: Vec<String> = ["main", "master"].into_iter().filter_map(seen).collect();
-    if named.is_empty() {
-        return None;
-    }
-    // Which one is the default is not known here, and `origin/HEAD` is local: it may point to any
-    // branch, also to the pull request's. So only what all of them hold is left out.
-    let mut common = git_here(worktree);
-    common.args(["merge-base", "--octopus"]).args(named);
-    git_ok(common.args(seen("HEAD"))).ok()
-}
-
 /// An empty repository at `dir` that reads the objects of others, with no config of theirs.
 fn beside(dir: &Path, objects: &[&str]) -> Result<PathBuf, String> {
     let failed = |error: std::io::Error| format!("{}: {error}", dir.display());
@@ -274,44 +237,23 @@ fn beside(dir: &Path, objects: &[&str]) -> Result<PathBuf, String> {
     Ok(dir.to_path_buf())
 }
 
-/// The first object of `git rev-list --objects` output that is not in `held`.
-fn first_missing<'a>(needed: &'a str, held: &BTreeSet<String>) -> Option<&'a str> {
-    needed
-        .lines()
-        .filter_map(|line| line.split(' ').next())
-        .find(|object| !held.contains(*object))
-}
-
-/// The objects a bundle really holds, read back from its pack in the repository `dir`.
-fn objects_in(dir: &Path, bundle: &Path) -> Result<BTreeSet<String>, String> {
+/// Read every object of the bundle from its file, in the repository `dir`.
+fn read_back(dir: &Path, bundle: &Path) -> Result<(), String> {
     let bytes = std::fs::read(bundle).map_err(|error| format!("{}: {error}", bundle.display()))?;
     let header = bytes.windows(2).position(|pair| pair == b"\n\n");
     let header = header.ok_or_else(|| format!("{} has no pack", bundle.display()))?;
-    let feed = |args: &[&str], input: &[u8]| {
-        let until = Instant::now() + GIT_TIMEOUT;
-        let what = format!("git {}", args[0]);
-        run_output_with_input_until(git_here(dir).args(args), input, until, what.clone())
-            .map_err(|error| error.to_string())
-            .and_then(|output| {
-                if output.status.success() {
-                    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
-                } else {
-                    let why = String::from_utf8_lossy(&output.stderr);
-                    Err(format!("{what}: {}", why.trim()))
-                }
-            })
-    };
-    let pack = feed(
-        &["index-pack", "--stdin", "--fix-thin"],
+    let output = run_output_with_input_until(
+        git_here(dir).args(["index-pack", "--stdin", "--fix-thin"]),
         &bytes[header + 2..],
-    )?;
-    let name = pack.rsplit('\t').next().unwrap_or_default();
-    let index = dir.join(format!("objects/pack/pack-{name}.idx"));
-    let index = std::fs::read(&index).map_err(|error| format!("{}: {error}", index.display()))?;
-    Ok(feed(&["show-index"], &index)?
-        .lines()
-        .filter_map(|line| line.split(' ').nth(1).map(str::to_owned))
-        .collect())
+        Instant::now() + GIT_TIMEOUT,
+        "git index-pack".to_owned(),
+    )
+    .map_err(|error| error.to_string())?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let why = String::from_utf8_lossy(&output.stderr);
+    Err(format!("the bundle is not readable: {}", why.trim()))
 }
 
 /// Fetch from `remote` the commits that the bundle builds on and `dir` lacks. No filter: a
@@ -362,7 +304,7 @@ fn fetch_files(dir: &Path, range: &[&str], remote: &str) -> Result<(), String> {
         let listed = git_until(
             git_here(dir)
                 .env("GIT_NO_LAZY_FETCH", "1")
-                .args(["rev-list", "--objects", "--missing=print"])
+                .args(["rev-list", "--objects", "--quiet", "--missing=print"])
                 .args(range),
             "git rev-list",
         )?;

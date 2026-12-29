@@ -193,9 +193,43 @@ impl Store {
             .join(pr.to_string())
     }
 
+    /// Named by its checksum, so a commit that is kept again never overwrites the bundle that
+    /// the current record names. One from before that has the commit's name alone.
     pub(crate) fn bundle(&self, record: &Record) -> PathBuf {
+        let dir = self.pr_dir(&record.repo, record.pr);
+        let sum = record.bundle_sha256.get(..16).unwrap_or_default();
+        let named = dir.join(format!("{}.{sum}.bundle", record.commit));
+        let before = dir.join(format!("{}.bundle", record.commit));
+        if before.exists() && !named.exists() {
+            before
+        } else {
+            named
+        }
+    }
+
+    pub(crate) fn path(&self, record: &Record) -> PathBuf {
         self.pr_dir(&record.repo, record.pr)
-            .join(format!("{}.bundle", record.commit))
+            .join(format!("{}.json", record.commit))
+    }
+
+    /// Remove the bundles of the record's commit but `current`.
+    fn drop_bundles(&self, record: &Record, current: Option<&Path>) -> Result<(), String> {
+        let entries = std::fs::read_dir(self.pr_dir(&record.repo, record.pr));
+        for path in entries
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+        {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            if Some(path.as_path()) != current
+                && name.starts_with(&record.commit)
+                && name.ends_with(".bundle")
+            {
+                std::fs::remove_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            }
+        }
+        Ok(())
     }
 
     /// Refused when the same commit was kept again meanwhile: this record is
@@ -219,7 +253,7 @@ impl Store {
 
     /// Whether the store now holds the commit of `record` from another `keep`.
     fn kept_again(&self, record: &Record) -> bool {
-        std::fs::read(self.bundle(record).with_extension("json"))
+        std::fs::read(self.path(record))
             .ok()
             .and_then(|raw| serde_json::from_slice::<Record>(&raw).ok())
             .is_some_and(|stored| {
@@ -228,7 +262,7 @@ impl Store {
     }
 
     fn write(&self, record: &Record) -> Result<(), String> {
-        let path = self.bundle(record).with_extension("json");
+        let path = self.path(record);
         crate::durable_file::replace_json(&path, record, true)
             .map_err(|error| format!("{}: {error}", path.display()))
     }
@@ -255,16 +289,13 @@ impl Store {
         if self.kept_again(record) {
             return Ok(());
         }
-        let bundle = self.bundle(record);
-        for path in [bundle.with_extension("json"), bundle] {
-            match std::fs::remove_file(&path) {
-                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                    return Err(format!("{}: {error}", path.display()));
-                }
-                _ => {}
+        let path = self.path(record);
+        match std::fs::remove_file(&path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                Err(format!("{}: {error}", path.display()))
             }
+            _ => self.drop_bundles(record, None),
         }
-        Ok(())
     }
 
     /// Every record, newest first. A record that does not parse is an error
@@ -432,31 +463,46 @@ pub(crate) fn scratch_lock(dir: &Path) -> Result<std::fs::File, String> {
 }
 
 /// Put a prepared commit into the store. It is on disk before this returns.
-pub(crate) fn publish(
-    store: &Store,
-    prepared: Prepared,
-    now: DateTime<Utc>,
-) -> Result<Record, String> {
-    let Prepared { mut record, bundle } = prepared;
-    record.kept_at = now;
+pub(crate) fn publish(store: &Store, prepared: Prepared) -> Result<Record, String> {
+    let Prepared { record, bundle } = prepared;
     let path = store.bundle(&record);
     let _files = store.files()?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     }
-    // Two files cannot be replaced at once. When the commit is stored already, its bundle stays:
-    // a crash before the record is written would leave the old record with a bundle it refuses.
-    let on_disk = std::fs::read(&path).map(|stored| sha256(&stored)).ok();
-    let mut records = store.of(&record.repo, record.pr).into_iter();
-    match records
-        .find(|old| old.commit == record.commit && Some(&old.bundle_sha256) == on_disk.as_ref())
-    {
-        Some(old) => record.bundle_sha256 = old.bundle_sha256,
-        None => crate::durable_file::replace(&path, &bundle)
-            .map_err(|error| format!("{}: {error}", path.display()))?,
-    }
+    crate::durable_file::replace(&path, &bundle)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
     store.write(&record)?;
+    store.drop_bundles(&record, Some(&path))?;
     Ok(record)
+}
+
+/// What becomes of a stored repair `old` when `new` is kept.
+#[derive(PartialEq, Eq)]
+enum Order {
+    /// `new` takes its place.
+    Replaces,
+    /// `new` was started on an older head, or before it on the same one: it waits behind `old`.
+    Behind,
+    /// Not known. Both stay, and the one that was started later goes first.
+    Unknown,
+}
+
+fn order(git: &dyn Git, worktree: &Path, new: &Record, old: &Record) -> Order {
+    let holds = |later: &str, earlier: &str| {
+        later != earlier && git.descends(worktree, earlier, later).unwrap_or(false)
+    };
+    if holds(&old.base_head, &new.base_head) {
+        Order::Behind
+    } else if holds(&new.base_head, &old.base_head) || holds(&new.commit, &old.commit) {
+        Order::Replaces
+    } else if old.kept_at > new.kept_at {
+        Order::Behind
+    } else if new.base_head == old.base_head {
+        Order::Replaces
+    } else {
+        Order::Unknown
+    }
 }
 
 /// A kept record, and whether it was announced.
@@ -482,7 +528,7 @@ pub(crate) fn keep_and_announce(
         return Ok(None);
     };
     let mut lock = store.lock();
-    let mut record = publish(store, prepared, clock())?;
+    let mut record = publish(store, prepared)?;
     for _ in 0..tries {
         if lock.is_ok() {
             break;
@@ -496,11 +542,26 @@ pub(crate) fn keep_and_announce(
         }
     }
     let announced = lock.and_then(|_lock| {
-        // Only one record may use the shared owner. Release every prior record
-        // before announcing this one, including divergent repairs.
-        for old in store.of(&record.repo, record.pr) {
-            if old.commit != record.commit {
+        let mut others = store.of(&record.repo, record.pr);
+        others.retain(|old| old.commit != record.commit);
+        let order = |old: &Record| order(git, worktree, &record, old);
+        let orders: Vec<Order> = others.iter().map(order).collect();
+        let ahead = others.iter().zip(&orders);
+        let ahead = ahead.filter(|(_, order)| **order == Order::Behind);
+        if let Some(first) = ahead.map(|(old, _)| old.kept_at).min() {
+            // The newest record of a pull request is the one that is resumed and retried.
+            record.kept_at = record.kept_at.min(first - ChronoDuration::milliseconds(1));
+            let _files = store.files()?;
+            store.write(&record)?;
+            return Err("a newer repair was kept meanwhile; this one waits behind it".to_owned());
+        }
+        // Only one record may use the shared owner: the others end, or are announced again when
+        // it is their turn.
+        for (mut old, order) in others.into_iter().zip(orders) {
+            if order == Order::Replaces {
                 finish_current(store, write, &old, "replaced by a newer kept repair")?;
+            } else if old.announced.take().is_some() {
+                store.save(&old)?;
             }
         }
         announce(store, write, &mut record, clock())

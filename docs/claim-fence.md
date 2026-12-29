@@ -420,17 +420,18 @@ synced to disk, and only then comments on the pull request. A failed comment
 does not lose the commit. It refuses a commit that does not descend from
 `--base-head`, and keeps nothing when `HEAD` is that head.
 
-The bundle leaves out what GitHub's default branch has at that moment. It always
-holds the pull request's own commits, because their author can replace them;
-`keep` fetches the files of them that the clone lacks. When the default branch
-cannot be read, the bundle leaves out only what `main`, `master` and `origin/HEAD`
-all hold, as far as the clone has them, because any of them may be the default. It
-leaves out nothing when `origin` is another repository or has neither `main` nor
-`master`. A clone that lacks files of the rest is then refused, because they
-cannot be fetched: keep the worktree and run `keep` again later.
-`resume` and `retry` fetch those commits from that repository. `keep` then reads the
-bundle back. It refuses the commit, without a record or a comment, when the
-bundle lacks something that neither the clone nor GitHub has.
+The bundle leaves out only what the pull request's head already had in common with
+GitHub's default branch. It holds what the repair merged after that and the pull
+request's own commits, because both branches can be replaced; `keep` fetches the
+files of them that the clone lacks. The rest of the history has to stay on the
+default branch: `resume` and `retry` fetch it from there. When GitHub does not
+answer, the bundle leaves out nothing, and a clone that lacks files is refused:
+keep the worktree and run `keep` again later. `keep` reads the bundle back before
+it says that the commit is kept.
+
+A repair that was started on an older head, or earlier on the same head, never ends
+a newer one. It waits behind it, and `claim kept` lists both. Two repairs whose
+order is not known both stay, and the one that was started later goes first.
 
 | `--blocker` | Means | What happens next |
 |---|---|---|

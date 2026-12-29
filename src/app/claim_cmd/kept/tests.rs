@@ -60,7 +60,7 @@ fn keep(
     now: DateTime<Utc>,
 ) -> Result<Option<Record>, String> {
     prepare_keep(store, git, lane, request, now)?
-        .map(|prepared| publish(store, prepared, now))
+        .map(|prepared| publish(store, prepared))
         .transpose()
 }
 
@@ -450,51 +450,42 @@ fn a_repair_lane_resumes_the_kept_commit() {
 
 #[test]
 fn a_repair_that_merged_main_in_a_partial_clone_is_kept_and_restored() {
-    let world = World::new();
-    // Two versions of a file on main: the merge checks out the second, so the clone never gets the first.
+    let mut world = World::new();
+    // Two versions of a file on both branches. The clone never gets the first ones.
     let author = world.lane();
+    two_versions(&author, "two");
+    world.base = git(&author, &["rev-parse", "HEAD"]);
     git(&author, &["checkout", "-q", "main"]);
+    let shared = git(&author, &["rev-parse", "HEAD"]);
     two_versions(&author, "late");
-    let first = git(&author, &["rev-parse", "HEAD~:late"]);
-    git(&author, &["push", "-q", "origin", "main"]);
-    let url = format!("file://{}", world.remote().display());
+    git(&author, &["push", "-q", "origin", "main", "fix"]);
     let lane = world.partial_clone("partial");
     commit(&lane, "repair");
     git(&lane, &["merge", "-q", "--no-edit", "origin/main"]);
     let missing = git(&lane, &["rev-list", "--objects", "--missing=print", "HEAD"]);
-    assert!(missing.contains(&format!("?{first}")), "{missing}");
-    // The clone cannot fetch what is missing, and has not seen the newest main.
+    assert_eq!(missing.matches('?').count(), 2, "{missing}");
+    // What the clone lacks comes from GitHub, whose main has moved on.
     git(&lane, &["remote", "set-url", "origin", "/nonexistent"]);
-    git(&lane, &["update-ref", "-d", "refs/remotes/origin/main"]);
-    let merged = git(&author, &["rev-parse", "main"]);
     commit(&author, "newer");
     git(&author, &["push", "-q", "origin", "main"]);
-    // GitHub does not answer for the pull request; main is enough to leave out what is missing.
-    let pull = format!("refs/pull/{PR}/head");
-    git(&world.remote(), &["symbolic-ref", "--delete", &pull]);
     let record = world.keep_from(&lane, Blocker::PushCheck, "gates");
     let bundle = std::fs::read(world.store().bundle(&record)).expect("bundle");
     let header = String::from_utf8_lossy(&bundle);
-    assert!(header.contains(&format!("-{merged}")), "main is left out");
-    // The next lane may hold the pull request branch alone.
-    git(world.temp.path(), &["init", "-q", "single"]);
-    let single = world.temp.path().join("single");
-    git(&single, &["remote", "add", "origin", &url]);
-    git(&single, &["fetch", "-q", "origin", "refs/heads/fix"]);
-    git(&single, &["checkout", "-q", "--detach", "FETCH_HEAD"]);
-    // Its `origin` is a fork that has the pull request branch and an older main.
-    git(world.temp.path(), &["init", "-q", "--bare", "fork.git"]);
-    let fork = world.temp.path().join("fork.git").display().to_string();
-    git(&single, &["push", "-q", &fork, "HEAD:refs/heads/fix"]);
-    git(&single, &["remote", "set-url", "origin", &fork]);
-    world.resume(&single, &mut Vec::new());
-    assert_eq!(git(&single, &["rev-parse", "HEAD"]), record.commit);
-    // Or it is a partial clone that knows main's commits and none of their files.
+    let builds_on: Vec<_> = header.lines().take_while(|line| !line.is_empty()).collect();
+    let builds_on = builds_on.join("\n").replace(&shared, "");
+    assert!(builds_on.contains("\n-") && !builds_on.contains(&world.base));
+    // Then main goes back to before what the repair merged, and GitHub drops that.
+    git(
+        &world.remote(),
+        &["update-ref", "refs/heads/main", "main~3"],
+    );
+    git(&world.remote(), &["prune", "--expire=now"]);
+    // The next lane knows commits and none of their files, and its `origin` does not help.
+    let url = format!("file://{}", world.remote().display());
     let args = ["clone", "-q", "--filter=tree:0", "-b", "fix", &url, "bare"];
     git(world.temp.path(), &args);
     let bare = world.temp.path().join("bare");
-    git(&bare, &["cat-file", "-e", &merged]);
-    git(&bare, &["remote", "set-url", "origin", &fork]);
+    git(&bare, &["remote", "set-url", "origin", "/nonexistent"]);
     world.resume(&bare, &mut Vec::new());
     assert_eq!(git(&bare, &["rev-parse", "HEAD"]), record.commit);
     assert_eq!(world.retry_at(now()), Outcome::Pushed);
@@ -502,32 +493,18 @@ fn a_repair_that_merged_main_in_a_partial_clone_is_kept_and_restored() {
 }
 
 #[test]
-fn the_read_back_sees_what_a_bundle_lacks() {
+fn a_damaged_bundle_is_refused() {
     let world = World::new();
     let lane = world.lane();
-    let first = commit(&lane, "first");
     let bundle = world.temp.path().join("part.bundle");
-    git(
-        &lane,
-        &["bundle", "create", "-q", &bundle.to_string_lossy(), "HEAD"],
-    );
-    let whole = world.temp.path().join("whole");
-    let objects = lane.join(".git/objects");
-    let whole = beside(&whole, &[&objects.to_string_lossy()]).expect("repository");
-    let held = objects_in(&whole, &bundle).expect("read back");
-    let needed = |of: &str| git(&lane, &["rev-list", "--objects", of]);
-    assert_eq!(first_missing(&needed(&first), &held), None);
-    let second = commit(&lane, "second");
-    assert_eq!(
-        first_missing(&needed(&second), &held),
-        Some(second.as_str())
-    );
-    // A damaged pack is no answer.
+    let path = bundle.to_string_lossy();
+    git(&lane, &["bundle", "create", "-q", &path, "HEAD"]);
+    read_back(&lane, &bundle).expect("whole");
     let mut bytes = std::fs::read(&bundle).expect("read");
     let last = bytes.len() - 30;
     bytes[last] ^= 1;
     std::fs::write(&bundle, bytes).expect("write");
-    assert!(objects_in(&whole, &bundle).is_err());
+    read_back(&lane, &bundle).expect_err("damaged");
 }
 
 /// What GitHub does not have, and the clone neither, makes the repair impossible to restore.
@@ -570,117 +547,110 @@ fn a_repair_that_cannot_be_restored_is_refused_and_not_announced() {
     refused(&world, &lane);
 }
 
-/// The author replaced the head and GitHub dropped it: the bundle has to hold it.
-#[test]
-fn a_repair_of_a_replaced_head_is_kept_with_that_head() {
-    let world = World::new();
-    let lane = world.lane();
-    let fix = commit(&lane, "fix");
-    git(&lane, &["push", "-q", "-f", "origin", "main:fix"]);
-    git(&world.remote(), &["prune", "--expire=now"]);
-    world.keep(Blocker::NeedsHost);
-    let next = world.next_lane();
-    world.resume(&next, &mut Vec::new());
-    assert_eq!(git(&next, &["rev-parse", "HEAD"]), fix);
-}
-
 /// The author replaces the head after the repair was kept, and GitHub drops the old one.
 #[test]
 fn a_kept_repair_outlives_the_head_it_was_made_on() {
-    outlives_its_head(&World::new(), World::lane);
+    let world = World::new();
+    let fix = commit(&world.lane(), "fix");
+    world.keep(Blocker::NeedsHost);
+    its_head_goes_away(&world, &fix);
 }
 
-/// The same from a clone that lacks an older version of a file of the pull request.
-#[test]
-fn a_repair_kept_from_a_partial_clone_outlives_its_head() {
-    let mut world = World::new();
-    let author = world.lane();
-    two_versions(&author, "two");
-    git(&author, &["push", "-q", "origin", "fix"]);
-    world.base = git(&author, &["rev-parse", "HEAD"]);
-    outlives_its_head(&world, |world| {
-        let lane = world.partial_clone("partial");
-        let missing = git(&lane, &["rev-list", "--objects", "--missing=print", "HEAD"]);
-        assert!(missing.contains('?'), "{missing}");
-        // What it lacks comes from the repository of the pull request.
-        git(&lane, &["remote", "set-url", "origin", "/nonexistent"]);
-        lane
-    });
-}
-
-/// The same during an outage: the clone's own view of main is all that may be left out.
+/// The same during an outage. Nothing is known to be on GitHub then, so the bundle needs nothing from it.
 #[test]
 fn a_repair_kept_during_an_outage_outlives_its_head() {
-    let cases = ["", "a fork", "HEAD is the fix", "main is the fix"];
-    for case in cases.into_iter().chain(["master", "develop"]) {
-        let world = World::new();
-        let lane = world.lane();
-        let main = git(&lane, &["rev-parse", "main"]);
-        let fix = "refs/remotes/origin/fix";
-        match case {
-            // A fork's main may hold what the pull request's repository does not.
-            "a fork" => git(&lane, &["remote", "set-url", "origin", "/fork"]),
-            "HEAD is the fix" => git(&lane, &["symbolic-ref", "refs/remotes/origin/HEAD", fix]),
-            "main is the fix" => git(&lane, &["update-ref", "refs/remotes/origin/main", fix]),
-            "" => String::new(),
-            // This is the default branch. Main is another one, which the repair merged.
-            default => {
-                git(&lane, &["checkout", "-q", "-b", "side", "main"]);
-                let side = commit(&lane, "side");
-                git(&lane, &["update-ref", "refs/remotes/origin/main", &side]);
-                git(&lane, &["checkout", "-q", "fix"]);
-                git(&lane, &["merge", "-q", "--no-edit", "side"]);
-                let default = format!("refs/remotes/origin/{default}");
-                git(&lane, &["update-ref", &default, &main]);
-                git(
-                    &lane,
-                    &["symbolic-ref", "refs/remotes/origin/HEAD", &default],
-                )
-            }
-        };
-        let leaves_out_main = !matches!(case, "a fork" | "main is the fix");
-        let fix = commit(&lane, "fix");
-        let away = world.temp.path().join("away.git");
-        std::fs::rename(world.remote(), &away).expect("offline");
-        let record = world.keep_from(&lane, Blocker::NeedsHost, "gates");
-        std::fs::rename(&away, world.remote()).expect("back");
-        let bundle = std::fs::read(world.store().bundle(&record)).expect("bundle");
-        let header = String::from_utf8_lossy(&bundle);
-        assert_eq!(
-            header.contains(&format!("-{main}")),
-            leaves_out_main,
-            "{case}"
-        );
-        assert!(!header.contains(&format!("-{}", world.base)), "{case}");
-        its_head_goes_away(&world, &fix);
-    }
+    let world = World::new();
+    let fix = commit(&world.lane(), "fix");
+    let away = world.temp.path().join("away.git");
+    std::fs::rename(world.remote(), &away).expect("offline");
+    let record = world.keep(Blocker::NeedsHost);
+    std::fs::rename(&away, world.remote()).expect("back");
+    let whole = world.temp.path().join("whole");
+    git(world.temp.path(), &["init", "-q", "whole"]);
+    let bundle = world.store().bundle(&record).display().to_string();
+    git(&whole, &["fetch", "-q", &bundle, "HEAD"]);
+    its_head_goes_away(&world, &fix);
 }
 
-/// A crash between the two files of a commit that is kept again must not cost the stored one.
+/// The new bundle gets a name of its own, so a crash before its record is written costs nothing.
 #[test]
-fn a_commit_that_is_kept_again_keeps_its_stored_bundle() {
+fn a_commit_that_is_kept_again_does_not_overwrite_the_stored_bundle() {
     let world = World::new();
     let lane = world.lane();
     commit(&lane, "fix");
-    for copy in ["second", "third"] {
-        git(world.temp.path(), &["clone", "-q", "lane", copy]);
-    }
-    let copy = |name| world.temp.path().join(name);
+    git(world.temp.path(), &["clone", "-q", "lane", "copy"]);
     let old = world.keep(Blocker::NeedsHost);
-    // Now main has a commit that the first bundle holds, so a new bundle is another file.
+    // Main has a commit now that the first bundle holds, so a new bundle is another one.
     git(
         &world.remote(),
         &["update-ref", "refs/heads/main", &world.base],
     );
-    let path = world.store().bundle(&old);
-    let again = world.keep_from(&copy("second"), Blocker::NeedsHost, "again");
-    assert_eq!(again.commit, old.commit);
-    check_bundle(&old, &path).expect("the old record is still good");
-    // Control: a stored bundle that does not match its record is replaced.
-    std::fs::write(&path, "damaged").expect("write");
-    let new = world.keep_from(&copy("third"), Blocker::NeedsHost, "again");
-    check_bundle(&new, &path).expect("replaced");
-    assert_ne!(new.bundle_sha256, old.bundle_sha256);
+    let store = world.store();
+    let first = store.bundle(&old);
+    let new = world.keep_from(&world.temp.path().join("copy"), Blocker::NeedsHost, "again");
+    assert_eq!(new.commit, old.commit);
+    assert_ne!(store.bundle(&new), first);
+    assert!(!first.exists(), "it is removed after that");
+    // A bundle that an earlier version stored.
+    let plain = first.with_file_name(format!("{}.bundle", new.commit));
+    std::fs::rename(store.bundle(&new), &plain).expect("rename");
+    assert_eq!(store.bundle(&new), plain);
+    store.remove(&new).expect("removed");
+    assert!(!plain.exists());
+}
+
+/// A keep on a head that was replaced meanwhile takes long, and a repair of the new head is kept first.
+#[test]
+fn a_late_repair_of_an_older_head_does_not_end_a_newer_one() {
+    for knows_the_new_head in [true, false] {
+        let world = World::new();
+        let stale = world.lane();
+        git(world.temp.path(), &["clone", "-q", "lane", "newer"]);
+        let newer = world.temp.path().join("newer");
+        commit(&stale, "stale");
+        let head = commit(&newer, "pushed");
+        commit(&newer, "good");
+        if knows_the_new_head {
+            git(&stale, &["fetch", "-q", "../newer", "HEAD"]);
+        }
+        let posted = RefCell::new(Vec::new());
+        let write = |_: &str, args: &[String]| {
+            posted.borrow_mut().push(args[3].clone());
+            Ok(String::new())
+        };
+        let keep = |git: &dyn Git, lane: &Path, base_head: &str, minute| {
+            let request = KeepRequest {
+                repo: REPO,
+                pr: PR,
+                base_head,
+                blocker: Blocker::NeedsHost,
+                gate: "gate",
+            };
+            let clock = || later(minute);
+            keep_and_announce(&world.store(), git, &write, lane, &request, &clock, 0)
+                .expect("kept")
+                .expect("a new commit")
+        };
+        let ((late, refused), good) = world.with_git(|_, git| {
+            let good = RefCell::new(None);
+            let meanwhile = || {
+                let (record, announced) = keep(git, &newer, &head, 1);
+                announced.expect("announced");
+                good.replace(Some(record));
+            };
+            let late = keep(&During(git, &meanwhile), &stale, &world.base, 0);
+            (late, good.into_inner().expect("kept meanwhile"))
+        });
+        refused.expect_err("it waits");
+        let stored = world.store().of(REPO, PR);
+        let commits: Vec<_> = stored.iter().map(|record| &record.commit).collect();
+        assert_eq!(
+            commits,
+            [&good.commit, &late.commit],
+            "both, the good one first"
+        );
+        assert_eq!(posted.borrow().len(), 1, "nothing was released");
+    }
 }
 
 /// Files that only GitHub has cannot be bundled during an outage. Nothing is stored then, so the runner
@@ -800,7 +770,7 @@ fn a_slow_bundle_blocks_no_other_repair_and_does_not_use_up_the_claim() {
         .expect("a new commit");
     announced.expect("announced");
     assert!(store.of(REPO, PR + 1).is_empty());
-    assert_eq!(record.kept_at, later(17));
+    assert_eq!(record.kept_at, later(0));
     // Announced 17 minutes after the start, for 5 minutes.
     let until = "until 2026-12-23T13:02";
     let posted = posted.into_inner();
@@ -840,13 +810,6 @@ fn ending_an_older_record_leaves_what_was_kept_again() {
     // Control: the current record can be ended.
     store.remove(&new).expect("removed");
     assert!(store.of(REPO, PR).is_empty() && !store.bundle(&new).exists());
-}
-
-fn outlives_its_head(world: &World, lane: impl Fn(&World) -> PathBuf) {
-    let lane = lane(world);
-    let fix = commit(&lane, "fix");
-    world.keep_from(&lane, Blocker::NeedsHost, "gates");
-    its_head_goes_away(world, &fix);
 }
 
 /// GitHub and every clone forget the head the repair was made on. The repair is still there.
@@ -1607,13 +1570,9 @@ fn every_push_is_claimed_and_four_that_fail_leave_it_to_a_lane() {
     let world = World::new();
     commit(&world.lane(), "fix");
     world.keep(Blocker::PushCheck);
-    let bundle = world.store().bundle(&world.store().of(REPO, PR)[0]);
+    let record = world.store().path(&world.store().of(REPO, PR)[0]);
     let during = world.temp.path().join("during");
-    let copy = format!(
-        "cp '{}' '{}'; exit 1",
-        bundle.with_extension("json").display(),
-        during.display()
-    );
+    let copy = format!("cp '{}' '{}'; exit 1", record.display(), during.display());
     let hook = world.hook("pre-receive", &copy);
     assert!(failed(world.retry_at(now())));
     // A pass killed in the push would leave this record: it waits as well.
