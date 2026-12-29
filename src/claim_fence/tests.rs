@@ -2,6 +2,7 @@ use std::cell::{Cell, RefCell};
 
 use chrono::TimeZone;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 
 use super::*;
 
@@ -115,6 +116,7 @@ fn on(owner: Option<&str>) -> FenceEnv {
         owner: owner.map(str::to_owned),
         enabled: true,
         records: Vec::new(),
+        proofs: Vec::new(),
     }
 }
 
@@ -200,6 +202,21 @@ fn a_refusal_names_only_the_take_never_an_override() {
     ] {
         assert!(!text.contains(named), "a refusal names {named}: {text}");
     }
+}
+
+#[test]
+fn a_refusal_gives_the_real_end_of_a_claim_with_an_unreadable_time() {
+    let github = FakeGitHub::new(&[(
+        1,
+        "2026-11-16T18:17:00Z",
+        "repair-claim: team-lead until tonight-ish",
+    )]);
+    let fence = check(&github, None, at(18, 36));
+    let text = refused(&fence);
+    assert!(
+        text.contains("push again after 2026-11-16T22:17:00Z"),
+        "{text}"
+    );
 }
 
 #[test]
@@ -473,18 +490,123 @@ fn mine(pr: u64, comment_id: u64) -> FenceEnv {
             until: "2026-11-16T22:00:00Z".to_owned(),
             comment_id,
         }],
+        proofs: Vec::new(),
     }
 }
 
 fn push(github: &FakeGitHub, env: &FenceEnv, branch: &str) -> Outcome {
+    push_at(github, env, branch, at(18, 36))
+}
+
+fn push_at(github: &FakeGitHub, env: &FenceEnv, branch: &str, now: DateTime<Utc>) -> Outcome {
     let read = |repo: &str, args: &[String], timeout: Duration| github.read(repo, args, timeout);
     let io = FenceIo {
         read: &read,
         sleep: &|_| {},
         elapsed: &|| Duration::ZERO,
-        now: at(18, 36),
+        now,
     };
     check_push(&io, env, REPO, &[branch.to_owned()])
+}
+
+fn proof_body(digest: &str) -> String {
+    format!(
+        "repair-claim: lane-a until 2026-11-16T22:00:00Z\n<!-- repair-claim-proof: sha256:{digest} -->"
+    )
+}
+
+fn proof_env(digest: &str) -> FenceEnv {
+    FenceEnv {
+        owner: Some("lane-a".to_owned()),
+        enabled: true,
+        records: vec![ClaimRecord {
+            repo: REPO.to_ascii_lowercase(),
+            pr: 462,
+            owner: "lane-a".to_owned(),
+            until: "2026-11-16T22:00:00Z".to_owned(),
+            comment_id: 10,
+        }],
+        proofs: vec![ClaimProofRecord {
+            repo: REPO.to_ascii_lowercase(),
+            pr: 462,
+            digest: digest.to_owned(),
+        }],
+    }
+}
+
+#[test]
+fn proof_bearing_claims_need_the_matching_worktree_proof() {
+    let secret = b"claim secret";
+    let digest = hex::encode(Sha256::digest(secret));
+    let valid = proof_body(&digest);
+    for (label, body) in [
+        ("wrong", proof_body(&"0".repeat(64))),
+        ("missing", valid.clone()),
+        ("malformed", valid.clone().replace(&digest, "not-a-digest")),
+        (
+            "duplicated",
+            format!("{valid}\n<!-- repair-claim-proof: sha256:{digest} -->"),
+        ),
+    ] {
+        let github = FakeGitHub::new(&[(10, "2026-11-16T18:00:00Z", &body)]);
+        let mut env = proof_env(&digest);
+        if label == "missing" {
+            env.proofs.clear();
+        }
+        assert!(
+            matches!(push(&github, &env, "fix").fence, Fence::Refuse(_)),
+            "{label}"
+        );
+    }
+    let github = FakeGitHub::new(&[(10, "2026-11-16T18:00:00Z", &valid)]);
+    assert_eq!(
+        push(&github, &proof_env(&digest), "fix").fence,
+        Fence::Allow
+    );
+    let mut without_record = proof_env(&digest);
+    without_record.records.clear();
+    assert_eq!(push(&github, &without_record, "fix").fence, Fence::Allow);
+    let legacy = FakeGitHub::new(&[(
+        10,
+        "2026-11-16T18:00:00Z",
+        "repair-claim: lane-a until 2026-11-16T22:00:00Z",
+    )]);
+    assert_eq!(push(&legacy, &mine(462, 10), "fix").fence, Fence::Allow);
+    assert!(matches!(
+        push(
+            &github,
+            &FenceEnv {
+                owner: Some("lane-a".to_owned()),
+                enabled: true,
+                records: Vec::new(),
+                proofs: Vec::new()
+            },
+            "fix"
+        )
+        .fence,
+        Fence::Refuse(_)
+    ));
+}
+
+/// No command writes a proof yet, so a claim without one has to count by name on any day.
+#[test]
+fn a_claim_without_a_proof_counts_by_owner_name() {
+    let github = FakeGitHub::new(&[(
+        10,
+        "2027-06-01T18:00:00Z",
+        "repair-claim: lane-a until 2027-06-02T22:00:00Z",
+    )]);
+    let now = Utc.with_ymd_and_hms(2027, 6, 1, 19, 0, 0).unwrap();
+    let env = |owner: &str| FenceEnv {
+        owner: Some(owner.to_owned()),
+        enabled: true,
+        records: Vec::new(),
+        proofs: Vec::new(),
+    };
+    let own = push_at(&github, &env("lane-a"), "fix", now);
+    assert_eq!(own.fence, Fence::Allow);
+    assert!(own.notes.is_empty(), "{:?}", own.notes);
+    refused(&push_at(&github, &env("lane-b"), "fix", now).fence);
 }
 
 #[test]
@@ -778,6 +900,7 @@ fn repair_lane(enabled: bool) -> FenceEnv {
         owner: Some(REPAIR_LANE.to_owned()),
         enabled,
         records: Vec::new(),
+        proofs: Vec::new(),
     }
 }
 
@@ -979,6 +1102,7 @@ fn a_repair_lane_is_still_refused_by_another_repair_lane_s_claim() {
             until: "2026-11-16T22:00:00Z".to_owned(),
             comment_id: 9,
         }],
+        proofs: Vec::new(),
     };
     refused(&push(&github, &env, "fix").fence);
     // The lane's own claim does not refuse it.

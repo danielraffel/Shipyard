@@ -30,7 +30,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 
-use crate::work_claim::{HeldClaim, held_claims_in_records};
+use crate::work_claim::{ClaimProof, HeldClaim, held_claims_in_records};
 
 /// The opt-in switch for pushes that do not identify as repair lanes.
 pub(crate) const SWITCH_ENV: &str = "SHIPYARD_CLAIM_FENCE";
@@ -70,6 +70,15 @@ pub(crate) struct FenceEnv {
     /// The claims `shipyard claim post` recorded in this worktree's own git
     /// config. Each exempts exactly one claim comment.
     pub(crate) records: Vec<ClaimRecord>,
+    /// Digests of proof files held by this worktree.
+    pub(crate) proofs: Vec<ClaimProofRecord>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ClaimProofRecord {
+    pub(crate) repo: String,
+    pub(crate) pr: u64,
+    pub(crate) digest: String,
 }
 
 /// The signers fleet-pass runs the repair and operator passes as
@@ -149,6 +158,12 @@ impl ClaimRecord {
     }
 }
 
+impl ClaimProofRecord {
+    fn matches(&self, repo: &str, pr: u64, digest: &str) -> bool {
+        self.repo.eq_ignore_ascii_case(repo) && self.pr == pr && self.digest == digest
+    }
+}
+
 impl FenceEnv {
     /// Whether this session pushes as a repair lane ([`is_repair_lane`]).
     pub(crate) fn repair_lane(&self) -> bool {
@@ -177,6 +192,7 @@ impl FenceEnv {
             owner,
             enabled,
             records: Vec::new(),
+            proofs: Vec::new(),
         }
     }
 }
@@ -221,6 +237,16 @@ pub(crate) fn check_push(
     repo: &str,
     branches: &[String],
 ) -> Outcome {
+    check_push_with_proofs(io, env, repo, branches, &|_, _| Vec::new())
+}
+
+pub(crate) fn check_push_with_proofs(
+    io: &FenceIo<'_>,
+    env: &FenceEnv,
+    repo: &str,
+    branches: &[String],
+    read_claim_proofs: &dyn Fn(&str, u64) -> Vec<ClaimProofRecord>,
+) -> Outcome {
     let mut notes = Vec::new();
     if env.repair_lane()
         && let Some(refusal) = hold_refusal(io, env, repo, branches)
@@ -236,7 +262,7 @@ pub(crate) fn check_push(
             notes,
         };
     }
-    let fence = match judge(io, env, repo, branches, &mut notes) {
+    let fence = match judge(io, env, repo, branches, read_claim_proofs, &mut notes) {
         Fence::FailOpen(reason) if env.repair_lane() => Fence::Refuse(format!(
             "claim-fence: cannot verify live repair claims ({reason}); repair push refused"
         )),
@@ -355,6 +381,7 @@ fn judge(
     env: &FenceEnv,
     repo: &str,
     branches: &[String],
+    read_claim_proofs: &dyn Fn(&str, u64) -> Vec<ClaimProofRecord>,
     notes: &mut Vec<String>,
 ) -> Fence {
     let lifetime = chrono::Duration::hours(UNREADABLE_TIME_LIFETIME_HOURS);
@@ -368,6 +395,7 @@ fn judge(
             Err(reason) => return Fence::FailOpen(reason),
         };
         for pr in prs {
+            let proofs = read_claim_proofs(repo, pr);
             let comments = match read_comments(io, repo, pr) {
                 Ok(comments) => comments,
                 Err(reason) => return Fence::FailOpen(reason),
@@ -410,13 +438,9 @@ fn judge(
                     ));
                 }
             }
-            let foreign = live.iter().filter(|claim| {
-                env.owner.as_deref() != Some(claim.owner.as_str())
-                    && !env
-                        .records
-                        .iter()
-                        .any(|record| record.names(repo, pr, claim))
-            });
+            let foreign = live
+                .iter()
+                .filter(|claim| !claim_is_owned(env, &proofs, repo, pr, claim, notes));
             // A repair lane helps a pull request and never outranks its
             // owner: a repair-lane claim binds only another repair lane.
             // Every other foreign claim binds every pusher.
@@ -441,6 +465,40 @@ fn judge(
         }
     }
     Fence::Allow
+}
+
+fn claim_is_owned(
+    env: &FenceEnv,
+    proofs: &[ClaimProofRecord],
+    repo: &str,
+    pr: u64,
+    claim: &HeldClaim,
+    notes: &mut Vec<String>,
+) -> bool {
+    let record = env
+        .records
+        .iter()
+        .find(|record| record.names(repo, pr, claim));
+    match &claim.proof {
+        ClaimProof::Digest(digest) => {
+            let owned = env
+                .proofs
+                .iter()
+                .chain(proofs)
+                .any(|proof| proof.matches(repo, pr, digest));
+            if record.is_some() && !owned {
+                notes.push(format!(
+                    "claim-fence: this worktree has no matching proof for {repo}#{pr} comment {}",
+                    claim.comment_id
+                ));
+            }
+            owned
+        }
+        ClaimProof::Invalid => false,
+        ClaimProof::Missing => {
+            record.is_some() || env.owner.as_deref() == Some(claim.owner.as_str())
+        }
+    }
 }
 
 fn head_commit_identity(io: &FenceIo<'_>, repo: &str, pr: u64) -> Option<String> {
@@ -531,6 +589,15 @@ fn superseded_note(env: &FenceEnv, repo: &str, pr: u64, claim: &HeldClaim) -> St
     note
 }
 
+/// When a claim ends, in words: an unreadable time counts from its comment.
+fn claim_end(claim: &HeldClaim) -> String {
+    let lifetime = chrono::Duration::hours(UNREADABLE_TIME_LIFETIME_HOURS);
+    claim.expires(Some(lifetime)).map_or_else(
+        || "the holder corrects its unreadable time".to_owned(),
+        claim_time,
+    )
+}
+
 /// No override is named here: a refusal points only at the take.
 fn refusal(repo: &str, branch: &str, pr: u64, claim: &HeldClaim) -> String {
     let identity = claim.identity.as_ref().map_or_else(String::new, |id| {
@@ -542,11 +609,12 @@ fn refusal(repo: &str, branch: &str, pr: u64, claim: &HeldClaim) -> String {
     format!(
         "claim-fence: refusing push to {repo} {branch}: pull request #{pr} has a live \
          repair claim by {owner} until {until} (comment {id}).{identity}\n\
-         claim-fence: to take it over, run `shipyard claim take --repo {repo} --pr {pr} --from \
-         {owner} --reason \"...\"`, naming the owner exactly as written (owner names can \
-         collide), then push again.",
+         claim-fence: comment on the pull request and wait for the holder; or push again after \
+         {ends}; if the holder is gone, take it over with `shipyard claim take --repo {repo} \
+         --pr {pr} --from {owner} --reason \"...\"`, then push again (owner names can collide).",
         owner = claim.owner,
         until = claim.until,
+        ends = claim_end(claim),
         id = claim.comment_id,
         identity = identity,
     )

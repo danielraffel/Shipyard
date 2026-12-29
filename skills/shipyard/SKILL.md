@@ -1249,8 +1249,11 @@ and any pre-push hook that runs `shipyard claim check-push "$1" "$2"`
 has another owner's live `repair-claim: <owner> [(<note>)] until <time>`.
 To claim a pull request for this session, run `shipyard claim post --pr <n>
 --owner <id> --until 2h` (posts `repair-claim: <id> until <T>` and records that
-comment in this worktree's own git config); the fence then counts that one
-claim as yours in this worktree, and `shipyard claim release --pr <n>` ends it.
+comment in this worktree's own git config). The fence also reads a matching
+private proof already held by this worktree when a claim comment carries a
+proof marker; a proof-bearing claim never matches by owner name alone. Claims
+without a proof count by record or name as before.
+`shipyard claim release --pr <n>` ends the recorded claim.
 `ghapp` refuses a comment whose `repair-claim:` line has no owner or time.
 A record for another comment, pull request or worktree, or for an expired,
 released or taken claim, counts for nothing. The fleet runner's
