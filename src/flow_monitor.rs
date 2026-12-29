@@ -68,8 +68,8 @@ const MAX_DELIVERED_TEXTS: usize = 8;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct EnqueueRefusal {
-    #[serde(default)]
-    pub base: String,
+    /// When a report last listed the pull request.
+    pub listed_at: DateTime<Utc>,
     pub head: String,
     pub message: String,
     pub passes: u8,
@@ -402,10 +402,6 @@ fn enqueue_refusal_pass(
         if !readable_report(report) {
             continue;
         }
-        let Some(base) = report.get("base").and_then(Value::as_str) else {
-            continue;
-        };
-        let mut listed = std::collections::BTreeSet::new();
         for pr in report
             .get("prs")
             .and_then(Value::as_array)
@@ -416,9 +412,8 @@ fn enqueue_refusal_pass(
                 continue;
             };
             let key = format!("{repo}#{number}");
-            listed.insert(key.clone());
             if let Some(streak) = ledger.enqueue_refusals.get_mut(&key) {
-                base.clone_into(&mut streak.base);
+                streak.listed_at = now;
             }
             let head = pr.get("head_sha").and_then(Value::as_str);
             if pr.get("blocked_on").and_then(Value::as_str) == Some("deferred_pass_budget") {
@@ -461,7 +456,7 @@ fn enqueue_refusal_pass(
                 .enqueue_refusals
                 .entry(key.clone())
                 .or_insert_with(|| EnqueueRefusal {
-                    base: base.to_owned(),
+                    listed_at: now,
                     head: head.to_owned(),
                     message: String::new(),
                     passes: 0,
@@ -469,7 +464,7 @@ fn enqueue_refusal_pass(
                 });
             if streak.head != head {
                 *streak = EnqueueRefusal {
-                    base: base.to_owned(),
+                    listed_at: now,
                     head: head.to_owned(),
                     message: String::new(),
                     passes: 0,
@@ -535,8 +530,10 @@ fn enqueue_refusal_pass(
                 }
             }
         }
+        // One report lists the pull requests of one base. One that it does not list may be open
+        // on another base, or on its way there, so it is forgotten only after a day.
         ledger.enqueue_refusals.retain(|key, refusal| {
-            !key.starts_with(&format!("{repo}#")) || refusal.base != base || listed.contains(key)
+            !key.starts_with(&format!("{repo}#")) || now - refusal.listed_at < Duration::hours(24)
         });
         let refusals = &ledger.enqueue_refusals;
         ledger.conditions.retain(|key, _| {
@@ -776,7 +773,7 @@ mod tests {
         }
     }
     fn report(pr: &Value) -> Value {
-        serde_json::json!([{"repo":"o/r","base":"main","prs":[pr],"api_calls":{"rest":2,"graphql":3}}])
+        serde_json::json!([{"repo":"o/r","prs":[pr],"api_calls":{"rest":2,"graphql":3}}])
     }
     #[test]
     fn two_consecutive_refusals_alert_once_and_interruption_resets_the_count() {
@@ -920,10 +917,12 @@ mod tests {
             Ledger::default(),
             now,
         );
+        let admitted = serde_json::json!({"number":7,"head_sha":"a","blocked_on":"admitted"});
         let mut ledger = first.ledger.clone();
         for unreadable in [
-            serde_json::json!([{"repo":"o/r","prs":[],"errors":["failed"]}]),
-            serde_json::json!([{"repo":"o/r","prs":[],"rate_limit_deferred":{"until":1}}]),
+            // A row in another state would end the count if the report were read.
+            serde_json::json!([{"repo":"o/r","prs":[admitted],"errors":["failed"]}]),
+            serde_json::json!([{"repo":"o/r","prs":[admitted],"rate_limit_deferred":{"until":1}}]),
             serde_json::json!([{"repo":"o/r"}]),
         ] {
             let result = run_pass(&toml::Table::new(), repos, &unreadable, ledger, now);
@@ -933,7 +932,7 @@ mod tests {
         }
         let second = run_pass(&toml::Table::new(), repos, &report(&row), ledger, now);
         assert_eq!(second.alerts.len(), 1);
-        // Negative controls: readable other state and a readable empty census clear.
+        // Negative controls: readable other state clears, and so does a day without the row.
         let other = serde_json::json!({"number":7,"head_sha":"b","blocked_on":"admitted"});
         let cleared = run_pass(
             &toml::Table::new(),
@@ -946,9 +945,9 @@ mod tests {
         let absent = run_pass(
             &toml::Table::new(),
             repos,
-            &serde_json::json!([{"repo":"o/r","base":"main","prs":[]}]),
+            &serde_json::json!([{"repo":"o/r","prs":[]}]),
             first.ledger,
-            now,
+            now + Duration::hours(24),
         );
         assert!(!absent.ledger.enqueue_refusals.contains_key("o/r#7"));
     }
