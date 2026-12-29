@@ -421,6 +421,8 @@ fn enqueue_refusal_pass(
                 .get("mutation")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
+            // `refusal_token` builds both values and replaces every comma in GitHub's
+            // message, so splitting at commas never cuts a message.
             let Some(raw_message) = raw_message.filter(|message| {
                 mutation
                     .split(',')

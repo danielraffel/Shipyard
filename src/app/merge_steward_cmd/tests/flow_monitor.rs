@@ -194,6 +194,33 @@ fn repeated_enqueue_refusal_reaches_the_existing_lead_relay_once() {
     assert!(observe(&other, third.ledger).alerts.is_empty());
 }
 
+/// The steward joins mutation tokens with commas, and the monitor splits them there. The
+/// builder of the token takes the commas out of GitHub's message, so both agree.
+#[test]
+fn a_refusal_message_with_a_comma_is_counted_and_alerted() {
+    let answer = r#"{"data":{"enqueuePullRequest":null},"errors":[{"type":"UNPROCESSABLE","message":"Required status check \"build, test\" is expected."}]}"#;
+    let message = super::super::mutation_outcome::definitive_refusal(answer).expect("refused");
+    assert!(message.contains("build, test"));
+    let token = super::super::mutation_outcome::refusal_token(&message);
+    let refused = json!({"number": 9, "head_sha": "head9", "blocked_on": token,
+        "mutation": format!("other,{token}")});
+    let observe = |ledger| {
+        flow_monitor::run_pass(
+            &config(),
+            &[REPO.to_owned()],
+            &json!([{"repo": REPO, "prs": [refused]}]),
+            ledger,
+            at(10),
+            &|_, _| "lead".to_owned(),
+        )
+    };
+    let first = observe(Ledger::default());
+    assert!(first.alerts.is_empty());
+    let second = observe(first.ledger);
+    assert_eq!(second.alerts.len(), 1);
+    assert!(second.alerts[0].reason.contains("build; test"));
+}
+
 #[test]
 fn landing_alerts_route_all_key_formats_to_the_repository_lead() {
     let state = tempfile::tempdir().expect("state directory");
