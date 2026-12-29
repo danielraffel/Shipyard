@@ -841,7 +841,7 @@ fn code_owners_move(kind: &str, facts: &Facts<'_>) -> Option<NextAction> {
         "enqueue_refused" => {
             let safe_arg = crate::relay::safe_relay_text(arg);
             let guidance = if safe_arg.contains("Required status check \"")
-                && safe_arg.ends_with("\" is expected")
+                && (safe_arg.ends_with("\" is expected") || safe_arg.ends_with("\" is expected."))
             {
                 "The newest run of that check at this head did not report the named context. Start a run that reports it, and correct the workflow so future runs report it. An edit to a description can start a run that skips the check."
             } else {
@@ -1811,6 +1811,14 @@ mod tests {
         assert!(expected.action.contains("Start a run that reports it"));
         assert!(expected.action.contains("correct the workflow"));
         assert!(expected.action.contains("every pass"));
+        let expected_with_period = next(
+            "enqueue_refused:Required status check \"X\" is expected.",
+            None,
+            true,
+            "CLEAN",
+        );
+        assert!(expected_with_period.action.contains("newest run"));
+        assert!(expected_with_period.action.contains("correct the workflow"));
         // Control: a different GitHub refusal must not get check-specific advice.
         let other = next(
             "enqueue_refused:Base branch was modified",

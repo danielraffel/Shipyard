@@ -134,7 +134,7 @@ fn observe(config: &toml::Table, ledger: Ledger, minutes: i64) -> PassResult {
     flow_monitor::run_pass(
         config,
         &[REPO.to_owned()],
-        &json!([{"repo": REPO, "prs": [], "landing": landing}]),
+        &json!([{"repo": REPO, "base": "main", "prs": [], "landing": landing}]),
         ledger,
         at(minutes),
         &|_, _| "lead".to_owned(),
@@ -151,6 +151,172 @@ fn load(state: &Path) -> Ledger {
     flow_monitor::load(&state.join("flow-monitor.json")).expect("load ledger")
 }
 
+fn refusal_row(number: u64, message: &str) -> serde_json::Value {
+    json!({"number": number, "head_sha": format!("head{number}"),
+        "blocked_on": format!("enqueue_refused:{message}"),
+        "mutation": format!("enqueue_refused:{message}")})
+}
+
+/// With the facts of the landing alarms, as in a real report: they share the ledger's conditions.
+fn refusal_pass(base: &str, prs: &[serde_json::Value], ledger: Ledger) -> PassResult {
+    let facts = |row: &serde_json::Value| PrFacts {
+        number: row["number"].as_u64().expect("number"),
+        head: row["head_sha"].as_str().expect("head").to_owned(),
+        ..PrFacts::default()
+    };
+    let landing = Facts {
+        base: base.to_owned(),
+        base_sha: Some("base".to_owned()),
+        merge_queue: true,
+        prs: prs.iter().map(facts).collect(),
+    };
+    flow_monitor::run_pass(
+        &config(),
+        &[REPO.to_owned()],
+        &json!([{"repo": REPO, "base": base, "prs": prs, "landing": landing}]),
+        ledger,
+        at(10),
+        &|_, _| "lead".to_owned(),
+    )
+}
+
+#[test]
+fn refusal_cleanup_only_touches_the_observed_base() {
+    let main = refusal_row(7, "A");
+    let first = refusal_pass("main", std::slice::from_ref(&main), Ledger::default());
+    let delivered = refusal_pass("main", &[main], first.ledger);
+    let mut ledger = delivered.ledger;
+    ledger.attempted(&delivered.alerts[0].key, true, at(10));
+    let pending = refusal_pass("main", &[refusal_row(7, "B")], ledger);
+    assert_eq!(pending.alerts.len(), 1);
+    let release = refusal_pass("release", &[refusal_row(8, "C")], pending.ledger);
+    let untouched = refusal_pass("release", &[], release.ledger);
+    assert!(untouched.alerts.is_empty());
+    assert!(
+        untouched
+            .ledger
+            .enqueue_refusals
+            .contains_key("owner/repo#7")
+    );
+    assert_eq!(untouched.ledger.enqueue_refusals["owner/repo#7"].passes, 3);
+    assert_eq!(
+        untouched.ledger.enqueue_refusals["owner/repo#7"].delivered_texts,
+        ["A"]
+    );
+    assert!(
+        untouched
+            .ledger
+            .conditions
+            .contains_key("enqueue_refused:owner/repo#7")
+    );
+    assert!(
+        !untouched
+            .ledger
+            .enqueue_refusals
+            .contains_key("owner/repo#8")
+    );
+    let cleared = refusal_pass("main", &[], untouched.ledger);
+    assert!(!cleared.ledger.enqueue_refusals.contains_key("owner/repo#7"));
+    assert!(
+        !cleared
+            .ledger
+            .conditions
+            .contains_key("enqueue_refused:owner/repo#7")
+    );
+}
+
+#[test]
+fn refusal_follows_a_pull_request_to_its_new_base() {
+    let first = refusal_pass("release", &[refusal_row(8, "C")], Ledger::default());
+    let moved = refusal_pass("main", &[refusal_row(8, "C")], first.ledger);
+    let old_base = refusal_pass("release", &[], moved.ledger);
+    assert_eq!(
+        old_base.ledger.enqueue_refusals["owner/repo#8"].base,
+        "main"
+    );
+    assert!(
+        old_base
+            .ledger
+            .conditions
+            .contains_key("enqueue_refused:owner/repo#8")
+    );
+    assert_eq!(old_base.ledger.enqueue_refusals["owner/repo#8"].passes, 2);
+}
+
+#[test]
+fn deferred_budget_row_keeps_the_refusal_streak() {
+    let first = refusal_pass("main", &[refusal_row(7, "A")], Ledger::default());
+    let deferred = refusal_pass(
+        "main",
+        &[json!({"number": 7, "head_sha": "head7", "blocked_on": "deferred_pass_budget"})],
+        first.ledger,
+    );
+    assert_eq!(deferred.ledger.enqueue_refusals["owner/repo#7"].passes, 1);
+    let second = refusal_pass("main", &[refusal_row(7, "A")], deferred.ledger);
+    assert_eq!(second.alerts.len(), 1);
+}
+
+#[test]
+fn pending_refusal_waits_for_its_own_message_again() {
+    let first = refusal_pass("main", &[refusal_row(7, "A")], Ledger::default());
+    let delivered = refusal_pass("main", &[refusal_row(7, "A")], first.ledger);
+    let mut ledger = delivered.ledger;
+    ledger.attempted(&delivered.alerts[0].key, true, at(10));
+    let pending = refusal_pass("main", &[refusal_row(7, "B")], ledger);
+    assert_eq!(pending.alerts.len(), 1);
+    let mut ledger = pending.ledger;
+    ledger.attempted(&pending.alerts[0].key, false, at(10));
+    let repeated = refusal_pass("main", &[refusal_row(7, "A")], ledger);
+    assert!(repeated.alerts.is_empty());
+    assert!(
+        repeated.ledger.conditions["enqueue_refused:owner/repo#7"]
+            .reason
+            .contains('B')
+    );
+    let again = refusal_pass("main", &[refusal_row(7, "B")], repeated.ledger);
+    assert_eq!(again.alerts.len(), 1);
+    assert!(again.alerts[0].reason.contains('B'));
+}
+
+#[test]
+fn an_undelivered_refusal_is_sent_again() {
+    let first = refusal_pass("main", &[refusal_row(7, "A")], Ledger::default());
+    let mut pass = refusal_pass("main", &[refusal_row(7, "A")], first.ledger);
+    for _ in 0..2 {
+        assert_eq!(pass.alerts.len(), 1);
+        pass.ledger.attempted(&pass.alerts[0].key, false, at(10));
+        pass = refusal_pass("main", &[refusal_row(7, "A")], pass.ledger);
+    }
+}
+
+#[test]
+fn pending_refusal_waits_for_a_readable_observation() {
+    let first = refusal_pass("main", &[refusal_row(7, "A")], Ledger::default());
+    let pending = refusal_pass("main", &[refusal_row(7, "B")], first.ledger);
+    assert_eq!(pending.alerts.len(), 1);
+    let unobserved = flow_monitor::run_pass(
+        &config(),
+        &[REPO.to_owned()],
+        &json!([]),
+        pending.ledger,
+        at(10),
+        &|_, _| "lead".to_owned(),
+    );
+    assert!(unobserved.alerts.is_empty());
+    assert!(
+        unobserved
+            .ledger
+            .conditions
+            .contains_key("enqueue_refused:owner/repo#7")
+    );
+    assert_eq!(
+        refusal_pass("main", &[refusal_row(7, "B")], unobserved.ledger)
+            .alerts
+            .len(),
+        1
+    );
+}
+
 #[test]
 fn repeated_enqueue_refusal_reaches_the_existing_lead_relay_once() {
     let state = tempfile::tempdir().expect("state directory");
@@ -163,7 +329,7 @@ fn repeated_enqueue_refusal_reaches_the_existing_lead_relay_once() {
         flow_monitor::run_pass(
             &config,
             &[REPO.to_owned()],
-            &json!([{"repo": REPO, "prs": [pr]}]),
+            &json!([{"repo": REPO, "base": "main", "prs": [pr]}]),
             ledger,
             at(10),
             &|_, _| "lead".to_owned(),
@@ -208,7 +374,7 @@ fn a_refusal_message_with_a_comma_is_counted_and_alerted() {
         flow_monitor::run_pass(
             &config(),
             &[REPO.to_owned()],
-            &json!([{"repo": REPO, "prs": [refused]}]),
+            &json!([{"repo": REPO, "base": "main", "prs": [refused]}]),
             ledger,
             at(10),
             &|_, _| "lead".to_owned(),
