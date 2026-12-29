@@ -300,8 +300,9 @@ releases and takes.
 
 ## Who you are
 
-A session proves a claim is its own in one of two ways. A claim comment that
-carries a proof marker needs the matching secret in the worktree instead.
+A session normally proves a claim is its own with the claim proof held by its
+worktree. The legacy name-only exceptions below apply only to claims without
+a proof.
 
 ### Post the claim with `shipyard claim post` (any session)
 
@@ -311,12 +312,14 @@ shipyard claim post --pr 462 --owner lane-a --until 2h      # or --until 2026-11
 shipyard claim release --pr 462
 ```
 
-`post` posts `repair-claim: <owner> until <YYYY-MM-DDTHH:MM:SSZ>` through
-`ghapp`, checks the posted body, and writes one record to this worktree's own
-git config (`config.worktree`, turning on `extensions.worktreeConfig` if it is
-off; as `git worktree add` does, it first moves a shared `core.bare=true` or
-`core.worktree` to the main worktree's `config.worktree`, so a bare clone's
-worktrees keep working):
+`post` makes a fresh 32-byte secret, posts the claim and its SHA-256 proof line
+through `ghapp`, checks the posted body, and writes the secret with mode 0600
+under this worktree's own git directory. The claim record remains in this
+worktree's `config.worktree`:
+
+```text
+<!-- repair-claim-proof: sha256:<64 hex> -->
+```
 
 ```text
 shipyard.claim.<owner>/<repo>#<pr>.record = <owner> <until> <comment-id>
@@ -332,62 +335,64 @@ takes `--owner` only as `name` or `name/tag` of letters, digits and `._-`, the
 grammar Pulp's `prepush_claim_check.py` reads. The time is always written with
 seconds and a `Z`, which both checkers read; Pulp reads `+00:00` as an
 unreadable time, which it counts as live for ever. Posting again under the
-same owner renews the claim and replaces the record.
+same owner renews the claim and replaces the proof and record together. The
+secret is never printed or put in shared config. It is stored before the
+comment is posted, beside any earlier secret, so a post whose answer is lost can
+still be proven. `post` refuses while another worktree holds a claim with a
+proof, also under the same owner name.
 
-The fence counts a claim as yours only when all of these hold:
+For a proof-bearing claim, the fence counts it as yours when:
 
-- the record is in this worktree's own `config.worktree` (a record in the
-  clone's shared `.git/config`, a global config or a `-c` does not count, so
-  one worktree's claim never covers another worktree of the same clone);
-- it names this exact repository and pull request, and the pull request is the
-  open one whose head is the pushed branch;
-- a trusted comment with that id holds a live claim by that owner: not
-  expired, not released, not taken since. A later claim under the same owner
-  name is another comment, so it does not match.
+- the pull request is the open one whose head is the pushed branch;
+- a trusted comment holds a live claim: not expired, released, or taken by
+  another owner since; and
+- the proof file for this repository and pull request in this worktree hashes
+  to the comment's 64-hex digest. A missing or outdated record does not
+  invalidate that proof. A missing, malformed or duplicated proof line never
+  matches, and an exported owner name cannot replace it.
 
-The checker also recognizes a proof marker on the claim comment:
+A later claim, pending claim, or take by the same owner without a proof keeps
+the earlier proof while the earlier claim is live at that comment's time. A
+release, take by another owner, or expiry ends that inheritance.
 
-```text
-<!-- repair-claim-proof: sha256:<64 hex> -->
-```
-
-For a claim carrying that marker, the current worktree must hold a secret whose
-SHA-256 digest matches the marker. A missing, malformed or duplicated marker,
-or a missing matching secret, never counts as ownership. The checker reads
-proof secrets from the worktree's private git directory; this command surface
-does not create or update them.
-
-A claim without a marker counts as before, by its record or by the exported
-owner name.
+Claims without a proof remain compatible with older clients and the fleet
+runner. Until `2027-01-11T00:00:00Z`, an exported owner name can match such a
+claim and the fence prints that it should be posted with `shipyard claim post`.
+After that time, only repair-lane signers retain the exported-name behavior;
+an exact worktree record still matches a legacy claim without a proof.
 
 Every other live claim on the pull request still refuses the push (a repair
 lane's gives way to a pusher that is not one). A record that matches no live
-claim prints a note naming it and counts for nothing.
+claim prints a note and counts for nothing. A legacy claim may also be matched
+by a record in this worktree's `config.worktree` naming that exact live comment;
+records from shared or global config do not count.
 
 `release` reads the pull request first. It posts `repair-claim-released:
 <owner>` only while the record's comment still holds the claim; a stale record
 (expired, released, taken, or the name claimed again by another session) posts
 nothing, since a release by name would end that other session's claim. Either
-way it removes the record.
+way it removes the record and the proof file. A successful take writes a fresh
+proof file and record in the taker's worktree. A failed take preserves earlier
+local claim files.
 
 A record lives as long as the worktree. A later session reusing the same
 worktree inherits it until the claim expires (24h at most), so release a claim
 when the work is done.
 
-This is a coordination fence, not a trust boundary. The same user could write
-the record by hand, as they could set `SHIPYARD_CLAIM_OWNER`; the record is
-no weaker than that variable, and it is state the claim command produces, not
-an override.
+The proof is local coordination state. It does not change claim precedence,
+hold labels, or the rule for sessions that are not repair lanes.
 
 ### Name the owner with `SHIPYARD_CLAIM_OWNER` (the fleet runner)
 
-`SHIPYARD_CLAIM_OWNER` is the owner name you claimed with. A live claim by that
-name does not block you, unless its comment carries a proof marker: then the
-name is not enough. When it is unset and no record matches, every live
-claim by another owner who is not a repair lane does, and a repair lane's
-claim gives way with a note
-([above](#a-repair-lanes-claim-gives-way-to-the-owner)). The fleet runner exports it; other sessions post their claim
-instead.
+`SHIPYARD_CLAIM_OWNER` is the owner name used by the fleet runner. Before
+`2027-01-11T00:00:00Z`, a live claim without a proof by that name does not
+block the runner and the fence prints a reminder to post it with
+`shipyard claim post`. After the cutoff, only repair-lane signers retain this
+legacy name-only behavior. A live proof-bearing claim always needs the matching
+worktree proof, regardless of the exported name. A live claim by another owner
+who is not a repair lane refuses the push, and a repair lane's claim gives way
+with a note ([above](#a-repair-lanes-claim-gives-way-to-the-owner)). The fleet
+runner exports it; other sessions post their claim instead.
 
 The owner is not inferred from the session: no environment variable carries an
 agent's team name or cmux tab title (cmux exports only UUIDs, and its title
@@ -396,16 +401,17 @@ one team, so matching it would let a teammate pass its lead's claim.
 
 ## Taking a claim
 
-The refusal names one way forward:
+The refusal gives these choices in order:
 
 ```text
-claim-fence: to take it over, run `shipyard claim take --repo <repo> --pr <n> --from <owner> --reason "..."`, naming the owner exactly as written (owner names can collide), then push again.
+claim-fence: comment on the pull request and wait for the holder; or push again after <end time>; if the holder is gone, take it over with `shipyard claim take --repo <repo> --pr <n> --from <owner> --reason "..."`, then push again (owner names can collide).
 ```
 
 `shipyard claim take` needs `SHIPYARD_CLAIM_OWNER`, checks that `<owner>` holds
-a live claim, posts `repair-claim-taken: <you> from <owner> reason=...` through
-`ghapp`, and checks the posted body. Push again afterwards; the fence then reads
-the claim as yours.
+a live claim, posts `repair-claim-taken: <you> from <owner> reason=...` and a
+SHA-256 proof line through `ghapp`, checks the posted body, and stores the
+secret and record in the taker's worktree. Push again afterwards; the fence
+then reads the claim as yours even after the legacy cutoff.
 
 ## When GitHub cannot be read
 

@@ -4,20 +4,24 @@
 //! this module only does the I/O.
 
 use std::ffi::OsString;
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
+
 use chrono::Utc;
+use ring::rand::{SecureRandom, SystemRandom};
 use sha2::{Digest, Sha256};
 
 use super::CliFailure;
 use super::cli::ClaimCommand;
 use crate::claim_fence::{
     ClaimProofRecord, ClaimRecord, Fence, FenceEnv, FenceIo, RECORD_KEY_PATTERN,
-    check_push_with_proofs, parse_until, post, pushed_branches, release, take,
+    check_push_with_proofs, parse_until, post_with_proof, pushed_branches, release, take,
 };
 
 mod kept;
@@ -147,8 +151,7 @@ pub(super) fn claim_command<W: Write>(
                 run_tool("ghapp", repo, args, true, WRITE_TIMEOUT).map_err(|error| error.text)
             };
             let env = FenceEnv::from_env(&|name| std::env::var(name).ok());
-            let posted = take(&io, &write, &env, &repo, pr, &from, &reason)
-                .map_err(|error| CliFailure::new(1, format!("claim take refused: {}", error.0)))?;
+            let posted = take_proven_claim(cwd, &io, &write, &env, &repo, pr, &from, &reason)?;
             writeln!(stdout, "{posted}").map_err(|error| CliFailure::new(1, error.to_string()))?;
             Ok(ExitCode::SUCCESS)
         }
@@ -181,18 +184,7 @@ fn post_command<W: Write>(
     let write = |repo: &str, args: &[String]| {
         run_tool("ghapp", repo, args, true, WRITE_TIMEOUT).map_err(|error| error.text)
     };
-    let (record, posted) = post(&io, &write, &repo, pr, owner, until)
-        .map_err(|error| CliFailure::new(1, format!("claim post refused: {}", error.0)))?;
-    write_record(cwd, &record).map_err(|error| {
-        CliFailure::new(
-            1,
-            format!(
-                "{posted}\nclaim post: the claim is posted but this worktree could not \
-                 record it ({error}), so the fence will not count it as yours; post \
-                 `repair-claim-released: {owner}` on {repo}#{pr} and try again"
-            ),
-        )
-    })?;
+    let (record, posted) = post_proven_claim(cwd, &io, &write, &repo, pr, owner, until)?;
     writeln!(
         stdout,
         "{posted}\nrecorded in this worktree: {} = {}",
@@ -201,6 +193,87 @@ fn post_command<W: Write>(
     )
     .map_err(|error| CliFailure::new(1, error.to_string()))?;
     Ok(ExitCode::SUCCESS)
+}
+
+fn new_claim_secret(verb: &str) -> Result<([u8; 32], String), CliFailure> {
+    let mut secret = [0_u8; 32];
+    SystemRandom::new().fill(&mut secret).map_err(|error| {
+        CliFailure::new(1, format!("claim {verb} refused: random proof: {error}"))
+    })?;
+    let digest = hex::encode(Sha256::digest(secret));
+    Ok((secret, digest))
+}
+
+/// Secrets kept for one pull request: the claim's own and those of posts that
+/// may have reached GitHub without an answer.
+const MAX_SECRETS: usize = 8;
+
+/// Post a claim or a take through `post`, which gets the digest of a new
+/// secret. The secret is on disk before the comment exists, beside the earlier
+/// ones, so whatever fails afterwards this worktree can still prove a claim
+/// that reached GitHub. A confirmed comment drops the earlier ones.
+fn with_new_proof(
+    cwd: &Path,
+    repo: &str,
+    pr: u64,
+    verb: &str,
+    post: impl FnOnce(&str) -> Result<(ClaimRecord, String), crate::claim_fence::TakeError>,
+) -> Result<(ClaimRecord, String), CliFailure> {
+    let (secret, digest) = new_claim_secret(verb)?;
+    let refused = |error: String| CliFailure::new(1, format!("claim {verb} refused: {error}"));
+    let path = claim_proof_path(cwd, repo, pr).map_err(&refused)?;
+    let mut secrets = vec![secret];
+    secrets.extend(read_secrets(&path));
+    secrets.truncate(MAX_SECRETS);
+    write_claim_proof(&path, &secrets)
+        .map_err(|error| refused(format!("the proof could not be stored: {error}")))?;
+    let (record, posted) = post(&digest).map_err(|error| refused(error.0))?;
+    // Only tidying: the new secret is stored already.
+    let _ = write_claim_proof(&path, &[secret]);
+    write_record(cwd, &record).map_err(|error| {
+        CliFailure::new(
+            1,
+            format!(
+                "{posted}\nclaim {verb}: the claim is posted and this worktree can push, but its \
+                 record could not be stored: {error}. To end the claim early, comment \
+                 `repair-claim-released: {}`",
+                record.owner
+            ),
+        )
+    })?;
+    Ok((record, posted))
+}
+
+fn post_proven_claim(
+    cwd: &Path,
+    io: &FenceIo<'_>,
+    write: crate::claim_fence::Write<'_>,
+    repo: &str,
+    pr: u64,
+    owner: &str,
+    until: chrono::DateTime<Utc>,
+) -> Result<(ClaimRecord, String), CliFailure> {
+    let held = read_claim_proofs(cwd, repo, pr);
+    with_new_proof(cwd, repo, pr, "post", |digest| {
+        post_with_proof(io, write, repo, pr, owner, until, Some((digest, &held)))
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn take_proven_claim(
+    cwd: &Path,
+    io: &FenceIo<'_>,
+    write: crate::claim_fence::Write<'_>,
+    env: &FenceEnv,
+    repo: &str,
+    pr: u64,
+    from: &str,
+    reason: &str,
+) -> Result<String, CliFailure> {
+    with_new_proof(cwd, repo, pr, "take", |digest| {
+        take(io, write, env, repo, pr, from, reason, Some(digest))
+    })
+    .map(|(_, posted)| posted)
 }
 
 fn pending_line(
@@ -261,12 +334,24 @@ fn release_command<W: Write>(
     let write = |repo: &str, args: &[String]| {
         run_tool("ghapp", repo, args, true, WRITE_TIMEOUT).map_err(|error| error.text)
     };
-    let posted = release(&io, &write, &repo, &record)
-        .map_err(|error| CliFailure::new(1, format!("claim release refused: {}", error.0)))?;
+    let posted = release(
+        &io,
+        &write,
+        &repo,
+        &record,
+        &read_claim_proofs(cwd, &repo, pr),
+    )
+    .map_err(|error| CliFailure::new(1, format!("claim release refused: {}", error.0)))?;
     remove_record(cwd, &repo, pr).map_err(|error| {
         CliFailure::new(
             1,
             format!("{posted}\nclaim release: the record could not be removed: {error}"),
+        )
+    })?;
+    remove_claim_proof(cwd, &repo, pr).map_err(|error| {
+        CliFailure::new(
+            1,
+            format!("{posted}\nclaim release: the proof could not be removed: {error}"),
         )
     })?;
     writeln!(stdout, "{posted}").map_err(|error| CliFailure::new(1, error.to_string()))?;
@@ -399,8 +484,9 @@ fn run_fence(
     if branches.is_empty() {
         return Fence::Allow;
     }
+    let records = read_records(cwd);
     let env = FenceEnv {
-        records: read_records(cwd),
+        records,
         ..env.clone()
     };
     let read =
@@ -497,6 +583,41 @@ fn read_claim_proofs(cwd: &Path, repo: &str, pr: u64) -> Vec<ClaimProofRecord> {
             digest: hex::encode(Sha256::digest(secret)),
         })
         .collect()
+}
+
+fn remove_claim_proof(cwd: &Path, repo: &str, pr: u64) -> Result<(), String> {
+    let Ok(path) = claim_proof_path(cwd, repo, pr) else {
+        return Ok(());
+    };
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+fn write_claim_proof(path: &Path, secrets: &[[u8; 32]]) -> Result<(), String> {
+    let temp = path.with_extension(format!("tmp-{}", std::process::id()));
+    let result = (|| {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut file = options.open(&temp).map_err(|error| error.to_string())?;
+        file.write_all(&secrets.concat())
+            .map_err(|error| error.to_string())?;
+        file.sync_all().map_err(|error| error.to_string())?;
+        #[cfg(not(unix))]
+        if path.exists() {
+            fs::remove_file(path).map_err(|error| error.to_string())?;
+        }
+        fs::rename(&temp, path).map_err(|error| error.to_string())?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
 }
 
 fn git_ok(command: &mut Command) -> Result<String, String> {
