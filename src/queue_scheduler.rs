@@ -230,7 +230,8 @@ impl AlreadyMergedObserver {
         })
     }
 
-    /// The jobs for which GitHub answered, and when. A failed or skipped question is no answer.
+    /// The jobs that GitHub's last answer allows to start, and when it came. A failed or skipped
+    /// question is no answer, and a merge of the job's own commit is no permission.
     pub(crate) fn answers(
         &self,
         jobs: &[Job],
@@ -243,8 +244,12 @@ impl AlreadyMergedObserver {
             };
             let key = (canonical_repository(&request.repo), request.pr);
             let cached = self.observations.get(&key)?;
-            (!matches!(cached.result, MergedPrObservation::Unknown))
-                .then(|| (job.id.clone(), cached.observed_at))
+            let may_start = match &cached.result {
+                MergedPrObservation::Unknown => false,
+                MergedPrObservation::NotMerged => true,
+                MergedPrObservation::Merged(head) => *head != request.sha,
+            };
+            may_start.then(|| (job.id.clone(), cached.observed_at))
         };
         jobs.iter().filter_map(answer).collect()
     }
@@ -2757,6 +2762,41 @@ mod tests {
                 .observations
                 .contains_key(&("owner/one".to_owned(), 2))
         );
+        assert!(observer.answers(&jobs, &store).is_empty());
+    }
+
+    #[test]
+    fn a_skipped_question_makes_no_new_answer_and_a_merged_job_has_none() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = QueueRequestStore::new(temp.path()).expect("store");
+        let ids = ["merged", "merged-elsewhere", "open"];
+        let jobs = ids.map(|id| job(id, JobStatus::Pending, Priority::Normal, 0));
+        for (id, pr) in ids.into_iter().zip(1..) {
+            save_ship(&store, id, "owner/one", pr);
+        }
+        let mut observer = AlreadyMergedObserver {
+            client: None,
+            observations: BTreeMap::new(),
+            pending_deadline_cursor: None,
+            running_deadline_cursor: None,
+        };
+        // `save_ship` submits the commit abc123.
+        observer.observe_pending_with(&jobs, &store, |_, pr| {
+            [Some("abc123"), Some("another"), None][usize::try_from(pr).expect("small") - 1]
+                .map(str::to_owned)
+        });
+        let old = Instant::now().checked_sub(StdDuration::from_secs(40));
+        for cached in observer.observations.values_mut() {
+            cached.observed_at = old.expect("earlier");
+        }
+        let no_time = Instant::now();
+        let fetch = |_: &str, _, _| panic!("there is no time to ask");
+        observer.observe_pending_with_deadline(&jobs, &store, no_time, fetch);
+        let answers = observer.answers(&jobs, &store);
+        assert_eq!(answers.len(), 2);
+        for ((id, at), expected) in answers.iter().zip(&ids[1..]) {
+            assert_eq!((id.as_str(), Some(*at)), (*expected, old));
+        }
     }
 
     #[test]

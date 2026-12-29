@@ -46,7 +46,7 @@ impl CheckoutSchedule {
 
     /// Record that the checkout was read, whatever came of it. This decides only when it is read
     /// again; whether a job may start is up to [`StartFence`]. `again_soon`: there was no time
-    /// left to ask the provider, or a job that could start still has no answer.
+    /// left to ask the provider.
     pub(crate) fn looked(&mut self, cwd: &Path, jobs: Jobs, now: Instant, again_soon: bool) {
         let wait = if again_soon || jobs.iter().any(|(_, running, _)| *running) {
             RUNNING_WAIT
@@ -65,10 +65,11 @@ impl CheckoutSchedule {
         self.0.insert(cwd.to_path_buf(), look);
     }
 
-    /// Look at `cwd` on the next tick, unless that was done after `since`.
-    pub(crate) fn want(&mut self, cwd: &Path, since: Instant) {
+    /// A job that could start has had no answer since `since`. Look on the next tick, or 30 seconds
+    /// after the last look if that brought none: it may have failed or left the question out.
+    pub(crate) fn want(&mut self, cwd: &Path, since: Instant, now: Instant) {
         if let Some(look) = self.0.get_mut(cwd) {
-            look.wanted |= look.at <= since;
+            look.wanted |= look.at <= since || now.duration_since(look.at) >= RUNNING_WAIT;
         }
     }
 
@@ -119,11 +120,6 @@ impl StartFence {
         self.answered
             .retain(|_, old| at.saturating_duration_since(*old) <= FRESH);
         self.answered.insert(id, at);
-    }
-
-    /// Whether the job could start and has no answer yet.
-    pub(crate) fn holds(&self, id: &str) -> bool {
-        self.held.contains_key(id) && !self.answered.contains_key(id)
     }
 
     /// Whether the job, which could start otherwise, may do so.
@@ -211,14 +207,17 @@ mod tests {
         schedule.looked(cwd, waiting.clone(), now, false);
         let since = now + Duration::from_secs(1);
         assert!(!schedule.due(cwd, &waiting, since));
-        schedule.want(cwd, since);
+        schedule.want(cwd, since, since);
         assert!(schedule.due(cwd, &waiting, since));
         let look = since + Duration::from_secs(1);
-        schedule.looked(cwd, waiting.clone(), look, true);
-        // It is still held since then. Without an answer the next look comes after its wait.
-        schedule.want(cwd, since);
+        schedule.looked(cwd, waiting.clone(), look, false);
+        // It is still held since then, and this look would count for two minutes.
+        schedule.want(cwd, since, look);
         assert!(!schedule.due(cwd, &waiting, look));
-        assert!(schedule.due(cwd, &waiting, look + RUNNING_WAIT));
+        let later = look + RUNNING_WAIT;
+        assert!(!schedule.due(cwd, &waiting, later));
+        schedule.want(cwd, since, later);
+        assert!(schedule.due(cwd, &waiting, later));
     }
 
     #[test]
@@ -228,11 +227,9 @@ mod tests {
         fence.answered("other".to_owned(), now);
         let held = |since, keep_place| Start::Held { since, keep_place };
         assert_eq!(fence.may_start("a", now), held(now, true));
-        assert!(fence.holds("a"));
         let later = now + KEEP_PLACE;
         assert_eq!(fence.may_start("a", later), held(now, false));
         fence.answered("a".to_owned(), later);
-        assert!(!fence.holds("a"));
         assert_eq!(fence.may_start("a", later + FRESH), Start::Now);
     }
 
