@@ -526,13 +526,13 @@ pub(crate) fn publish(
     let (mut record, mut bundle) = (prepared.record, prepared.bundle);
     let _files = store.files()?;
     if let Some(old) = store.stored(&record)? {
-        if old.kept_at > record.kept_at {
-            return Ok(old);
-        }
-        if let Some(bytes) = store.intact(&old)?
-            && !needs_no_more(git, worktree, &bundle, &bytes)
-        {
-            (record.bundle_sha256, bundle) = (old.bundle_sha256, bytes);
+        if let Some(bytes) = store.intact(&old)? {
+            if old.kept_at > record.kept_at {
+                return Ok(old);
+            }
+            if !needs_no_more(git, worktree, &bundle, &bytes) {
+                (record.bundle_sha256, bundle) = (old.bundle_sha256, bytes);
+            }
         }
     }
     let path = store.named(&record);
@@ -578,10 +578,10 @@ pub(crate) fn keep_and_announce(
             None => return Ok(Some((record, Ok(())))),
         }
     }
+    let bundle = store.intact(&record)?.ok_or("its bundle is damaged")?;
     let announced = lock.and_then(|_lock| {
         // A stored repair ends only when it was started earlier, its own commit is an ancestor of
         // this one, and this bundle needs no more from GitHub: nothing is lost. Any other stays.
-        let bundle = store.intact(&record)?.ok_or("its bundle is damaged")?;
         for old in store.of(&record.repo, record.pr) {
             if old.kept_at < record.kept_at
                 && git.descends(worktree, &old.commit, &record.commit) == Ok(true)

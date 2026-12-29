@@ -614,59 +614,59 @@ fn a_commit_that_is_kept_again_does_not_overwrite_the_stored_bundle() {
     assert_eq!(again(), Ok(Some(new.clone())));
     // A keep that was started before it and ends after it:
     let before = |store: &Store, git: &RealGit<'_>| keep(store, git, &copy, &request, later(-1));
-    assert_eq!(world.with_git(before), Ok(Some(new)));
+    assert_eq!(world.with_git(before), Ok(Some(new.clone())));
+    // The bundle of the other one is damaged, so this one is stored.
+    std::fs::write(store.bundle(&new), "cut").expect("damaged");
+    let late = world.with_git(before).expect("kept").expect("a commit");
+    check_bundle(&late, &store.bundle(&late)).expect("whole again");
     assert!(!first.exists(), "it is removed after that");
 }
 
-/// The pull request is reset to an ancestor while a keep on its old head takes long. A repair of the
-/// new head is kept first. The late one ends nothing, also when it contains that repair.
+/// The head is replaced during a long keep. The late repair ends no newer one, even one it contains.
 #[test]
 fn a_late_repair_of_a_replaced_head_ends_nothing() {
-    late_repair(false);
-    late_repair(true);
-}
-
-fn late_repair(contains_the_newer: bool) {
-    let world = World::new();
-    let stale = world.lane();
-    git(&stale, &["worktree", "add", "-q", "../current", "main"]);
-    let current = world.temp.path().join("current");
-    let head = git(&current, &["rev-parse", "HEAD"]);
-    commit(&stale, "stale");
-    let good = commit(&current, "good");
-    if contains_the_newer {
-        git(&stale, &["merge", "-q", "--no-edit", "main"]);
-    }
-    let posted = RefCell::new(Vec::new());
-    let write = |_: &str, args: &[String]| {
-        posted.borrow_mut().push(args[3].clone());
-        Ok(String::new())
-    };
-    let keep = |git: &dyn Git, lane: &Path, base_head: &str, minute| {
-        let request = KeepRequest {
-            base_head,
-            ..world.request("gate")
+    for contains_the_newer in [false, true] {
+        let world = World::new();
+        let stale = world.lane();
+        git(&stale, &["worktree", "add", "-q", "../current", "main"]);
+        let current = world.temp.path().join("current");
+        let head = git(&current, &["rev-parse", "HEAD"]);
+        commit(&stale, "stale");
+        let good = commit(&current, "good");
+        if contains_the_newer {
+            git(&stale, &["merge", "-q", "--no-edit", "main"]);
+        }
+        let posted = RefCell::new(Vec::new());
+        let write = |_: &str, args: &[String]| {
+            posted.borrow_mut().push(args[3].clone());
+            Ok(String::new())
         };
-        let clock = || later(minute);
-        keep_and_announce(&world.store(), git, &write, lane, &request, &clock, 0)
-            .expect("kept")
-            .expect("a new commit")
-    };
-    let (mut late, refused) = world.with_git(|_, git| {
-        let meanwhile = || keep(git, &current, &head, 1).1.expect("announced");
-        world.during(&meanwhile, |git| keep(git, &stale, &world.base, 0))
-    });
-    refused.expect_err("it waits");
-    let store = world.store();
-    let commits = || store.of(REPO, PR).into_iter().map(|record| record.commit);
-    assert!(commits().eq([good.clone(), late.commit.clone()]));
-    // Its end releases no claim: that belongs to the other one.
-    finish(&store, &write, &mut late, "it was dropped").expect("ended");
-    assert!(commits().eq([good]));
-    assert!(store.of(REPO, PR)[0].announced.is_some());
-    let posted = posted.into_inner();
-    assert_eq!(posted.len(), 1, "{posted:?}");
-    assert!(posted[0].contains("pending-head: "));
+        let keep = |git: &dyn Git, lane: &Path, base_head: &str, minute| {
+            let request = KeepRequest {
+                base_head,
+                ..world.request("gate")
+            };
+            let clock = || later(minute);
+            keep_and_announce(&world.store(), git, &write, lane, &request, &clock, 0)
+                .expect("kept")
+                .expect("a new commit")
+        };
+        let (mut late, refused) = world.with_git(|_, git| {
+            let meanwhile = || keep(git, &current, &head, 1).1.expect("announced");
+            world.during(&meanwhile, |git| keep(git, &stale, &world.base, 0))
+        });
+        refused.expect_err("it waits");
+        let store = world.store();
+        let commits = || store.of(REPO, PR).into_iter().map(|record| record.commit);
+        assert!(commits().eq([good.clone(), late.commit.clone()]));
+        // Its end releases no claim: that belongs to the other one.
+        finish(&store, &write, &mut late, "it was dropped").expect("ended");
+        assert!(commits().eq([good]));
+        assert!(store.of(REPO, PR)[0].announced.is_some());
+        let posted = posted.into_inner();
+        assert_eq!(posted.len(), 1, "{posted:?}");
+        assert!(posted[0].contains("pending-head: "));
+    }
 }
 
 /// Files that only GitHub has: nothing is stored, so the runner keeps the worktree and asks again.
