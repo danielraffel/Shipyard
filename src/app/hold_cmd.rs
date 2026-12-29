@@ -23,10 +23,13 @@ use crate::advance::Target;
 use crate::cloud::GitHubActions;
 use crate::config::LoadedConfig;
 use crate::identity::RuntimeMode;
-use crate::structured_hold::{Condition, HOLD_LABEL, Marker, validate_placer, validate_reason};
+use crate::structured_hold::{
+    Condition, HOLD_LABEL, Marker, Mode, other_targets, placing_notes, validate_placer,
+    validate_reason,
+};
 
 /// The pull request's live state the hold is placed on.
-const PR_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){id number state headRefOid isInMergeQueue mergeQueueEntry{state} autoMergeRequest{enabledAt} labels(first:100){nodes{name}} timelineItems(last:20,itemTypes:[REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{... on RemovedFromMergeQueueEvent{id createdAt reason}}}}}}";
+const PR_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){id number state headRefOid baseRefName isInMergeQueue mergeQueueEntry{state} autoMergeRequest{enabledAt} labels(first:100){nodes{name}} timelineItems(last:20,itemTypes:[REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{... on RemovedFromMergeQueueEvent{id createdAt reason}}}}}}";
 
 const DISARM_MUTATION: &str = "mutation($id:ID!){disablePullRequestAutoMerge(input:{pullRequestId:$id}){pullRequest{number}}}";
 
@@ -42,6 +45,8 @@ pub(super) struct HoldArgs {
     pub until: String,
     pub reason: String,
     pub placer: Option<String>,
+    /// The placer has confirmed that the condition alone ends the hold.
+    pub only_this_condition: bool,
     pub dry_run: bool,
     pub json: bool,
 }
@@ -55,6 +60,8 @@ pub(super) struct PrState {
     pub open: bool,
     pub merged: bool,
     pub head: String,
+    /// The base branch, whose config the steward follows.
+    pub base: String,
     pub labelled: bool,
     pub armed: bool,
     pub queued: bool,
@@ -103,6 +110,8 @@ pub(super) struct Report {
     pub stop: Stop,
     /// What was done (or, in a dry run, would be), in order.
     pub steps: Vec<String>,
+    /// What the placer should know about how the hold ends.
+    pub notes: Vec<String>,
     /// What failed. The command exits nonzero when there is any.
     pub failures: Vec<String>,
 }
@@ -114,6 +123,8 @@ pub(super) trait HoldGitHub {
     fn post_comment(&self, target: &Target, body: &str) -> Result<(), String>;
     fn disarm(&self, target: &Target, id: &str) -> Result<(), String>;
     fn dequeue(&self, target: &Target, id: &str) -> Result<(), String>;
+    /// `[auto_merge] structured_holds` on the pull request's base branch.
+    fn mode(&self, target: &Target, base: &str) -> Result<Mode, String>;
     /// Wait before the next read.
     fn pause(&self);
 }
@@ -271,6 +282,24 @@ fn stop(
     Stop::NotStopped { detail: last }
 }
 
+/// Refuse a reason that names another pull request than the condition does.
+/// It reads nothing: which head `head-changed` means does not matter here.
+fn check_reason(reason: &str, target: &Target, until: &str) -> Result<(), String> {
+    let condition =
+        condition(until, &"0".repeat(40)).or_else(|_| Condition::parse(until.trim()))?;
+    let others = other_targets(reason, target, &condition);
+    if others.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "the reason names {}, but only `--until {until}` is checked: the hold ends when that \
+         is met, whatever happens to the rest. Name the pull request that must land last in \
+         `--until`, or use `superseded-by:` if another one replaces this one. If the condition \
+         is right as it is, add --only-this-condition. Nothing was changed",
+        others.join(", ")
+    ))
+}
+
 /// Place the hold: read the pull request, add the label (unless it is there),
 /// stop the pull request ([`stop`]) and post the marker. The label goes first
 /// so the steward does not admit the pull request again, and a failed comment
@@ -300,6 +329,7 @@ pub(super) fn place(
         placer: placer.to_owned(),
     };
     let line = marker.render();
+    let notes = placing_notes(&github.mode(target, &state.base), &marker.condition);
     let mut report = Report {
         pr: target.label(),
         label: HOLD_LABEL,
@@ -309,6 +339,7 @@ pub(super) fn place(
         stopped: false,
         stop: Stop::DryRun,
         steps: Vec::new(),
+        notes,
         failures: Vec::new(),
     };
     if state.labelled {
@@ -344,8 +375,8 @@ pub(super) fn place(
         ));
     }
     let body = format!(
-        "Structured hold: the merge steward lifts this once the condition is met \
-         (docs/structured-holds.md).\n\n{line}"
+        "Structured hold (docs/structured-holds.md): {}.\n\n{line}",
+        report.notes.join(". Also: ")
     );
     match github.post_comment(target, &body) {
         Ok(()) => report.steps.push(format!("post marker: {line}")),
@@ -420,6 +451,22 @@ impl HoldGitHub for LiveGitHub {
     fn dequeue(&self, target: &Target, id: &str) -> Result<(), String> {
         let raw = self.queue_mutation(crate::base_health::DEQUEUE_MUTATION, id)?;
         super::merge_steward_cmd::check_dequeue_response(&raw, target.pr, None)
+    }
+
+    fn mode(&self, target: &Target, base: &str) -> Result<Mode, String> {
+        if base.is_empty() {
+            return Err("GitHub named no base branch".to_owned());
+        }
+        let run = |args: &[String]| self.actions.run_gh(args).map_err(|error| error.to_string());
+        let config = crate::rollup::base_config_text(&run, &target.repo, base)?;
+        let table = config
+            .unwrap_or_default()
+            .parse::<toml::Table>()
+            .map_err(|error| error.to_string())?;
+        Ok(
+            crate::merge_steward::ejection_guards::EjectionGuards::from_table(&table, true)
+                .structured_holds,
+        )
     }
 
     fn pause(&self) {
@@ -510,6 +557,7 @@ fn parse_state(raw: &str, number: u64) -> Result<PrState, String> {
             .and_then(Value::as_str)
             .ok_or("no head in the answer")?
             .to_owned(),
+        base: text(pull, "baseRefName"),
         labelled: pull
             .pointer("/labels/nodes")
             .and_then(Value::as_array)
@@ -533,6 +581,10 @@ pub(super) fn hold_command<W: Write>(
         .map_err(|error| CliFailure::new(2, format!("hold refused: {error}")))?;
     let placer = placer(args.placer.as_deref(), &|name| std::env::var(name).ok())
         .map_err(|error| CliFailure::new(2, format!("hold refused: {error}")))?;
+    if !args.only_this_condition {
+        check_reason(&args.reason, &target, &args.until)
+            .map_err(|error| CliFailure::new(2, format!("hold refused: {error}")))?;
+    }
     // Machine-global config only, as the steward reads it: a checkout's own
     // `.shipyard/` must not choose the `gh` binary or token helper.
     let config = LoadedConfig::load_machine_global(mode)
@@ -576,6 +628,9 @@ fn render<W: Write>(report: &Report, json: bool, stdout: &mut W) -> std::io::Res
         Stop::Disarmed => writeln!(stdout, "  stopped: auto-merge is off, it was not queued")?,
         Stop::NotQueued => writeln!(stdout, "  it was not armed or in the merge queue")?,
     }
+    for note in &report.notes {
+        writeln!(stdout, "  note: {note}")?;
+    }
     for failure in &report.failures {
         writeln!(stdout, "  FAILED: {failure}")?;
     }
@@ -595,6 +650,7 @@ mod tests {
         reads: RefCell<Vec<Result<PrState, String>>>,
         fail_comment: bool,
         fail_dequeue: bool,
+        mode: Result<Mode, String>,
         writes: RefCell<Vec<String>>,
     }
 
@@ -603,6 +659,7 @@ mod tests {
             id: "PR_7".to_owned(),
             open,
             head: HEAD.to_owned(),
+            base: "release".to_owned(),
             labelled,
             ..PrState::default()
         }
@@ -640,6 +697,7 @@ mod tests {
                 reads: RefCell::new(reads),
                 fail_comment: false,
                 fail_dequeue: false,
+                mode: Ok(Mode::Shadow),
                 writes: RefCell::default(),
             }
         }
@@ -672,6 +730,11 @@ mod tests {
             } else {
                 Ok(())
             }
+        }
+
+        fn mode(&self, _: &Target, base: &str) -> Result<Mode, String> {
+            assert_eq!(base, "release");
+            self.mode.clone()
         }
 
         fn pause(&self) {}
@@ -718,6 +781,121 @@ mod tests {
             .expect("marker")
             .expect("valid");
         assert_eq!(parsed.render(), report.marker);
+    }
+
+    #[test]
+    fn says_whether_anything_lifts_the_hold() {
+        for (mode, until, said) in [
+            (
+                Ok(Mode::Shadow),
+                "merged:o/r#5",
+                "NOTHING LIFTS IT BY ITSELF: its base branch has structured_holds = \"shadow\"",
+            ),
+            (Ok(Mode::Off), "head-changed", "NOTHING LIFTS IT BY ITSELF"),
+            (
+                Ok(Mode::Enforce),
+                "merged:o/r#5",
+                "the merge steward removes `shipyard:hold`",
+            ),
+            (
+                Ok(Mode::Enforce),
+                "superseded-by:o/r#5",
+                "nothing closes it by itself",
+            ),
+            (
+                Err("HTTP 500".to_owned()),
+                "closed:o/r#5",
+                "could not read whether",
+            ),
+        ] {
+            let mut fake = Fake::new(true, false);
+            fake.mode = mode;
+            let report = place(&fake, &target(), until, "why", "lead", false).expect("placed");
+            assert!(report.notes[0].contains(said), "{:?}", report.notes);
+            // The comment says all that the terminal says, and still carries
+            // the one marker.
+            let mut out = Vec::new();
+            render(&report, false, &mut out).expect("rendered");
+            let shown = String::from_utf8(out).expect("text");
+            let writes = fake.writes.borrow();
+            for note in &report.notes {
+                assert!(writes[1].contains(note), "{note:?} not in {}", writes[1]);
+                assert!(shown.contains(note), "{note:?} not in {shown}");
+            }
+            let markers: Vec<_> = writes[1]
+                .lines()
+                .filter_map(crate::structured_hold::parse_line)
+                .collect();
+            assert_eq!(markers.len(), 1);
+            assert!(markers[0].is_ok());
+        }
+    }
+
+    #[test]
+    fn a_closed_hold_s_comment_says_whose_close_counts() {
+        let mut fake = Fake::new(true, false);
+        fake.mode = Ok(Mode::Enforce);
+        place(&fake, &target(), "closed:o/r#5", "why", "lead", false).expect("placed");
+        let comment = &fake.writes.borrow()[1];
+        assert!(comment.contains("the merge steward removes `shipyard:hold`"));
+        assert!(comment.contains("only an issue that the fleet App closes counts"));
+    }
+
+    #[test]
+    fn a_reason_that_names_another_pull_request_is_refused() {
+        let target = Target::parse("acme/app#7").expect("target");
+        let check = |until: &str, reason: &str| check_reason(reason, &target, until);
+        for (until, reason, named) in [
+            // The two holds this rule is for.
+            (
+                "merged:acme/base#5",
+                "must not merge before base#5 and acme/engine#1055; both have to land",
+                "acme/engine#1055",
+            ),
+            (
+                "head-changed",
+                "the pin pull request #14416 carries the same fix",
+                "#14416",
+            ),
+            (
+                "merged:acme/app#5",
+                "after PR 14416, 14417 and 14418",
+                "#14416, #14417, #14418",
+            ),
+            (
+                "merged:acme/app#5",
+                "see https://github.com/acme/engine/pull/9",
+                "acme/engine#9",
+            ),
+            // The right number in another repository.
+            ("merged:acme/app#5", "waits for engine#5", "engine#5"),
+        ] {
+            let error = check(until, reason).expect_err(reason);
+            assert!(error.contains(&format!("names {named}, but")), "{error}");
+            assert!(error.contains("--only-this-condition"), "{error}");
+        }
+        for (until, reason) in [
+            ("merged:acme/app#5", "#5 is the base fix, #7 builds on it"),
+            (
+                "merged:acme/app#5",
+                "acme/app#5, app#5, https://github.com/acme/app/pull/5",
+            ),
+            (
+                "merged:acme/app#14416",
+                "pull request 14416 carries the same rule",
+            ),
+            (
+                "head-changed",
+                "v0.2.15 on 2026-12-28 at d01aea3e, 14:30Z, 2026 plan, 120 minutes",
+            ),
+            (
+                "head-changed",
+                "waits for CI run 12345; the service uses port 8080, build 14416",
+            ),
+            ("head-changed", "wait for the fix push"),
+        ] {
+            assert_eq!(check(until, reason), Ok(()), "{reason}");
+        }
     }
 
     #[test]

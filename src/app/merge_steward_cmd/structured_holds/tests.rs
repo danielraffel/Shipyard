@@ -680,7 +680,7 @@ fn the_target_read_counts_a_merge_into_the_default_branch_only() {
     let issue = |state: &str| {
         json!({"defaultBranchRef": {"name": "main"},
                "pullRequest": {"__typename": "Issue", "number": 5, "issueState": state,
-                                "closedBy": {"__typename": "Bot", "login": "shipyard-local[bot]"}}})
+                                "timelineItems": {"nodes": [{"actor": {"__typename": "Bot", "login": "shipyard-local[bot]"}}]}}})
     };
     assert_eq!(
         parse_target(&issue("CLOSED"), 5),
@@ -694,18 +694,58 @@ fn the_target_read_counts_a_merge_into_the_default_branch_only() {
 fn target_parser_rejects_mixed_variants_and_untrusted_issue_closers() {
     let mixed = json!({"defaultBranchRef": {"name": "main"},
         "pullRequest": {"__typename": "Issue", "number": 5, "issueState": "CLOSED",
-                         "merged": true, "closedBy": {"__typename": "Bot", "login": "shipyard[bot]"}}});
+                         "merged": true, "timelineItems": {"nodes": [{"actor": {"__typename": "Bot", "login": "shipyard[bot]"}}]}}});
     assert!(parse_target(&mixed, 5).is_err());
     let untrusted = json!({"pullRequest": {"__typename": "Issue", "number": 5,
-        "issueState": "CLOSED", "closedBy": {"__typename": "User", "login": "contributor"}}});
+        "issueState": "CLOSED", "timelineItems": {"nodes": [{"actor": {"__typename": "User", "login": "contributor"}}]}}});
     assert!(parse_target(&untrusted, 5).is_err());
+}
+
+/// Answers GitHub gave to [`TARGET_QUERY`], shortened to other numbers.
+#[test]
+fn the_target_read_accepts_recorded_answers() {
+    let read = |raw: &str| {
+        let answer: Value = serde_json::from_str(raw).expect("recorded JSON");
+        parse_target(&answer["data"]["repository"], 5)
+    };
+    assert_eq!(
+        read(
+            r#"{"data":{"repository":{"defaultBranchRef":{"name":"main"},"pullRequest":{"__typename":"Issue","number":5,"issueState":"OPEN","timelineItems":{"nodes":[]}}}}}"#
+        ),
+        Ok(TargetState::IssueOpen)
+    );
+    assert_eq!(
+        read(
+            r#"{"data":{"repository":{"defaultBranchRef":{"name":"main"},"pullRequest":{"__typename":"PullRequest","number":5,"state":"MERGED","merged":true,"baseRefName":"main"}}}}"#
+        ),
+        Ok(TargetState::Merged)
+    );
+    // Closed by a bot that is not the fleet App.
+    assert!(
+        read(
+            r#"{"data":{"repository":{"defaultBranchRef":{"name":"main"},"pullRequest":{"__typename":"Issue","number":5,"issueState":"CLOSED","timelineItems":{"nodes":[{"actor":{"__typename":"Bot","login":"github-actions"}}]}}}}}"#
+        )
+        .is_err()
+    );
+    // A closer whose account is gone, and no event at all.
+    for nodes in [json!([{"actor": null}]), json!([])] {
+        let issue = json!({"pullRequest": {"__typename": "Issue", "number": 5,
+            "issueState": "CLOSED", "timelineItems": {"nodes": nodes}}});
+        assert!(parse_target(&issue, 5).is_err());
+    }
+}
+
+/// GitHub's `Issue` has no such field, and asking for it fails the whole read.
+#[test]
+fn the_target_query_asks_only_for_fields_an_issue_has() {
+    assert!(!TARGET_QUERY.contains("closedBy"));
 }
 
 #[test]
 fn closed_issue_does_not_require_default_branch() {
     let issue = json!({"defaultBranchRef": null,
         "pullRequest": {"__typename": "Issue", "number": 5, "issueState": "CLOSED",
-                         "closedBy": {"__typename": "Bot", "login": "shipyard-local[bot]"}}});
+                         "timelineItems": {"nodes": [{"actor": {"__typename": "Bot", "login": "shipyard-local[bot]"}}]}}});
     assert_eq!(parse_target(&issue, 5), Ok(TargetState::IssueClosed));
 }
 
