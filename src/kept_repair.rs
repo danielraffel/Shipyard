@@ -198,7 +198,36 @@ impl Store {
             .join(format!("{}.bundle", record.commit))
     }
 
+    /// Refused when the same commit was kept again meanwhile: this record is
+    /// not the current one then.
     pub(crate) fn save(&self, record: &Record) -> Result<(), String> {
+        let _files = self.files()?;
+        if self.kept_again(record) {
+            return Err(format!("{} was kept again meanwhile", record.commit));
+        }
+        self.write(record)
+    }
+
+    /// Held only while files are written or removed, never during a transfer or
+    /// a post: `keep` has to write also when another pass holds [`Self::lock`].
+    fn files(&self) -> Result<std::fs::File, String> {
+        std::fs::create_dir_all(&self.root)
+            .and_then(|()| std::fs::File::create(self.root.join(".files")))
+            .and_then(|file| file.lock_exclusive().map(|()| file))
+            .map_err(|error| format!("{}: {error}", self.root.display()))
+    }
+
+    /// Whether the store now holds the commit of `record` from another `keep`.
+    fn kept_again(&self, record: &Record) -> bool {
+        std::fs::read(self.bundle(record).with_extension("json"))
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<Record>(&raw).ok())
+            .is_some_and(|stored| {
+                stored.kept_at != record.kept_at || stored.bundle_sha256 != record.bundle_sha256
+            })
+    }
+
+    fn write(&self, record: &Record) -> Result<(), String> {
         let path = self.bundle(record).with_extension("json");
         crate::durable_file::replace_json(&path, record, true)
             .map_err(|error| format!("{}: {error}", path.display()))
@@ -219,8 +248,13 @@ impl Store {
         Err(format!("another pass holds {}", self.root.display()))
     }
 
-    /// The record goes first: a bundle without one is only disk space.
+    /// The record goes first: a bundle without one is only disk space. The files
+    /// stay when the same commit was kept again meanwhile.
     pub(crate) fn remove(&self, record: &Record) -> Result<(), String> {
+        let _files = self.files()?;
+        if self.kept_again(record) {
+            return Ok(());
+        }
         let bundle = self.bundle(record);
         for path in [bundle.with_extension("json"), bundle] {
             match std::fs::remove_file(&path) {
@@ -406,12 +440,13 @@ pub(crate) fn publish(
     let Prepared { mut record, bundle } = prepared;
     record.kept_at = now;
     let path = store.bundle(&record);
+    let _files = store.files()?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     }
     crate::durable_file::replace(&path, &bundle)
         .map_err(|error| format!("{}: {error}", path.display()))?;
-    store.save(&record)?;
+    store.write(&record)?;
     Ok(record)
 }
 

@@ -624,14 +624,19 @@ fn a_repair_kept_from_a_partial_clone_outlives_its_head() {
 /// The same during an outage: the clone's own view of main is all that may be left out.
 #[test]
 fn a_repair_kept_during_an_outage_outlives_its_head() {
-    for own_origin in [true, false] {
+    for case in ["", "a fork", "HEAD is the fix", "main is the fix"] {
         let world = World::new();
         let lane = world.lane();
         let main = git(&lane, &["rev-parse", "main"]);
-        if !own_origin {
+        let fix = "refs/remotes/origin/fix";
+        match case {
             // A fork's main may hold what the pull request's repository does not.
-            git(&lane, &["remote", "set-url", "origin", "/fork"]);
-        }
+            "a fork" => git(&lane, &["remote", "set-url", "origin", "/fork"]),
+            "HEAD is the fix" => git(&lane, &["symbolic-ref", "refs/remotes/origin/HEAD", fix]),
+            "main is the fix" => git(&lane, &["update-ref", "refs/remotes/origin/main", fix]),
+            _ => String::new(),
+        };
+        let leaves_out_main = !matches!(case, "a fork" | "main is the fix");
         let fix = commit(&lane, "fix");
         let away = world.temp.path().join("away.git");
         std::fs::rename(world.remote(), &away).expect("offline");
@@ -639,8 +644,12 @@ fn a_repair_kept_during_an_outage_outlives_its_head() {
         std::fs::rename(&away, world.remote()).expect("back");
         let bundle = std::fs::read(world.store().bundle(&record)).expect("bundle");
         let header = String::from_utf8_lossy(&bundle);
-        assert_eq!(header.contains(&format!("-{main}")), own_origin);
-        assert!(!header.contains(&format!("-{}", world.base)));
+        assert_eq!(
+            header.contains(&format!("-{main}")),
+            leaves_out_main,
+            "{case}"
+        );
+        assert!(!header.contains(&format!("-{}", world.base)), "{case}");
         its_head_goes_away(&world, &fix);
     }
 }
@@ -773,6 +782,41 @@ fn a_slow_bundle_blocks_no_other_repair_and_does_not_use_up_the_claim() {
     let until = "until 2026-12-23T13:02";
     let posted = posted.into_inner();
     assert!(posted.last().expect("posted").contains(until), "{posted:?}");
+}
+
+/// Another pass holds the lock and ends the commit's older record, while the same commit is kept again.
+#[test]
+fn ending_an_older_record_leaves_what_was_kept_again() {
+    let world = World::new();
+    commit(&world.lane(), "fix");
+    git(world.temp.path(), &["clone", "-q", "lane", "copy"]);
+    let lane = world.temp.path().join("copy");
+    let mut old = world.keep(Blocker::NeedsHost);
+    let store = world.store();
+    let request = KeepRequest {
+        repo: REPO,
+        pr: PR,
+        base_head: &world.base,
+        blocker: Blocker::NeedsHost,
+        gate: "gate",
+    };
+    let held = store.lock().expect("another pass");
+    let write = |_: &str, _: &[String]| Ok(String::new());
+    let clock = || later(1);
+    let (new, announced) = world
+        .with_git(|store, git| keep_and_announce(store, git, &write, &lane, &request, &clock, 0))
+        .expect("kept")
+        .expect("a new commit");
+    announced.expect_err("busy");
+    assert_eq!(new.commit, old.commit);
+    finish(&store, &write, &mut old, "it was dropped").expect_err("not the current one");
+    store.remove(&old).expect("nothing to remove");
+    drop(held);
+    assert_eq!(store.of(REPO, PR), std::slice::from_ref(&new));
+    check_bundle(&new, &store.bundle(&new)).expect("restorable");
+    // Control: the current record can be ended.
+    store.remove(&new).expect("removed");
+    assert!(store.of(REPO, PR).is_empty() && !store.bundle(&new).exists());
 }
 
 fn outlives_its_head(world: &World, lane: impl Fn(&World) -> PathBuf) {
@@ -943,7 +987,7 @@ fn keep_announces_under_the_lock_and_replaces_what_the_commit_contains() {
             while store.of(REPO, PR)[0].announced.is_some() && Instant::now() < until {
                 std::thread::sleep(Duration::from_millis(10));
             }
-            store.remove(&kept[0]).expect("ended");
+            store.remove(&store.of(REPO, PR)[0]).expect("ended");
             drop(held);
         });
         keep_more(9).1.expect("nothing to announce");

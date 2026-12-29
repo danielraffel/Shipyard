@@ -92,7 +92,11 @@ impl Git for RealGit<'_> {
             Ok(_) => Some(git_ok(
                 git_here(&live).args(["rev-parse", "refs/kept/main"]),
             )?),
-            Err(_) => seen_default(worktree, &record.repo, &remote),
+            Err(_) => match seen_default(worktree, &record.repo, &remote) {
+                // It holds the pull request's head, so it is not what its name says.
+                Some(seen) if is_ancestor(worktree, &record.base_head, &seen)? => None,
+                seen => seen,
+            },
         };
         let mut range = vec!["HEAD".to_owned()];
         range.extend(known.map(|commit| format!("^{commit}")));
@@ -240,7 +244,8 @@ fn seen_default(worktree: &Path, repo: &str, remote: &str) -> Option<String> {
     if origin != remote && !slug.is_some_and(|slug| slug.eq_ignore_ascii_case(repo)) {
         return None;
     }
-    ["HEAD", "main", "master"].iter().find_map(|name| {
+    // By name: `origin/HEAD` is local and may point to any branch, also to the pull request's.
+    ["main", "master"].iter().find_map(|name| {
         let commit = format!("refs/remotes/origin/{name}^{{commit}}");
         git_ok(git_here(worktree).args(["rev-parse", "--verify", "--quiet", &commit])).ok()
     })
