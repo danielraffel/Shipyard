@@ -423,10 +423,11 @@ does not lose the commit. It refuses a commit that does not descend from
 The bundle leaves out what GitHub's default branch has at that moment. It always
 holds the pull request's own commits, because their author can replace them;
 `keep` fetches the files of them that the clone lacks. When the default branch
-cannot be read, the bundle leaves out `main` or `master` as the clone last saw
-it, or nothing when `origin` is another repository or has neither. A clone that lacks files of the
-rest is then refused, because they cannot be fetched: keep the worktree and run
-`keep` again later.
+cannot be read, the bundle leaves out only what `main`, `master` and `origin/HEAD`
+all hold, as far as the clone has them, because any of them may be the default. It
+leaves out nothing when `origin` is another repository or has neither `main` nor
+`master`. A clone that lacks files of the rest is then refused, because they
+cannot be fetched: keep the worktree and run `keep` again later.
 `resume` and `retry` fetch those commits from that repository. `keep` then reads the
 bundle back. It refuses the commit, without a record or a comment, when the
 bundle lacks something that neither the clone nor GitHub has.
