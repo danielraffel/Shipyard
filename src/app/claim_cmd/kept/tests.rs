@@ -617,8 +617,8 @@ fn a_commit_that_is_kept_again_does_not_overwrite_the_stored_bundle() {
     assert_eq!(world.with_git(before), Ok(Some(new.clone())));
     // The bundle of the other one is damaged, so this one is stored.
     std::fs::write(store.bundle(&new), "cut").expect("damaged");
-    let late = world.with_git(before).expect("kept").expect("a commit");
-    check_bundle(&late, &store.bundle(&late)).expect("whole again");
+    let again = world.with_git(before).expect("kept").expect("a commit");
+    check_bundle(&again, &store.bundle(&again)).expect("whole again");
     assert!(!first.exists(), "it is removed after that");
 }
 

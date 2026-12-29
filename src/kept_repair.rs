@@ -525,14 +525,14 @@ pub(crate) fn publish(
 ) -> Result<Record, String> {
     let (mut record, mut bundle) = (prepared.record, prepared.bundle);
     let _files = store.files()?;
-    if let Some(old) = store.stored(&record)? {
-        if let Some(bytes) = store.intact(&old)? {
-            if old.kept_at > record.kept_at {
-                return Ok(old);
-            }
-            if !needs_no_more(git, worktree, &bundle, &bytes) {
-                (record.bundle_sha256, bundle) = (old.bundle_sha256, bytes);
-            }
+    if let Some(old) = store.stored(&record)?
+        && let Some(bytes) = store.intact(&old)?
+    {
+        if old.kept_at > record.kept_at {
+            return Ok(old);
+        }
+        if !needs_no_more(git, worktree, &bundle, &bytes) {
+            (record.bundle_sha256, bundle) = (old.bundle_sha256, bytes);
         }
     }
     let path = store.named(&record);
