@@ -376,6 +376,58 @@ fn a_posted_claim_is_provable_even_when_the_post_reports_a_failure() {
     }
 }
 
+/// Attempts that fail must not push out the secret of the claim that is live.
+#[test]
+fn many_failed_attempts_keep_the_live_claims_secret() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let cwd = temp.path().join("repo");
+    std::fs::create_dir_all(&cwd).expect("repo");
+    git_must(&cwd, &["init", "-q", "-b", "main"]);
+    let now = Utc.with_ymd_and_hms(2026, 12, 28, 20, 0, 0).unwrap();
+    let until = now + chrono::Duration::hours(1);
+    let path = claim_proof_path(&cwd, "o/r", 42).expect("path");
+    let live = [5_u8; 32];
+    write_claim_proof(&path, &[live]).expect("live proof");
+    let io = |read| FenceIo {
+        read,
+        sleep: &|_| {},
+        elapsed: &|| Duration::ZERO,
+        now,
+    };
+    // Refused before anything is posted: nothing is stored.
+    let held_by_other = |_: &str, _: &[String], _: Duration| {
+        Ok(json!({"id": 1, "type": "User", "login": "tester", "association": "OWNER", "at": "2026-12-28T19:00:00Z", "edited": false, "body": "repair-claim: lane-b until 2026-12-28T22:00:00Z"}).to_string())
+    };
+    let never = |_: &str, _: &[String]| panic!("a refused claim must not post");
+    post_proven_claim(
+        &cwd,
+        &io(&held_by_other),
+        &never,
+        "o/r",
+        42,
+        "lane-a",
+        until,
+    )
+    .expect_err("held by another lane");
+    assert_eq!(read_secrets(&path), vec![live]);
+    // Posts without an answer are stored, up to the limit.
+    let free = |_: &str, _: &[String], _: Duration| Ok(String::new());
+    let digests = std::cell::RefCell::new(Vec::new());
+    let lost = |_: &str, args: &[String]| {
+        digests.borrow_mut().push(args[3].clone());
+        Err("timed out".to_owned())
+    };
+    for _ in 0..MAX_SECRETS + 2 {
+        post_proven_claim(&cwd, &io(&free), &lost, "o/r", 42, "lane-a", until)
+            .expect_err("no answer");
+    }
+    let kept = read_secrets(&path);
+    assert_eq!(kept.len(), MAX_SECRETS);
+    assert_eq!(kept.last(), Some(&live));
+    let newest = &read_claim_proofs(&cwd, "o/r", 42)[0].digest;
+    assert!(digests.borrow().last().unwrap().contains(newest));
+}
+
 /// `claim post` under the holder's name must not replace the holder's proof.
 #[test]
 fn a_post_under_the_name_of_another_worktrees_claim_is_refused() {

@@ -1275,7 +1275,8 @@ released or taken claim, counts for nothing. The fleet runner's
 `shipyard claim take --from <owner> --reason "..."`, with the owner exactly as
 written; it posts `repair-claim-taken: <you> from <owner> reason=...` with a
 proof and stores the new proof and record in the taker's worktree. A failed
-post or take preserves earlier claim files.
+post or take preserves earlier claim files, and one refused before posting stores
+no secret. The last confirmed claim's secret is never dropped for newer ones.
 When a committed repair waits for a host or receipt, set `SHIPYARD_CLAIM_OWNER`
 to the repair claim owner and run `shipyard claim pending --pr <n> --head <sha>
 --reason needs-host --gate <gate> --until 3h`. Use `needs-receipt` for a missing
