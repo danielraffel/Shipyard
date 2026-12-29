@@ -45,7 +45,9 @@ pub(crate) fn related_process_inventory(job_id: &str, cwd: &Path) -> io::Result<
 }
 
 /// Inventory a checkout for one job, ignoring cwd-only processes that clearly
-/// started before the job. A command line containing the job id always wins.
+/// started before the job. A command line containing the job id always wins,
+/// and so does any `shipyard` process: a command can run for a while before it
+/// starts the job that it then carries out itself.
 #[cfg(unix)]
 pub(crate) fn related_process_inventory_since(
     job_id: &str,
@@ -136,7 +138,12 @@ fn cwd_process_is_related_to_job(
     job_started_at: Option<DateTime<Utc>>,
     process_started_at: Option<DateTime<Utc>>,
 ) -> bool {
-    if command.contains(job_id) {
+    let is_shipyard = command
+        .split_whitespace()
+        .next()
+        .and_then(|program| Path::new(program).file_stem())
+        .is_some_and(|name| name == "shipyard");
+    if is_shipyard || command.contains(job_id) {
         return true;
     }
     let Some(job_started_at) = job_started_at else {
@@ -467,5 +474,22 @@ mod unix_tests {
             Some(job_started_at),
             Some(job_started_at - chrono::Duration::seconds(1)),
         ));
+        for (command, related) in [
+            ("/usr/local/bin/shipyard ship --foreground", true),
+            ("shipyard run", true),
+            ("vim shipyard", false),
+            ("/bin/zsh -l", false),
+        ] {
+            assert_eq!(
+                cwd_process_is_related_to_job(
+                    "job-42",
+                    command,
+                    Some(job_started_at),
+                    Some(job_started_at - chrono::Duration::hours(1)),
+                ),
+                related,
+                "{command}"
+            );
+        }
     }
 }
