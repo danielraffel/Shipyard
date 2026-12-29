@@ -529,10 +529,10 @@ pub(crate) fn keep_and_announce(
         }
     }
     let announced = lock.and_then(|_lock| {
-        // A stored repair ends only when its own commit is an ancestor of this one, so nothing of
-        // it is lost. The heads that they were made on decide nothing. Any other stays and waits.
+        // A stored repair ends only when it was started earlier and its own commit is an ancestor
+        // of this one, so nothing of it is lost. Any other stays, and the last one started leads.
         for old in store.of(&record.repo, record.pr) {
-            if old.commit != record.commit
+            if old.kept_at < record.kept_at
                 && git.descends(worktree, &old.commit, &record.commit) == Ok(true)
             {
                 finish_current(store, write, &old, "replaced by a newer kept repair")?;

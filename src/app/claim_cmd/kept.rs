@@ -47,10 +47,8 @@ fn git_until(command: &mut std::process::Command, what: &str) -> Result<String, 
 }
 
 impl Git for RealGit<'_> {
-    /// In a partial clone a repair that merged the default branch lacks older file versions of
-    /// it, so they are fetched.
-    /// The work is done beside the clone. In it, git searched every pack for each missing
-    /// file, for minutes in a large repository, and its config is the lane's.
+    /// A partial clone that merged the default branch lacks older files of it: they are fetched.
+    /// This works beside the clone: in it git took minutes, and its config is the lane's.
     fn bundle(
         &self,
         worktree: &Path,
@@ -83,10 +81,9 @@ impl Git for RealGit<'_> {
             &["update-ref", "--no-deref", "HEAD", &record.commit],
             "git update-ref",
         )?;
-        // Only what the pull request already had in common with the default branch stays out. The
-        // newer history that the repair merged goes in, because that branch can be rewound; and
-        // so does the pull request's own, because its author can replace it. Without an answer
-        // from GitHub nothing is known to be there, so nothing stays out.
+        // Only what the pull request had in common with the default branch stays out. The history
+        // that the repair merged goes in, because that branch can be rewound, and so does the pull
+        // request's own, because its author can replace it. Without an answer nothing stays out.
         let known = main.as_ref().ok().and_then(|_| {
             let args = ["merge-base", &record.base_head, "refs/kept/main"];
             git_ok(git_here(&live).args(args)).ok()
@@ -297,10 +294,8 @@ fn fetch_files(dir: &Path, range: &[&str], remote: &str) -> Result<(), String> {
             return Ok(());
         }
         if missing == before {
-            return Err(format!(
-                "{remote} does not send the files of {}",
-                range.join(" ")
-            ));
+            let commits = range.join(" ");
+            return Err(format!("{remote} does not send the files of {commits}"));
         }
         let until = Instant::now() + GIT_TIMEOUT;
         let what = "git fetch the files the kept commit builds on".to_owned();

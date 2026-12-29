@@ -586,9 +586,14 @@ fn a_commit_that_is_kept_again_does_not_overwrite_the_stored_bundle() {
 }
 
 /// The pull request is reset to an ancestor while a keep on its old head takes long. A repair of the
-/// new head is kept first, and the late one contains nothing of it.
+/// new head is kept first. The late one ends nothing, also when it contains that repair.
 #[test]
 fn a_late_repair_of_a_replaced_head_ends_nothing() {
+    late_repair(false);
+    late_repair(true);
+}
+
+fn late_repair(contains_the_newer: bool) {
     let world = World::new();
     let stale = world.lane();
     git(
@@ -599,6 +604,10 @@ fn a_late_repair_of_a_replaced_head_ends_nothing() {
     let head = git(&current, &["rev-parse", "HEAD"]);
     commit(&stale, "stale");
     let good = commit(&current, "good");
+    if contains_the_newer {
+        let pull = ["pull", "-q", "--no-rebase", "--no-edit"];
+        git(&stale, &[&pull[..], &["../current", "main"]].concat());
+    }
     let posted = RefCell::new(Vec::new());
     let write = |_: &str, args: &[String]| {
         posted.borrow_mut().push(args[3].clone());
@@ -742,8 +751,7 @@ fn a_slow_bundle_blocks_no_other_repair_and_does_not_use_up_the_claim() {
     announced.expect("announced");
     assert!(store.of(REPO, PR + 1).is_empty());
     assert_eq!(record.kept_at, later(0));
-    // Announced 17 minutes after the start, for 5 minutes.
-    let until = "until 2026-12-23T13:02";
+    let until = "until 2026-12-23T13:02"; // 17 minutes after the start, for 5 minutes
     let posted = posted.into_inner();
     assert!(posted.last().expect("posted").contains(until), "{posted:?}");
 }
