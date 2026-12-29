@@ -3462,6 +3462,11 @@ mod tests {
         assert_eq!(calls, 0);
     }
 
+    fn without_worker(root: &Path) -> ExecutionSupervisor {
+        let binary = PathBuf::from("/does/not/exist");
+        ExecutionSupervisor::new(binary, RuntimeMode::Isolated, root.into(), root.into())
+    }
+
     /// A queue that waits behind a job which never ends: one checkout per waiting job, and
     /// every second one is no longer at the submitted commit.
     #[cfg(unix)]
@@ -3604,12 +3609,7 @@ mod tests {
         let jobs = running_foreground_cancelled_ship(temp.path(), "fg", "exact-head");
         let (cwd, entries) = jobs.first_key_value().expect("one checkout");
         let (cwd, look) = (cwd.clone(), looked_for(entries));
-        let mut supervisor = ExecutionSupervisor::new(
-            PathBuf::from("/does/not/exist"),
-            RuntimeMode::Isolated,
-            temp.path().into(),
-            temp.path().into(),
-        );
+        let mut supervisor = without_worker(temp.path());
         let store = QueueRequestStore::new(temp.path()).expect("store");
         for (seconds, due) in [(0, true), (10, false)] {
             let deadline = Instant::now() + StdDuration::from_secs(seconds);
@@ -3774,12 +3774,7 @@ mod tests {
     #[test]
     fn a_merge_proof_that_no_longer_fits_its_job_is_dropped() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let mut supervisor = ExecutionSupervisor::new(
-            PathBuf::from("/does/not/exist"),
-            RuntimeMode::Isolated,
-            temp.path().into(),
-            temp.path().into(),
-        );
+        let mut supervisor = without_worker(temp.path());
         let proof = |id: &str| AlreadyMergedCancellation {
             job_id: id.to_owned(),
             pr: 438,
@@ -3863,12 +3858,7 @@ mod tests {
     #[test]
     fn admission_takes_no_drain_lock_for_an_empty_queue() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let mut supervisor = ExecutionSupervisor::new(
-            PathBuf::from("/does/not/exist"),
-            RuntimeMode::Isolated,
-            temp.path().into(),
-            temp.path().into(),
-        );
+        let mut supervisor = without_worker(temp.path());
         let drain_lock = temp.path().join("queue.lock");
         supervisor.admit_pending().expect("idle");
         assert!(!drain_lock.exists());

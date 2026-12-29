@@ -204,17 +204,6 @@ mod tests {
     }
 
     #[test]
-    fn a_look_without_an_answer_is_repeated_soon() {
-        let (cwd, now) = (Path::new("/checkout"), Instant::now());
-        let mut schedule = CheckoutSchedule::default();
-        let waiting = jobs("a", false, false);
-        for _ in 0..3 {
-            schedule.looked(cwd, waiting.clone(), now, true);
-        }
-        assert!(schedule.due(cwd, &waiting, now + RUNNING_WAIT));
-    }
-
-    #[test]
     fn a_wanted_look_is_done_once() {
         let (cwd, now) = (Path::new("/checkout"), Instant::now());
         let mut schedule = CheckoutSchedule::default();
@@ -229,6 +218,7 @@ mod tests {
         // It is still held since then. Without an answer the next look comes after its wait.
         schedule.want(cwd, since);
         assert!(!schedule.due(cwd, &waiting, look));
+        assert!(schedule.due(cwd, &waiting, look + RUNNING_WAIT));
     }
 
     #[test]
