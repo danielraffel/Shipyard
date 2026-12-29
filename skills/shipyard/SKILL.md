@@ -1301,6 +1301,8 @@ then a repair lane has to `resume` the commit.
 It is announced on the PR as `repair-lane/kept`, and released once the PR contains
 it; `shipyard claim drop --pr <n>` ends and releases it by hand. See
 `docs/claim-fence.md`, "Keeping a repair that cannot be pushed".
+`claim keep` works in a partial clone and after a merge of the base branch: it
+fetches the files that the clone lacks, and refuses the commit when it cannot.
 
 `repair-claim-released: <owner>` ends a claim (a bare one ends all). An
 unreadable time ends 4h after its comment, with a warning. The whole check has

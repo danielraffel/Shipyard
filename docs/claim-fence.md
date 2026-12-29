@@ -443,6 +443,12 @@ synced to disk, and only then comments on the pull request. A failed comment
 does not lose the commit. It refuses a commit that does not descend from
 `--base-head`, and keeps nothing when `HEAD` is that head.
 
+The bundle holds the pull request's own commits and what the repair merged; `keep`
+fetches the files that the clone lacks. It leaves out what the pull request's head
+already shared with the default branch, and `resume` and `retry` fetch that from there:
+that branch must refuse force pushes and deletion. When GitHub does not answer it leaves
+out nothing. A clone that lacks files is then refused: keep the worktree and try later.
+
 | `--blocker` | Means | What happens next |
 |---|---|---|
 | `push-check` | every gate and the review receipt passed at this commit, and only a check before the push could not be read | `shipyard claim retry` pushes it, or a lane resumes it |
@@ -503,9 +509,9 @@ shipyard claim drop --pr 929                     # nobody wants it: release repa
 A record ends when `claim kept` or `claim retry` finds that the pull request
 contains the commit, has merged, or has been closed for 30 days: it posts
 `repair-claim-released: repair-lane/kept`, deletes the bundle and stops listing
-it. A pull request that GitHub cannot answer for still counts as kept. Only the
-newest commit of a pull request stays kept: `claim keep` ends the earlier ones,
-also when the new commit does not contain them, before it announces the new one.
+it. A pull request that GitHub cannot answer for still counts as kept. `claim keep`
+ends the earlier commits that the new one contains, when its bundle needs no more from
+GitHub. Only the one started last is announced and retried; the next follows it.
 
 What the runner that owns the lanes has to do:
 

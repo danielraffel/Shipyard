@@ -46,6 +46,10 @@ const MAX_PUSHES: u32 = 4;
 const CLOSED_DAYS: i64 = 30;
 /// The most of `--gate` a comment quotes. The record has all of it.
 const QUOTED_GATE_CHARS: usize = 200;
+/// Names a scratch directory in the store, so that a later pass can remove it.
+pub(crate) const SCRATCH: &str = ".push-";
+/// The same for one `keep`, which may run beside a retry pass: only an old one is removed.
+pub(crate) const KEEP_SCRATCH: &str = ".keep-";
 const READ_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// What stopped the lane from pushing.
@@ -189,13 +193,98 @@ impl Store {
             .join(pr.to_string())
     }
 
-    pub(crate) fn bundle(&self, record: &Record) -> PathBuf {
+    /// Named by its checksum, so a commit that is kept again never overwrites the bundle that
+    /// the current record names.
+    fn named(&self, record: &Record) -> PathBuf {
+        let sum = record.bundle_sha256.get(..16).unwrap_or_default();
         self.pr_dir(&record.repo, record.pr)
-            .join(format!("{}.bundle", record.commit))
+            .join(format!("{}.{sum}.bundle", record.commit))
     }
 
+    /// The bundle of a stored record. One from an earlier version has the commit's name alone.
+    pub(crate) fn bundle(&self, record: &Record) -> PathBuf {
+        let named = self.named(record);
+        let before = named.with_file_name(format!("{}.bundle", record.commit));
+        if before.exists() && !named.exists() {
+            before
+        } else {
+            named
+        }
+    }
+
+    /// What the bundle of a stored record holds. `None` when it is certain that it is gone or damaged.
+    fn intact(&self, record: &Record) -> Result<Option<Vec<u8>>, String> {
+        let path = self.bundle(record);
+        match std::fs::read(&path) {
+            Ok(bytes) => Ok((sha256(&bytes) == record.bundle_sha256).then_some(bytes)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(format!("{}: {error}", path.display())),
+        }
+    }
+
+    pub(crate) fn path(&self, record: &Record) -> PathBuf {
+        self.pr_dir(&record.repo, record.pr)
+            .join(format!("{}.json", record.commit))
+    }
+
+    /// Remove the bundles of the record's commit but `current`.
+    fn drop_bundles(&self, record: &Record, current: Option<&Path>) -> Result<(), String> {
+        let entries = std::fs::read_dir(self.pr_dir(&record.repo, record.pr));
+        for entry in entries.into_iter().flatten().flatten() {
+            let path = entry.path();
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            if Some(path.as_path()) != current
+                && name.starts_with(&record.commit)
+                && name.ends_with(".bundle")
+            {
+                std::fs::remove_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Refused when the same commit was kept again meanwhile: this record is
+    /// not the current one then.
     pub(crate) fn save(&self, record: &Record) -> Result<(), String> {
-        let path = self.bundle(record).with_extension("json");
+        let _files = self.files()?;
+        if self.kept_again(record)? {
+            return Err(format!("{} was kept again meanwhile", record.commit));
+        }
+        self.write(record)
+    }
+
+    /// Held only while files are written or removed, never during a transfer or
+    /// a post: `keep` has to write also when another pass holds [`Self::lock`].
+    fn files(&self) -> Result<std::fs::File, String> {
+        std::fs::create_dir_all(&self.root)
+            .and_then(|()| std::fs::File::create(self.root.join(".files")))
+            .and_then(|file| file.lock_exclusive().map(|()| file))
+            .map_err(|error| format!("{}: {error}", self.root.display()))
+    }
+
+    /// The stored record of the same commit. An error when one is there and cannot be read: its
+    /// bundle may be the only whole one, so nothing is replaced or removed then.
+    fn stored(&self, record: &Record) -> Result<Option<Record>, String> {
+        let path = self.path(record);
+        let raw = match std::fs::read(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            read => read.unwrap_or_default(),
+        };
+        let stored = serde_json::from_slice::<Record>(&raw).ok();
+        let stored = stored.filter(|stored| stored.schema == SCHEMA);
+        let error = || format!("{}: the kept record cannot be read", path.display());
+        stored.ok_or_else(error).map(Some)
+    }
+
+    /// Whether the store now holds the commit of `record` from another `keep`.
+    fn kept_again(&self, record: &Record) -> Result<bool, String> {
+        Ok(self.stored(record)?.is_some_and(|stored| {
+            stored.kept_at != record.kept_at || stored.bundle_sha256 != record.bundle_sha256
+        }))
+    }
+
+    fn write(&self, record: &Record) -> Result<(), String> {
+        let path = self.path(record);
         crate::durable_file::replace_json(&path, record, true)
             .map_err(|error| format!("{}: {error}", path.display()))
     }
@@ -215,18 +304,20 @@ impl Store {
         Err(format!("another pass holds {}", self.root.display()))
     }
 
-    /// The record goes first: a bundle without one is only disk space.
+    /// The record goes first: a bundle without one is only disk space. The files
+    /// stay when the same commit was kept again meanwhile.
     pub(crate) fn remove(&self, record: &Record) -> Result<(), String> {
-        let bundle = self.bundle(record);
-        for path in [bundle.with_extension("json"), bundle] {
-            match std::fs::remove_file(&path) {
-                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                    return Err(format!("{}: {error}", path.display()));
-                }
-                _ => {}
-            }
+        let _files = self.files()?;
+        if self.kept_again(record)? {
+            return Ok(());
         }
-        Ok(())
+        let path = self.path(record);
+        match std::fs::remove_file(&path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                Err(format!("{}: {error}", path.display()))
+            }
+            _ => self.drop_bundles(record, None),
+        }
     }
 
     /// Every record, newest first. A record that does not parse is an error
@@ -264,7 +355,14 @@ impl Store {
         (records, errors)
     }
 
-    /// The records of one pull request, newest first.
+    /// Whether the record is the one that its pull request is about: the comments name only that
+    /// one, `retry` works on it, and the shared claim is its own. The others wait.
+    fn is_first(&self, record: &Record) -> bool {
+        let first = self.of(&record.repo, record.pr).into_iter().next();
+        first.is_none_or(|first| first.commit == record.commit)
+    }
+
+    /// The records of one pull request, the one that was started last first.
     pub(crate) fn of(&self, repo: &str, pr: u64) -> Vec<Record> {
         let mut records = self.all().0;
         records.retain(|record| record.repo.eq_ignore_ascii_case(repo) && record.pr == pr);
@@ -287,8 +385,16 @@ fn subdirectories(dir: &Path) -> Vec<PathBuf> {
 
 /// The git work, so tests can point it at local repositories.
 pub(crate) trait Git {
-    /// Write `HEAD` of `worktree`, minus what `base_head` holds, to `bundle`.
-    fn bundle(&self, worktree: &Path, base_head: &str, bundle: &Path) -> Result<(), String>;
+    /// Write the record's commit from `worktree` to `bundle`, with everything that the pull
+    /// request's head did not yet share with the default branch. An error when a part of that
+    /// cannot be found. `scratch` is a directory for this work alone.
+    fn bundle(
+        &self,
+        worktree: &Path,
+        record: &Record,
+        scratch: &Path,
+        bundle: &Path,
+    ) -> Result<(), String>;
     /// `HEAD` of `worktree`.
     fn head(&self, worktree: &Path) -> Result<String, String>;
     /// Whether `base` is an ancestor of `commit` in `worktree`.
@@ -318,15 +424,22 @@ pub(crate) struct KeepRequest<'a> {
     pub(crate) gate: &'a str,
 }
 
-/// Store `HEAD` of `worktree`. `None` when it is the pull request's own head:
-/// there is nothing to keep. The commit is on disk before this returns.
-pub(crate) fn keep(
+/// A commit with its bundle, ready to be stored.
+pub(crate) struct Prepared {
+    record: Record,
+    bundle: Vec<u8>,
+}
+
+/// Bundle `HEAD` of `worktree`. `None` when it is the pull request's own head:
+/// there is nothing to keep. This can take minutes, so it needs no lock and
+/// leaves nothing in the store.
+pub(crate) fn prepare_keep(
     store: &Store,
     git: &dyn Git,
     worktree: &Path,
     request: &KeepRequest<'_>,
     now: DateTime<Utc>,
-) -> Result<Option<Record>, String> {
+) -> Result<Option<Prepared>, String> {
     let commit = git.head(worktree)?;
     if commit.eq_ignore_ascii_case(request.base_head) {
         return Ok(None);
@@ -355,63 +468,133 @@ pub(crate) fn keep(
         next_attempt_at: None,
         last_result: None,
     };
-    let bundle = store.bundle(&record);
-    if let Some(parent) = bundle.parent() {
+    // A directory of its own: a killed git leaves `<name>.lock`, which refused every later try.
+    std::fs::create_dir_all(store.root())
+        .map_err(|error| format!("{}: {error}", store.root().display()))?;
+    let scratch = tempfile::Builder::new()
+        .prefix(KEEP_SCRATCH)
+        .tempdir_in(store.root())
+        .map_err(|error| format!("{}: {error}", store.root().display()))?;
+    let _running = scratch_lock(scratch.path())?;
+    let partial = scratch.path().join("repair.bundle");
+    git.bundle(worktree, &record, scratch.path(), &partial)?;
+    let bundle =
+        std::fs::read(&partial).map_err(|error| format!("{}: {error}", partial.display()))?;
+    record.bundle_sha256 = sha256(&bundle);
+    Ok(Some(Prepared { record, bundle }))
+}
+
+/// Held by the `keep` that works in the scratch directory `dir`: whoever gets it may clear that.
+pub(crate) fn scratch_lock(dir: &Path) -> Result<std::fs::File, String> {
+    std::fs::File::create(dir.join(".lock"))
+        .and_then(|file| file.try_lock_exclusive().map(|()| file))
+        .map_err(|error| format!("{}: {error}", dir.display()))
+}
+
+/// The commits that a bundle builds on. Its header is text and ends at the first empty line;
+/// `-<commit> <subject>` is one of these. `None` when it cannot be read.
+pub(crate) fn builds_on(bundle: &[u8]) -> Option<Vec<String>> {
+    let header = bundle.split(|byte| *byte == b'\n');
+    header
+        .take_while(|line| !line.is_empty())
+        .filter_map(|line| line.strip_prefix(b"-"))
+        .map(|line| {
+            let commit = line.split(|byte| *byte == b' ').next()?;
+            (matches!(commit.len(), 40 | 64) && commit.iter().all(u8::is_ascii_hexdigit))
+                .then(|| String::from_utf8_lossy(commit).into_owned())
+        })
+        .collect()
+}
+
+/// Whether everything that `bundle` needs from GitHub is surely history that `other` needs too.
+fn needs_no_more(git: &dyn Git, worktree: &Path, bundle: &[u8], other: &[u8]) -> bool {
+    let within = |need: &str, other: &String| git.descends(worktree, need, other) == Ok(true);
+    let both = builds_on(bundle).zip(builds_on(other));
+    both.is_some_and(|(needs, others)| {
+        (needs.iter()).all(|need| others.iter().any(|other| within(need, other)))
+    })
+}
+
+/// Put a prepared commit into the store, unless a later `keep` of the same commit did so. It is
+/// on disk before this returns. A stored bundle stays unless the new one surely needs no more.
+pub(crate) fn publish(
+    store: &Store,
+    git: &dyn Git,
+    worktree: &Path,
+    prepared: Prepared,
+) -> Result<Record, String> {
+    let (mut record, mut bundle) = (prepared.record, prepared.bundle);
+    let _files = store.files()?;
+    if let Some(old) = store.stored(&record)?
+        && let Some(bytes) = store.intact(&old)?
+    {
+        if old.kept_at > record.kept_at {
+            return Ok(old);
+        }
+        if !needs_no_more(git, worktree, &bundle, &bytes) {
+            (record.bundle_sha256, bundle) = (old.bundle_sha256, bytes);
+        }
+    }
+    let path = store.named(&record);
+    if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     }
-    let partial = bundle.with_extension("partial");
-    git.bundle(worktree, &record.base_head, &partial)?;
-    let bytes =
-        std::fs::read(&partial).map_err(|error| format!("{}: {error}", partial.display()))?;
-    record.bundle_sha256 = sha256(&bytes);
-    crate::durable_file::replace(&bundle, &bytes)
-        .map_err(|error| format!("{}: {error}", bundle.display()))?;
-    let _ = std::fs::remove_file(&partial);
-    store.save(&record)?;
-    Ok(Some(record))
+    crate::durable_file::replace(&path, &bundle)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    store.write(&record)?;
+    store.drop_bundles(&record, Some(&path))?;
+    Ok(record)
 }
 
 /// A kept record, and whether it was announced.
 pub(crate) type Kept = (Record, Result<(), String>);
 
-/// [`keep`], then announce it, and say whether that worked. Under the lock from
-/// before the record exists: a pass that ended it in between would otherwise
-/// see it written again, without its bundle, and announced. The commit is kept
-/// even when the lock is busy; the lock is then tried `tries` more times.
+/// Bundle the commit, then store and announce it, and say whether the announcement worked. Other
+/// repairs need the store meanwhile, so the bundle is made before the lock is taken. The lock is
+/// held from before the record exists: a pass could otherwise end it before it is announced. The
+/// commit is kept even when the lock is busy; the lock is then tried `tries` more times.
 pub(crate) fn keep_and_announce(
     store: &Store,
     git: &dyn Git,
     write: Write<'_>,
     worktree: &Path,
     request: &KeepRequest<'_>,
-    now: DateTime<Utc>,
+    clock: &dyn Fn() -> DateTime<Utc>,
     tries: u32,
 ) -> Result<Option<Kept>, String> {
-    let mut lock = store.lock();
-    let Some(mut record) = keep(store, git, worktree, request, now)? else {
+    let Some(prepared) = prepare_keep(store, git, worktree, request, clock())? else {
         return Ok(None);
     };
+    let mut lock = store.lock();
+    let mut record = publish(store, git, worktree, prepared)?;
     for _ in 0..tries {
         if lock.is_ok() {
             break;
         }
         lock = store.lock();
         // The pass that held it may have announced or ended the record.
-        let mut stored = store.of(&record.repo, record.pr).into_iter();
-        match stored.find(|stored| stored.commit == record.commit) {
+        match store.stored(&record)? {
             Some(stored) => record = stored,
             None => return Ok(Some((record, Ok(())))),
         }
     }
+    let bundle = store.intact(&record)?.ok_or("its bundle is damaged")?;
     let announced = lock.and_then(|_lock| {
-        // Only one record may use the shared owner. Release every prior record
-        // before announcing this one, including divergent repairs.
+        // A stored repair ends only when it was started earlier, its own commit is an ancestor of
+        // this one, and this bundle needs no more from GitHub: nothing is lost. Any other stays.
         for old in store.of(&record.repo, record.pr) {
-            if old.commit != record.commit {
+            if old.kept_at < record.kept_at
+                && git.descends(worktree, &old.commit, &record.commit) == Ok(true)
+                && (store.intact(&old)?)
+                    .is_none_or(|old| needs_no_more(git, worktree, &bundle, &old))
+            {
                 finish_current(store, write, &old, "replaced by a newer kept repair")?;
             }
         }
-        announce(store, write, &mut record, now)
+        if !store.is_first(&record) {
+            return Err("a repair that was started later is kept; this one waits".to_owned());
+        }
+        announce(store, write, &mut record, clock())
     });
     Ok(Some((record, announced)))
 }
@@ -477,10 +660,21 @@ pub(crate) fn finish(
         record.commit,
         record.quoted()
     );
+    if !store.is_first(record) {
+        // The release would end the claim of the one that is.
+        return store.remove(record);
+    }
     // Nothing is posted by a store that could not then forget the record.
     store.save(record)?;
     comment(write, record, &body)?;
-    store.remove(record)
+    store.remove(record)?;
+    // The next one is announced again, because that release ended its claim too.
+    if let Some(mut next) = store.of(&record.repo, record.pr).into_iter().next()
+        && next.announced.take().is_some()
+    {
+        store.save(&next)?;
+    }
+    Ok(())
 }
 
 /// Finish a record only when the same bundle is still current for its pull
