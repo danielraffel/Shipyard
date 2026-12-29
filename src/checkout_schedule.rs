@@ -116,6 +116,8 @@ pub(crate) struct StartFence {
 impl StartFence {
     /// GitHub answered for the job at `at`.
     pub(crate) fn answered(&mut self, id: String, at: Instant) {
+        self.answered
+            .retain(|_, old| at.saturating_duration_since(*old) <= FRESH);
         self.answered.insert(id, at);
     }
 
@@ -251,7 +253,7 @@ mod tests {
         fence.answered("a".to_owned(), now);
         let old = now + FRESH + Duration::from_secs(1);
         assert_ne!(fence.may_start("a", old), Start::Now);
-        let last = old + HOLD_LIMIT - Duration::from_secs(1);
+        let last = old + Duration::from_secs(119);
         assert_ne!(fence.may_start("a", last), Start::Now);
         assert_eq!(fence.may_start("a", old + HOLD_LIMIT), Start::Now);
         // A job that could not start meanwhile waits for its own answer from the beginning.
