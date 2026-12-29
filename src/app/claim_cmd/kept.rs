@@ -12,8 +12,8 @@ use super::super::CliFailure;
 use super::{WRITE_TIMEOUT, fleet_gh, git_here, git_ok, repo_or_origin, run_tool};
 use crate::claim_fence::{FenceIo, Read, Write as Post};
 use crate::kept_repair::{
-    Blocker, Git, KEEP_SCRATCH, KeepRequest, OWNER, Outcome, Record, SCRATCH, Store, finish,
-    finish_current, keep_and_announce, over, read_pull, retry, scratch_lock, sha256,
+    Blocker, Git, KEEP_SCRATCH, KeepRequest, OWNER, Outcome, Record, SCRATCH, Store, builds_on,
+    finish, finish_current, keep_and_announce, over, read_pull, retry, scratch_lock, sha256,
 };
 use crate::process::run_output_with_input_until;
 
@@ -239,23 +239,9 @@ fn beside(dir: &Path, objects: &[&str]) -> Result<PathBuf, String> {
 /// full clone must stay full. Returns every commit the bundle builds on.
 fn fetch_prerequisites(dir: &Path, bundle: &Path, remote: &str) -> Result<Vec<String>, String> {
     let bytes = std::fs::read(bundle).map_err(|error| format!("{}: {error}", bundle.display()))?;
-    let mut commits = Vec::new();
-    // The header is text and ends at the first empty line; `-<commit> <subject>` is one of these.
-    for line in bytes.split(|byte| *byte == b'\n') {
-        if line.is_empty() {
-            break;
-        }
-        let Some(commit) = line.strip_prefix(b"-") else {
-            continue;
-        };
-        let commit = commit
-            .split(|byte| *byte == b' ')
-            .next()
-            .unwrap_or_default();
-        if !matches!(commit.len(), 40 | 64) || !commit.iter().all(u8::is_ascii_hexdigit) {
-            return Err(format!("{} has an unreadable header", bundle.display()));
-        }
-        let commit = String::from_utf8_lossy(commit).into_owned();
+    let commits = builds_on(&bytes)
+        .ok_or_else(|| format!("{} has an unreadable header", bundle.display()))?;
+    for commit in &commits {
         let has = git_until(
             git_here(dir).env("GIT_NO_LAZY_FETCH", "1").args([
                 "cat-file",
@@ -266,11 +252,10 @@ fn fetch_prerequisites(dir: &Path, bundle: &Path, remote: &str) -> Result<Vec<St
         );
         if has.is_err() {
             git_until(
-                git_here(dir).args(["fetch", "--quiet", "--no-tags", remote, &commit]),
+                git_here(dir).args(["fetch", "--quiet", "--no-tags", remote, commit]),
                 "git fetch what the kept commit builds on",
             )?;
         }
-        commits.push(commit);
     }
     Ok(commits)
 }
@@ -501,12 +486,10 @@ pub(super) fn resume_command<W: Write>(
 ) -> Result<ExitCode, CliFailure> {
     let repo = repo_or_origin(cwd, repo)?;
     let store = Store::new(state_dir);
-    // One that was made on this head, or else the one that was started last.
-    let head = git_ok(git_here(cwd).args(["rev-parse", "HEAD"])).unwrap_or_default();
     let record = store
         .of(&repo, pr)
         .into_iter()
-        .min_by_key(|record| record.base_head != head)
+        .next()
         .ok_or_else(|| failed(format!("nothing is kept for {repo}#{pr}")))?;
     let bundle = store.bundle(&record);
     let refused = |error: String| failed(format!("claim resume: {error}"));

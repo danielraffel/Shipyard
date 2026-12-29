@@ -212,6 +212,12 @@ impl Store {
         }
     }
 
+    /// What the bundle of a stored record holds, if it is there and whole.
+    fn intact(&self, record: &Record) -> Option<Vec<u8>> {
+        let bytes = std::fs::read(self.bundle(record)).ok()?;
+        (sha256(&bytes) == record.bundle_sha256).then_some(bytes)
+    }
+
     pub(crate) fn path(&self, record: &Record) -> PathBuf {
         self.pr_dir(&record.repo, record.pr)
             .join(format!("{}.json", record.commit))
@@ -470,16 +476,50 @@ pub(crate) fn scratch_lock(dir: &Path) -> Result<std::fs::File, String> {
         .map_err(|error| format!("{}: {error}", dir.display()))
 }
 
+/// The commits that a bundle builds on. Its header is text and ends at the first empty line;
+/// `-<commit> <subject>` is one of these. `None` when it cannot be read.
+pub(crate) fn builds_on(bundle: &[u8]) -> Option<Vec<String>> {
+    let header = bundle.split(|byte| *byte == b'\n');
+    header
+        .take_while(|line| !line.is_empty())
+        .filter_map(|line| line.strip_prefix(b"-"))
+        .map(|line| {
+            let commit = line.split(|byte| *byte == b' ').next()?;
+            (matches!(commit.len(), 40 | 64) && commit.iter().all(u8::is_ascii_hexdigit))
+                .then(|| String::from_utf8_lossy(commit).into_owned())
+        })
+        .collect()
+}
+
+/// Whether everything that `bundle` needs from GitHub is history that `other` needs too.
+fn needs_no_more(git: &dyn Git, worktree: &Path, bundle: &[u8], other: &[u8]) -> bool {
+    let (Some(needs), Some(others)) = (builds_on(bundle), builds_on(other)) else {
+        return false;
+    };
+    let within = |need: &str, other: &String| git.descends(worktree, need, other) == Ok(true);
+    (needs.iter()).all(|need| others.iter().any(|other| within(need, other)))
+}
+
 /// Put a prepared commit into the store, unless a later `keep` of the same commit did so. It is
-/// on disk before this returns.
-pub(crate) fn publish(store: &Store, prepared: Prepared) -> Result<Record, String> {
-    let Prepared { record, bundle } = prepared;
+/// on disk before this returns. A stored bundle that needs no more than the new one stays.
+pub(crate) fn publish(
+    store: &Store,
+    git: &dyn Git,
+    worktree: &Path,
+    prepared: Prepared,
+) -> Result<Record, String> {
+    let (mut record, mut bundle) = (prepared.record, prepared.bundle);
     let _files = store.files()?;
     let mut stored = store.of(&record.repo, record.pr).into_iter();
-    if let Some(later) =
-        stored.find(|old| old.commit == record.commit && old.kept_at > record.kept_at)
-    {
-        return Ok(later);
+    if let Some(old) = stored.find(|old| old.commit == record.commit) {
+        if old.kept_at > record.kept_at {
+            return Ok(old);
+        }
+        if let Some(bytes) = store.intact(&old)
+            && needs_no_more(git, worktree, &bytes, &bundle)
+        {
+            (record.bundle_sha256, bundle) = (old.bundle_sha256, bytes);
+        }
     }
     let path = store.named(&record);
     if let Some(parent) = path.parent() {
@@ -495,13 +535,10 @@ pub(crate) fn publish(store: &Store, prepared: Prepared) -> Result<Record, Strin
 /// A kept record, and whether it was announced.
 pub(crate) type Kept = (Record, Result<(), String>);
 
-/// Bundle the commit, then store and announce it, and say whether the
-/// announcement worked. The bundle is made before the lock is taken, because
-/// other repairs need the store meanwhile. The lock is held from before the
-/// record exists: a pass that ended it in between would otherwise see it
-/// written again, without its bundle, and announced. The commit is kept even
-/// when the lock is busy; the lock is then tried `tries` more times. The end
-/// of the announced claim counts from the moment of the announcement.
+/// Bundle the commit, then store and announce it, and say whether the announcement worked. Other
+/// repairs need the store meanwhile, so the bundle is made before the lock is taken. The lock is
+/// held from before the record exists: a pass could otherwise end it before it is announced. The
+/// commit is kept even when the lock is busy; the lock is then tried `tries` more times.
 pub(crate) fn keep_and_announce(
     store: &Store,
     git: &dyn Git,
@@ -515,7 +552,7 @@ pub(crate) fn keep_and_announce(
         return Ok(None);
     };
     let mut lock = store.lock();
-    let mut record = publish(store, prepared)?;
+    let mut record = publish(store, git, worktree, prepared)?;
     for _ in 0..tries {
         if lock.is_ok() {
             break;
@@ -529,11 +566,14 @@ pub(crate) fn keep_and_announce(
         }
     }
     let announced = lock.and_then(|_lock| {
-        // A stored repair ends only when it was started earlier and its own commit is an ancestor
-        // of this one, so nothing of it is lost. Any other stays, and the last one started leads.
+        // A stored repair ends only when it was started earlier, its own commit is an ancestor of
+        // this one, and this bundle needs no more from GitHub: nothing is lost. Any other stays.
+        let bundle = store.intact(&record).ok_or("its bundle is damaged")?;
         for old in store.of(&record.repo, record.pr) {
             if old.kept_at < record.kept_at
                 && git.descends(worktree, &old.commit, &record.commit) == Ok(true)
+                && (store.intact(&old))
+                    .is_none_or(|old| needs_no_more(git, worktree, &bundle, &old))
             {
                 finish_current(store, write, &old, "replaced by a newer kept repair")?;
             }
