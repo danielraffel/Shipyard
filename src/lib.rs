@@ -49,6 +49,7 @@ pub mod changed_surface;
 pub mod changelog;
 /// One event-scoped selector for the check run that decides a context.
 pub mod check_selector;
+pub(crate) mod checkout_schedule;
 /// Typed CI routing profile schema.
 pub mod ci_profile;
 /// The push fence: refuse a push to a branch another session has claimed.

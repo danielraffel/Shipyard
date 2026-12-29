@@ -619,6 +619,18 @@ job list changes. An empty pending cancellation request skips the queue read.
 A nonempty request can still save the file if it trims terminal jobs, even when
 no pending job matches.
 
+The supervisor reads the git state of a waiting job's checkout one minute after
+the last look, then after twice that wait, up to ten minutes. When it has no answer
+from GitHub about each waiting job, and for a running job, it looks after 30 seconds.
+A job that is added, changed or about to start gets a new look at once, so a merged
+pull request can stay in the list for ten minutes, and its job still does not start.
+
+A ship job starts only when GitHub answered for that job within the last 45
+seconds. Without an answer it is asked again every 30 seconds, and after two
+minutes the job starts all the same, so an outage of GitHub delays a start and
+does not stop it. A merge that was found while another process held the queue is
+kept, and its job does not start. Run jobs do not wait for an answer.
+
 ## Local commands that cannot start are deferred
 
 The local executor treats exit 75 (`EX_TEMPFAIL`) as a start deferral, because
