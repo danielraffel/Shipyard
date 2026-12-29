@@ -157,8 +157,8 @@ fn repeated_enqueue_refusal_reaches_the_existing_lead_relay_once() {
     let config = config();
     let runner = RelayRunner::new(true);
     let refused = json!({"number": 9, "head_sha": "head9",
-        "blocked_on": "enqueue_refused:Base branch was modified",
-        "mutation": "enqueue_refused:Base branch was modified"});
+        "blocked_on": "enqueue_refused:Required status check \"verdict: HOLD\" is expected\u{001b}[31m",
+        "mutation": "enqueue_refused:Required status check \"verdict: HOLD\" is expected\u{001b}[31m"});
     let observe = |pr: &serde_json::Value, ledger| {
         flow_monitor::run_pass(
             &config,
@@ -179,7 +179,13 @@ fn repeated_enqueue_refusal_reaches_the_existing_lead_relay_once() {
     let sends = runner.sends.borrow();
     assert_eq!(sends.len(), 1);
     assert!(sends[0].contains("owner/repo PR #9 head head9"));
-    assert!(sends[0].contains("Base branch was modified"));
+    assert!(sends[0].contains("verdict - HOLD"));
+    assert!(!crate::relay::refuses_verdict_text(&sends[0]));
+    assert!(
+        !sends[0]
+            .chars()
+            .any(|character| character.is_control() && character != '\n')
+    );
     drop(sends);
     let third = observe(&refused, load(state.path()));
     assert!(third.alerts.is_empty());

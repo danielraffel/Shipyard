@@ -375,6 +375,22 @@ fn verdict_text_is_refused_and_ordinary_status_is_not() {
 }
 
 #[test]
+fn refusal_text_keeps_words_but_cannot_be_a_verdict_or_terminal_command() {
+    let raw = "Required status check \"verdict: HOLD\" is expected\u{001b}[31m\nretry";
+    let safe = safe_relay_text(raw);
+    assert!(safe.contains("Required status check"));
+    assert!(safe.contains("verdict - HOLD"));
+    assert!(safe.contains("retry"));
+    assert!(!refuses_verdict_text(&safe));
+    assert!(!safe.chars().any(char::is_control));
+    // Negative control: ordinary wording needs no loss of useful text.
+    assert_eq!(
+        safe_relay_text("Base branch was modified"),
+        "Base branch was modified"
+    );
+}
+
+#[test]
 fn a_rendered_message_is_one_line_even_from_a_multi_line_steward_action() {
     let pr = Pr::open(1);
     let line = render_message(REPO, 1, &digest(&pr), &[], Some("do this\nthen that"));
