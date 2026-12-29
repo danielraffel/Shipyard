@@ -312,6 +312,16 @@ impl World {
         self.keep_from(&self.lane(), blocker, "97 tests and autoreview passed")
     }
 
+    fn request<'a>(&'a self, gate: &'a str) -> KeepRequest<'a> {
+        KeepRequest {
+            repo: REPO,
+            pr: PR,
+            base_head: &self.base,
+            blocker: Blocker::NeedsHost,
+            gate,
+        }
+    }
+
     fn keep_from(&self, lane: &Path, blocker: Blocker, gate: &str) -> Record {
         let record = self
             .with_git(|store, git| {
@@ -511,13 +521,7 @@ fn a_damaged_bundle_is_refused() {
 #[test]
 fn a_repair_that_cannot_be_restored_is_refused_and_not_announced() {
     let refused = |world: &World, lane: &Path| {
-        let request = KeepRequest {
-            repo: REPO,
-            pr: PR,
-            base_head: &world.base,
-            blocker: Blocker::PushCheck,
-            gate: "gates",
-        };
+        let request = world.request("gates");
         world.with_git(|store, git| {
             let error = keep(store, git, lane, &request, now()).expect_err("refused");
             assert!(store.all().0.is_empty(), "{error}");
@@ -576,27 +580,36 @@ fn a_repair_kept_during_an_outage_outlives_its_head() {
 #[test]
 fn a_commit_that_is_kept_again_does_not_overwrite_the_stored_bundle() {
     let world = World::new();
-    let lane = world.lane();
-    commit(&lane, "fix");
+    commit(&world.lane(), "fix");
     git(world.temp.path(), &["clone", "-q", "lane", "copy"]);
     let old = world.keep(Blocker::NeedsHost);
+    let store = world.store();
+    // As an earlier version named it.
+    let first = store
+        .bundle(&old)
+        .with_file_name(format!("{}.bundle", old.commit));
+    std::fs::rename(store.bundle(&old), &first).expect("rename");
+    check_bundle(&old, &store.bundle(&old)).expect("found");
     // Main has a commit now that the first bundle holds, so a new bundle is another one.
     git(
         &world.remote(),
         &["update-ref", "refs/heads/main", &world.base],
     );
-    let store = world.store();
-    let first = store.bundle(&old);
-    let new = world.keep_from(&world.temp.path().join("copy"), Blocker::NeedsHost, "again");
-    assert_eq!(new.commit, old.commit);
-    assert_ne!(store.bundle(&new), first);
+    // The record cannot be replaced, as after a crash between the two files.
+    let record = store.path(&old);
+    let aside = record.with_extension("aside");
+    std::fs::rename(&record, &aside).expect("rename");
+    std::fs::create_dir(&record).expect("in the way");
+    let copy = world.temp.path().join("copy");
+    let request = world.request("again");
+    let again = || world.with_git(|store, git| keep(store, git, &copy, &request, now()));
+    again().expect_err("no record");
+    std::fs::remove_dir(&record).expect("free");
+    std::fs::rename(&aside, &record).expect("rename");
+    check_bundle(&old, &store.bundle(&old)).expect("still there");
+    let new = again().expect("kept").expect("a commit");
+    check_bundle(&new, &store.bundle(&new)).expect("the new one");
     assert!(!first.exists(), "it is removed after that");
-    // A bundle that an earlier version stored.
-    let plain = first.with_file_name(format!("{}.bundle", new.commit));
-    std::fs::rename(store.bundle(&new), &plain).expect("rename");
-    assert_eq!(store.bundle(&new), plain);
-    store.remove(&new).expect("removed");
-    assert!(!plain.exists());
 }
 
 /// A keep on a head that was replaced meanwhile takes long, and a repair of the new head is kept first.
@@ -664,13 +677,7 @@ fn an_outage_refuses_a_repair_whose_files_the_clone_lacks() {
     world.base = git(&author, &["rev-parse", "HEAD"]);
     let lane = world.partial_clone("partial");
     commit(&lane, "fix");
-    let request = KeepRequest {
-        repo: REPO,
-        pr: PR,
-        base_head: &world.base,
-        blocker: Blocker::NeedsHost,
-        gate: "gates",
-    };
+    let request = world.request("gates");
     let try_keep = || world.with_git(|store, git| keep(store, git, &lane, &request, now()));
     let away = world.temp.path().join("away.git");
     std::fs::rename(world.remote(), &away).expect("offline");
@@ -753,13 +760,7 @@ fn a_slow_bundle_blocks_no_other_repair_and_does_not_use_up_the_claim() {
         retry_command(&world.state(), &mut Vec::new()).expect("a pass");
         assert!(scratch().is_some(), "it is in use");
     };
-    let request = KeepRequest {
-        repo: REPO,
-        pr: PR,
-        base_head: &world.base,
-        blocker: Blocker::NeedsHost,
-        gate: "gate",
-    };
+    let request = world.request("gate");
     let clock = || later(minutes.get());
     let (record, announced) = world
         .with_git(|store, git| {
@@ -786,13 +787,7 @@ fn ending_an_older_record_leaves_what_was_kept_again() {
     let lane = world.temp.path().join("copy");
     let mut old = world.keep(Blocker::NeedsHost);
     let store = world.store();
-    let request = KeepRequest {
-        repo: REPO,
-        pr: PR,
-        base_head: &world.base,
-        blocker: Blocker::NeedsHost,
-        gate: "gate",
-    };
+    let request = world.request("gate");
     let held = store.lock().expect("another pass");
     let write = |_: &str, _: &[String]| Ok(String::new());
     let clock = || later(1);

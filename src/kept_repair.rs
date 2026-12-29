@@ -194,12 +194,17 @@ impl Store {
     }
 
     /// Named by its checksum, so a commit that is kept again never overwrites the bundle that
-    /// the current record names. One from before that has the commit's name alone.
-    pub(crate) fn bundle(&self, record: &Record) -> PathBuf {
-        let dir = self.pr_dir(&record.repo, record.pr);
+    /// the current record names.
+    fn named(&self, record: &Record) -> PathBuf {
         let sum = record.bundle_sha256.get(..16).unwrap_or_default();
-        let named = dir.join(format!("{}.{sum}.bundle", record.commit));
-        let before = dir.join(format!("{}.bundle", record.commit));
+        self.pr_dir(&record.repo, record.pr)
+            .join(format!("{}.{sum}.bundle", record.commit))
+    }
+
+    /// The bundle of a stored record. One from an earlier version has the commit's name alone.
+    pub(crate) fn bundle(&self, record: &Record) -> PathBuf {
+        let named = self.named(record);
+        let before = named.with_file_name(format!("{}.bundle", record.commit));
         if before.exists() && !named.exists() {
             before
         } else {
@@ -465,7 +470,7 @@ pub(crate) fn scratch_lock(dir: &Path) -> Result<std::fs::File, String> {
 /// Put a prepared commit into the store. It is on disk before this returns.
 pub(crate) fn publish(store: &Store, prepared: Prepared) -> Result<Record, String> {
     let Prepared { record, bundle } = prepared;
-    let path = store.bundle(&record);
+    let path = store.named(&record);
     let _files = store.files()?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
