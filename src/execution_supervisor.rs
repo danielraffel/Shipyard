@@ -3589,10 +3589,8 @@ mod tests {
         for (seconds, due) in [(0, true), (10, false)] {
             let deadline = Instant::now() + StdDuration::from_secs(seconds);
             supervisor.observe_foreground_merged_ship_jobs(jobs.clone(), &store, deadline);
-            assert_eq!(
-                supervisor.foreground_looks.due(&cwd, &look, Instant::now()),
-                due
-            );
+            let is_due = (supervisor.foreground_looks).due(&cwd, &look, Instant::now());
+            assert_eq!(is_due, due);
         }
     }
 
@@ -3632,12 +3630,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_merge_is_noticed_after_the_longest_wait_and_30_seconds_after_a_look_with_no_answer() {
-        for (look, wait) in [
-            ("answer", 600),
-            ("failure", 30),
-            ("no time", 30),
-            ("no checkout", 30),
-        ] {
+        for look in ["answer", "failure", "no time", "no checkout"] {
+            let wait = if look == "answer" { 600 } else { 30 };
             let temp = tempfile::tempdir().expect("tempdir");
             let mut supervisor = waiting_ships(temp.path(), 1);
             waits_longest(temp.path(), &mut supervisor);
