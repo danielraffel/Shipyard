@@ -99,7 +99,7 @@ pub fn other_targets(reason: &str, held: &Target, condition: &Condition) -> Vec<
             Condition::Merged(target)
             | Condition::SupersededBy(target)
             | Condition::Closed(target) => Some(target),
-            Condition::HeadChanged(_) => None,
+            Condition::HeadChanged(_) | Condition::Released(_) => None,
         };
         [Some(held), target].into_iter().flatten().any(|target| {
             target.pr == number
@@ -157,6 +157,10 @@ pub fn placing_notes(mode: &Result<Mode, String>, condition: &Condition) -> Vec<
         Condition::Closed(_) => {
             notes.push("only an issue that the fleet App closes counts, not a person's close and not a pull request".to_owned());
         }
+        Condition::Released(release) => notes.push(format!(
+            "only the published release for exactly the tag `{}` counts, not the tag alone and not a draft: check its spelling",
+            release.tag
+        )),
         _ => {}
     }
     notes
@@ -174,11 +178,60 @@ pub enum Condition {
     /// Lift once the head is no longer this commit (a prefix of at least 7
     /// hex digits, or the full SHA).
     HeadChanged(String),
+    /// Lift once the release for that tag is published.
+    Released(Release),
+}
+
+/// A release, by its repository and exact tag.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Release {
+    /// Exact `owner/repo`.
+    pub repo: String,
+    /// The release's tag.
+    pub tag: String,
+}
+
+impl Release {
+    /// Parse `owner/repo@tag`.
+    ///
+    /// # Errors
+    ///
+    /// When the text is not that shape, or the tag has a character that a
+    /// marker line cannot carry.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let (repo, tag) = text
+            .split_once('@')
+            .ok_or_else(|| format!("{text:?} is not OWNER/REPO@TAG"))?;
+        crate::gh::validate_repo_slug(repo)
+            .map_err(|_| format!("{repo:?} is not an exact OWNER/REPO"))?;
+        let ok = !tag.is_empty()
+            && tag.len() <= 100
+            && !tag.starts_with('-')
+            && tag
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"._-/+".contains(&byte));
+        if !ok {
+            return Err(format!(
+                "tag {tag:?} must be 1 to 100 letters, digits or `._-/+`"
+            ));
+        }
+        Ok(Self {
+            repo: repo.to_owned(),
+            tag: tag.to_owned(),
+        })
+    }
+
+    /// `owner/repo@tag`.
+    #[must_use]
+    pub fn label(&self) -> String {
+        format!("{}@{}", self.repo, self.tag)
+    }
 }
 
 impl Condition {
     /// Parse `merged:<owner/repo>#<n>`, `superseded-by:<owner/repo>#<n>`,
-    /// `closed:<owner/repo>#<n>` or `head-changed:<sha>`.
+    /// `closed:<owner/repo>#<n>`, `released:<owner/repo>@<tag>` or
+    /// `head-changed:<sha>`.
     ///
     /// # Errors
     ///
@@ -191,6 +244,7 @@ impl Condition {
             "merged" => Target::parse(value).map(Self::Merged),
             "superseded-by" => Target::parse(value).map(Self::SupersededBy),
             "closed" => Target::parse(value).map(Self::Closed),
+            "released" => Release::parse(value).map(Self::Released),
             "head-changed" => {
                 let sha = value.to_ascii_lowercase();
                 if (7..=40).contains(&sha.len()) && sha.bytes().all(|byte| byte.is_ascii_hexdigit())
@@ -203,7 +257,7 @@ impl Condition {
                 }
             }
             other => Err(format!(
-                "unknown condition {other:?} (merged, superseded-by, closed, head-changed)"
+                "unknown condition {other:?} (merged, superseded-by, closed, released, head-changed)"
             )),
         }
     }
@@ -215,7 +269,7 @@ impl Condition {
             Self::Merged(target) | Self::SupersededBy(target) | Self::Closed(target) => {
                 Some(target)
             }
-            Self::HeadChanged(_) => None,
+            Self::HeadChanged(_) | Self::Released(_) => None,
         }
     }
 }
@@ -227,6 +281,7 @@ impl fmt::Display for Condition {
             Self::SupersededBy(target) => write!(formatter, "superseded-by:{}", target.label()),
             Self::Closed(target) => write!(formatter, "closed:{}", target.label()),
             Self::HeadChanged(sha) => write!(formatter, "head-changed:{sha}"),
+            Self::Released(release) => write!(formatter, "released:{}", release.label()),
         }
     }
 }
@@ -240,6 +295,9 @@ pub struct Marker {
     pub reason: String,
     /// Who placed it.
     pub placer: String,
+    /// The placer confirmed that the condition alone ends the hold although
+    /// the reason names another pull request or issue.
+    pub only: bool,
 }
 
 impl Marker {
@@ -247,8 +305,11 @@ impl Marker {
     #[must_use]
     pub fn render(&self) -> String {
         format!(
-            "{MARKER_PREFIX} until={} reason=\"{}\" placer={}",
-            self.condition, self.reason, self.placer
+            "{MARKER_PREFIX} until={} reason=\"{}\" placer={}{}",
+            self.condition,
+            self.reason,
+            self.placer,
+            if self.only { " only=yes" } else { "" }
         )
     }
 }
@@ -307,6 +368,7 @@ fn parse_fields(text: &str) -> Result<Marker, String> {
     let mut until = None;
     let mut reason = None;
     let mut placer = None;
+    let mut only = None;
     let mut rest = text.trim_start();
     while !rest.is_empty() {
         let (key, after) = rest
@@ -331,6 +393,7 @@ fn parse_fields(text: &str) -> Result<Marker, String> {
             "until" => &mut until,
             "reason" => &mut reason,
             "placer" => &mut placer,
+            "only" => &mut only,
             other => return Err(format!("unknown field {other:?}")),
         };
         if slot.replace(value.to_owned()).is_some() {
@@ -343,10 +406,14 @@ fn parse_fields(text: &str) -> Result<Marker, String> {
     let placer = placer.ok_or("placer= is missing")?;
     validate_reason(&reason)?;
     validate_placer(&placer)?;
+    if only.as_deref().is_some_and(|only| only != "yes") {
+        return Err("only= takes nothing but `yes`".to_owned());
+    }
     Ok(Marker {
         condition: Condition::parse(&until)?,
         reason,
         placer,
+        only: only.is_some(),
     })
 }
 
@@ -502,7 +569,7 @@ fn spent(comments: &[Comment], marker: u64, labeled_at: DateTime<Utc>) -> bool {
         .any(|comment| comment.fleet_app && comment.at < labeled_at && comment.body.contains(&tag))
 }
 
-/// The state of a target pull request or issue, as one read found it.
+/// The state of a target pull request, issue or release, as one read found it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TargetState {
@@ -518,6 +585,12 @@ pub enum TargetState {
     IssueOpen,
     /// An issue that is closed.
     IssueClosed,
+    /// The tag has no release (whether or not the tag exists).
+    NoRelease,
+    /// The release is a draft.
+    ReleaseDraft,
+    /// The release is published.
+    ReleasePublished,
 }
 
 impl TargetState {
@@ -531,6 +604,9 @@ impl TargetState {
             Self::Closed => "closed",
             Self::IssueOpen => "an open issue",
             Self::IssueClosed => "a closed issue",
+            Self::NoRelease => "without a release",
+            Self::ReleaseDraft => "a draft release",
+            Self::ReleasePublished => "a published release",
         }
     }
 }
@@ -552,7 +628,8 @@ pub enum Verdict {
 /// Judge `condition` against the live head and, when it names one, the
 /// target's state. Only a merge into the default branch counts for a
 /// target: a target closed without merging, or merged into a stack parent,
-/// meets nothing. `closed:` is met by a closed issue only.
+/// meets nothing. `closed:` is met by a closed issue only, `released:` by a
+/// published release only.
 #[must_use]
 pub fn evaluate(
     condition: &Condition,
@@ -568,6 +645,22 @@ pub fn evaluate(
                 Verdict::Holding(format!("the head is still {head}"))
             } else {
                 Verdict::Lift(format!("the head moved from {sha} to {head}"))
+            }
+        }
+        Condition::Released(release) => {
+            let label = release.label();
+            match target {
+                None => Verdict::Unread(format!("{label} was not read")),
+                Some(Err(why)) => Verdict::Unread(format!("{label} unreadable: {why}")),
+                Some(Ok(TargetState::ReleasePublished)) => {
+                    Verdict::Lift(format!("{label} was published"))
+                }
+                Some(Ok(state @ (TargetState::NoRelease | TargetState::ReleaseDraft))) => {
+                    Verdict::Holding(format!("{label} is {}", state.as_str()))
+                }
+                Some(Ok(state)) => {
+                    Verdict::Unread(format!("{label} was read as {}", state.as_str()))
+                }
             }
         }
         Condition::Merged(name) | Condition::SupersededBy(name) | Condition::Closed(name) => {
@@ -675,6 +768,7 @@ mod tests {
             condition: Condition::Merged(target("o/r#5")),
             reason: "needs the base fix".to_owned(),
             placer: "pulp-lead".to_owned(),
+            only: false,
         };
         let line = marker.render();
         assert_eq!(
@@ -700,6 +794,38 @@ mod tests {
         );
         assert!(Condition::parse("head-changed:abc").is_err());
         assert!(Condition::parse("merged:o/r").is_err());
+    }
+
+    #[test]
+    fn a_release_condition_needs_an_exact_repository_and_tag() {
+        for text in ["released:o/r@v1.2.0", "released:o/r@app/v2+mac"] {
+            let condition = Condition::parse(text).expect(text);
+            assert_eq!(condition.to_string(), text);
+            assert!(matches!(condition, Condition::Released(_)));
+        }
+        for text in [
+            "released:o/r",
+            "released:o/r@",
+            "released:r@v1",
+            "released:o/r#5",
+            "released:o/r@v1 0",
+            "released:o/r@-v1",
+            "released:o/r@v1@v2",
+        ] {
+            assert!(Condition::parse(text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_confirmed_reason_round_trips_and_takes_no_other_value() {
+        let line = "shipyard-hold: until=merged:o/r#5 reason=\"also #9\" placer=x only=yes";
+        let marker = parse_line(line).expect("marker").expect("valid");
+        assert!(marker.only);
+        assert_eq!(marker.render(), line);
+        for bad in ["only=no", "only=", "only=yes only=yes"] {
+            let line = format!("shipyard-hold: until=merged:o/r#5 reason=\"a\" placer=x {bad}");
+            assert!(parse_line(&line).expect("marker").is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -743,6 +869,7 @@ mod tests {
                     condition: Condition::Merged(target("o/r#7")),
                     reason: "b".to_owned(),
                     placer: "x".to_owned(),
+                    only: false,
                 },
                 comment_id: 3,
             }
@@ -971,6 +1098,7 @@ mod tests {
             condition: Condition::Merged(target("o/r#5")),
             reason: "r".to_owned(),
             placer: "p".to_owned(),
+            only: false,
         };
         let body = audit_body(42, &marker, "o/r#5 merged");
         assert!(body.contains(&audit_tag("lift", 42)));
