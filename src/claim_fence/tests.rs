@@ -588,57 +588,25 @@ fn proof_bearing_claims_need_the_matching_worktree_proof() {
     ));
 }
 
+/// No command writes a proof yet, so a claim without one has to count by name on any day.
 #[test]
-fn legacy_name_only_claims_change_at_the_cutoff() {
-    let body = "repair-claim: lane-a until 2027-01-12T22:00:00Z";
-    let github = FakeGitHub::new(&[(10, "2027-01-10T18:00:00Z", body)]);
-    let env = FenceEnv {
-        owner: Some("lane-a".to_owned()),
-        enabled: true,
-        records: Vec::new(),
-        proofs: Vec::new(),
-    };
-    let before = push_at(
-        &github,
-        &env,
-        "fix",
-        Utc.with_ymd_and_hms(2027, 1, 10, 23, 59, 59).unwrap(),
-    );
-    assert_eq!(before.fence, Fence::Allow);
-    assert!(
-        before
-            .notes
-            .iter()
-            .any(|note| note.contains("should be posted with `shipyard claim post`"))
-    );
-    let after = push_at(
-        &github,
-        &env,
-        "fix",
-        Utc.with_ymd_and_hms(2027, 1, 11, 0, 0, 0).unwrap(),
-    );
-    assert!(matches!(after.fence, Fence::Refuse(_)));
-    let lane = FenceEnv {
-        owner: Some("repair-lane/one".to_owned()),
-        enabled: true,
-        records: Vec::new(),
-        proofs: Vec::new(),
-    };
-    let lane_github = FakeGitHub::new(&[(
+fn a_claim_without_a_proof_counts_by_owner_name() {
+    let github = FakeGitHub::new(&[(
         10,
-        "2027-01-10T18:00:00Z",
-        "repair-claim: repair-lane/one until 2027-01-12T22:00:00Z",
+        "2027-06-01T18:00:00Z",
+        "repair-claim: lane-a until 2027-06-02T22:00:00Z",
     )]);
-    assert_eq!(
-        push_at(
-            &lane_github,
-            &lane,
-            "fix",
-            Utc.with_ymd_and_hms(2027, 1, 12, 0, 0, 0).unwrap()
-        )
-        .fence,
-        Fence::Allow
-    );
+    let now = Utc.with_ymd_and_hms(2027, 6, 1, 19, 0, 0).unwrap();
+    let env = |owner: &str| FenceEnv {
+        owner: Some(owner.to_owned()),
+        enabled: true,
+        records: Vec::new(),
+        proofs: Vec::new(),
+    };
+    let own = push_at(&github, &env("lane-a"), "fix", now);
+    assert_eq!(own.fence, Fence::Allow);
+    assert!(own.notes.is_empty(), "{:?}", own.notes);
+    refused(&push_at(&github, &env("lane-b"), "fix", now).fence);
 }
 
 #[test]

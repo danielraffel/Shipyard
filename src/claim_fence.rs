@@ -42,8 +42,6 @@ pub(crate) const RETRY_DELAY: Duration = Duration::from_secs(2);
 pub(crate) const DEADLINE: Duration = Duration::from_secs(15);
 /// A claim whose time is unreadable ends this long after it was posted.
 pub(crate) const UNREADABLE_TIME_LIFETIME_HOURS: i64 = 4;
-/// After this instant, an exported owner name does not prove a legacy claim.
-pub(crate) const CLAIM_NAME_CUTOFF: &str = "2027-01-11T00:00:00Z";
 
 /// The same record shape `shipyard advance` reads comments in.
 const COMMENT_RECORD_JQ: &str = ".[] | {id: .id, type: .user.type, login: .user.login, association: .author_association, at: .created_at, edited: (.updated_at != .created_at), body: .body}";
@@ -442,7 +440,7 @@ fn judge(
             }
             let foreign = live
                 .iter()
-                .filter(|claim| !claim_is_owned(env, &proofs, repo, pr, claim, io.now, notes));
+                .filter(|claim| !claim_is_owned(env, &proofs, repo, pr, claim, notes));
             // A repair lane helps a pull request and never outranks its
             // owner: a repair-lane claim binds only another repair lane.
             // Every other foreign claim binds every pusher.
@@ -475,7 +473,6 @@ fn claim_is_owned(
     repo: &str,
     pr: u64,
     claim: &HeldClaim,
-    now: chrono::DateTime<Utc>,
     notes: &mut Vec<String>,
 ) -> bool {
     let record = env
@@ -499,29 +496,9 @@ fn claim_is_owned(
         }
         ClaimProof::Invalid => false,
         ClaimProof::Missing => {
-            if record.is_some() {
-                return true;
-            }
-            if env.owner.as_deref() == Some(claim.owner.as_str())
-                && (now < claim_name_cutoff() || is_repair_lane(&claim.owner))
-            {
-                if now < claim_name_cutoff() {
-                    notes.push(
-                        "claim-fence: this claim should be posted with `shipyard claim post`"
-                            .to_owned(),
-                    );
-                }
-                return true;
-            }
-            false
+            record.is_some() || env.owner.as_deref() == Some(claim.owner.as_str())
         }
     }
-}
-
-fn claim_name_cutoff() -> chrono::DateTime<Utc> {
-    chrono::DateTime::parse_from_rfc3339(CLAIM_NAME_CUTOFF)
-        .expect("valid claim name cutoff")
-        .with_timezone(&Utc)
 }
 
 fn head_commit_identity(io: &FenceIo<'_>, repo: &str, pr: u64) -> Option<String> {

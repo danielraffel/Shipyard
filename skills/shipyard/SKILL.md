@@ -1247,8 +1247,7 @@ To claim a pull request for this session, run `shipyard claim post --pr <n>
 comment in this worktree's own git config). The fence also reads a matching
 private proof already held by this worktree when a claim comment carries a
 proof marker; a proof-bearing claim never matches by owner name alone. Claims
-without a proof retain the legacy name and record behavior until
-`2027-01-11T00:00:00Z`, and the checker prints a reminder before that cutoff.
+without a proof count by record or name as before.
 `shipyard claim release --pr <n>` ends the recorded claim.
 `ghapp` refuses a comment whose `repair-claim:` line has no owner or time.
 A record for another comment, pull request or worktree, or for an expired,

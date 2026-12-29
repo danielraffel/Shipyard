@@ -300,9 +300,8 @@ releases and takes.
 
 ## Who you are
 
-A proof-bearing claim is checked against a private proof held by the worktree.
-Claims without a proof keep the legacy name and record behavior until the
-cut-off described below.
+A session proves a claim is its own in one of two ways. A claim comment that
+carries a proof marker needs the matching secret in the worktree instead.
 
 ### Post the claim with `shipyard claim post` (any session)
 
@@ -358,11 +357,8 @@ or a missing matching secret, never counts as ownership. The checker reads
 proof secrets from the worktree's private git directory; this command surface
 does not create or update them.
 
-An unproved claim remains compatible with older clients. Until
-`2027-01-11T00:00:00Z`, an exported owner name can still match it and the fence
-prints that it should be posted with `shipyard claim post`. After that time,
-only repair-lane signers retain that name-only behavior; an exact worktree
-record still matches a legacy claim without a proof.
+A claim without a marker counts as before, by its record or by the exported
+owner name.
 
 Every other live claim on the pull request still refuses the push (a repair
 lane's gives way to a pusher that is not one). A record that matches no live
@@ -385,12 +381,9 @@ an override.
 
 ### Name the owner with `SHIPYARD_CLAIM_OWNER` (the fleet runner)
 
-`SHIPYARD_CLAIM_OWNER` is the owner name you claimed with. Before
-`2027-01-11T00:00:00Z`, a live claim without a proof by that name does not
-block the runner and the fence prints a reminder to post it with
-`shipyard claim post`. After the cutoff, only repair-lane signers retain this
-legacy name-only behavior. A live proof-bearing claim always needs its
-matching worktree proof. When it is unset and no record matches, every live
+`SHIPYARD_CLAIM_OWNER` is the owner name you claimed with. A live claim by that
+name does not block you, unless its comment carries a proof marker: then the
+name is not enough. When it is unset and no record matches, every live
 claim by another owner who is not a repair lane does, and a repair lane's
 claim gives way with a note
 ([above](#a-repair-lanes-claim-gives-way-to-the-owner)). The fleet runner exports it; other sessions post their claim
