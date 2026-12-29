@@ -69,20 +69,63 @@ fn holder(path: &Path) -> Option<u32> {
     } else {
         Path::new("lsof")
     });
-    lsof.arg("-t").arg(path);
+    lsof.arg("-FpR").arg(path);
     let deadline = Instant::now() + Duration::from_secs(10);
     let found = crate::process::run_output_until(&mut lsof, deadline, "lsof relay.lock").ok()?;
-    String::from_utf8_lossy(&found.stdout)
-        .lines()
-        .next()?
-        .trim()
-        .parse()
-        .ok()
+    first_holder(&String::from_utf8_lossy(&found.stdout))
+}
+
+/// The first process in `lsof -FpR` output whose parent does not have the file open too. A
+/// child that a holder just started has the same open files until it runs its own program.
+fn first_holder(listed: &str) -> Option<u32> {
+    let mut found: Vec<(u32, Option<u32>)> = Vec::new();
+    for line in listed.lines() {
+        if let Some(pid) = line.strip_prefix('p') {
+            found.push((pid.parse().ok()?, None));
+        } else if let (Some(parent), Some(last)) = (line.strip_prefix('R'), found.last_mut()) {
+            last.1 = parent.parse().ok();
+        }
+    }
+    let pids: Vec<u32> = found.iter().map(|(pid, _)| *pid).collect();
+    let own = |(_, parent): &&(u32, Option<u32>)| parent.is_none_or(|it| !pids.contains(&it));
+    found.iter().find(own).map(|(pid, _)| *pid)
 }
 
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    /// Process numbers start again from the bottom, so a child can be listed before its parent.
+    #[test]
+    fn a_child_that_has_the_lock_open_is_not_the_holder() {
+        assert_eq!(
+            first_holder("p1210\nR9000\nf3\np9000\nR1\nf3\n"),
+            Some(9000)
+        );
+        assert_eq!(
+            first_holder("p9000\nR1\nf3\np9001\nR9000\nf3\n"),
+            Some(9000)
+        );
+        assert_eq!(first_holder("p9000\nf3\n"), Some(9000), "no parent shown");
+        assert_eq!(first_holder(""), None);
+    }
+
+    /// The real `lsof`, while a child has the lock file open as well.
+    #[test]
+    fn the_holder_is_found_while_its_child_has_the_file_open() {
+        let dir = tempfile::tempdir().expect("temp");
+        let path = dir.path().join("relay.lock");
+        let lock = File::create(&path).expect("lock");
+        let mut child = Command::new("sleep")
+            .arg("60")
+            .stdin(lock.try_clone().expect("clone"))
+            .spawn()
+            .expect("spawn");
+        let found = holder(&path);
+        child.kill().expect("stop");
+        child.wait().expect("ended");
+        assert_eq!(found, Some(std::process::id()));
+    }
 
     /// This process holds the lock through another handle, as a relay would.
     #[test]

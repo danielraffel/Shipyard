@@ -80,6 +80,88 @@ impl Mode {
     }
 }
 
+/// The other pull requests or issues `reason` names. Only the marker's
+/// condition is read, so a second one in the text is a condition nobody
+/// checks, or a sign that the condition is the wrong one. Read are
+/// `[owner/][repo]#N`, a github.com link, and the numbers after "pull
+/// request", "PR" or "issue". A number alone may be a run, a port or a year.
+#[must_use]
+pub fn other_targets(reason: &str, held: &Target, condition: &Condition) -> Vec<String> {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| {
+        regex::Regex::new(
+            r"github\.com/([\w.-]+/[\w.-]+)/(?:pull|issues)/(\d+)|([\w.-]+(?:/[\w.-]+)?)?#(\d+)\b|\b(?i:pull requests?|prs?|issues?)\s+(\d+\b(?:(?:,\s*|\s+)(?:(?:and|or)\s+)?\d+\b)*)",
+        )
+        .expect("static regex")
+    });
+    let known = |repo: Option<&str>, number: u64| {
+        let target = match condition {
+            Condition::Merged(target)
+            | Condition::SupersededBy(target)
+            | Condition::Closed(target) => Some(target),
+            Condition::HeadChanged(_) => None,
+        };
+        [Some(held), target].into_iter().flatten().any(|target| {
+            target.pr == number
+                && repo.is_none_or(|repo| {
+                    let (_, name) = target.repo.split_once('/').unwrap_or(("", &target.repo));
+                    repo.eq_ignore_ascii_case(&target.repo) || repo.eq_ignore_ascii_case(name)
+                })
+        })
+    };
+    let mut others = Vec::new();
+    for found in re.captures_iter(reason) {
+        let repo = found.get(1).or(found.get(3)).map(|text| text.as_str());
+        let numbers = found.get(2).or(found.get(4)).or(found.get(5));
+        let numbers = numbers.expect("a number").as_str();
+        for digits in numbers.split(|c: char| !c.is_ascii_digit()) {
+            let Ok(number) = digits.parse::<u64>() else {
+                continue;
+            };
+            let name = format!("{}#{number}", repo.unwrap_or_default());
+            if !known(repo, number) && !others.contains(&name) {
+                others.push(name);
+            }
+        }
+    }
+    others
+}
+
+/// What the placer of a hold should know: whether anything lifts it, and
+/// what the lift means. `mode` is the repository's own setting, or why it
+/// could not be read.
+#[must_use]
+pub fn placing_notes(mode: &Result<Mode, String>, condition: &Condition) -> Vec<String> {
+    let mut notes = vec![match (mode, condition) {
+        (_, Condition::SupersededBy(_)) => {
+            "nothing closes it by itself: close it by hand once the condition is met".to_owned()
+        }
+        (Ok(Mode::Enforce), _) => format!(
+            "the merge steward removes `{HOLD_LABEL}` once the condition is met, unless its host \
+             has reduced its autonomy; the pull request can then merge"
+        ),
+        (Ok(mode), _) => format!(
+            "NOTHING LIFTS IT BY ITSELF: its base branch has {MODE_KEY} = \"{}\". Remove \
+             `{HOLD_LABEL}` by hand once the condition is met; the pull request can then merge",
+            mode.label()
+        ),
+        (Err(error), _) => format!(
+            "could not read whether the merge steward lifts holds here ({error}): check it, or \
+             remove `{HOLD_LABEL}` by hand once the condition is met"
+        ),
+    }];
+    match condition {
+        Condition::Merged(_) => notes.push(
+            "if that pull request replaces this one, use `superseded-by:` instead".to_owned(),
+        ),
+        Condition::Closed(_) => {
+            notes.push("only an issue that the fleet App closes counts, not a person's close and not a pull request".to_owned());
+        }
+        _ => {}
+    }
+    notes
+}
+
 /// What lifts a hold.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Condition {
