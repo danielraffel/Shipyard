@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use chrono::{DateTime, Duration as ChronoDuration};
 
 use super::*;
-use crate::kept_repair::{OWNER, keep};
+use crate::kept_repair::{OWNER, prepare_keep, publish};
 
 const REPO: &str = "danielraffel/fleet-handbook";
 const PR: u64 = 929;
@@ -42,6 +42,19 @@ fn commit(dir: &Path, file: &str) -> String {
     git(dir, &["rev-parse", "HEAD"])
 }
 
+/// Store `HEAD` of `lane` without announcing it.
+fn keep(
+    store: &Store,
+    git: &dyn Git,
+    lane: &Path,
+    request: &KeepRequest<'_>,
+    now: DateTime<Utc>,
+) -> Result<Option<Record>, String> {
+    prepare_keep(store, git, lane, request, now)?
+        .map(|prepared| publish(store, prepared, now))
+        .transpose()
+}
+
 /// A pull request on a local remote, and what GitHub answers about it.
 struct World {
     temp: tempfile::TempDir,
@@ -70,7 +83,10 @@ struct World {
 impl World {
     fn new() -> Self {
         let temp = tempfile::tempdir().expect("temp");
-        git(temp.path(), &["init", "-q", "--bare", "remote.git"]);
+        git(
+            temp.path(),
+            &["init", "-q", "--bare", "-b", "main", "remote.git"],
+        );
         let remote = temp.path().join("remote.git");
         git(&remote, &["config", "uploadpack.allowFilter", "true"]);
         let lane = temp.path().join("lane");
@@ -605,10 +621,169 @@ fn a_repair_kept_from_a_partial_clone_outlives_its_head() {
     });
 }
 
+/// The same during an outage: the clone's own view of main is all that may be left out.
+#[test]
+fn a_repair_kept_during_an_outage_outlives_its_head() {
+    for own_origin in [true, false] {
+        let world = World::new();
+        let lane = world.lane();
+        let main = git(&lane, &["rev-parse", "main"]);
+        if !own_origin {
+            // A fork's main may hold what the pull request's repository does not.
+            git(&lane, &["remote", "set-url", "origin", "/fork"]);
+        }
+        let fix = commit(&lane, "fix");
+        let away = world.temp.path().join("away.git");
+        std::fs::rename(world.remote(), &away).expect("offline");
+        let record = world.keep_from(&lane, Blocker::NeedsHost, "gates");
+        std::fs::rename(&away, world.remote()).expect("back");
+        let bundle = std::fs::read(world.store().bundle(&record)).expect("bundle");
+        let header = String::from_utf8_lossy(&bundle);
+        assert_eq!(header.contains(&format!("-{main}")), own_origin);
+        assert!(!header.contains(&format!("-{}", world.base)));
+        its_head_goes_away(&world, &fix);
+    }
+}
+
+/// Files that only GitHub has cannot be bundled during an outage. Nothing is stored then, so the runner
+/// keeps the worktree and asks again.
+#[test]
+fn an_outage_refuses_a_repair_whose_files_the_clone_lacks() {
+    let mut world = World::new();
+    let author = world.lane();
+    for text in ["first", "second"] {
+        std::fs::write(author.join("two"), text).expect("write");
+        git(&author, &["commit", "-q", "-a", "-m", text]);
+    }
+    git(&author, &["push", "-q", "origin", "fix"]);
+    world.base = git(&author, &["rev-parse", "HEAD"]);
+    let url = format!("file://{}", world.remote().display());
+    let args = ["clone", "-q", "--filter=blob:none", "-b", "fix"];
+    git(world.temp.path(), &[&args[..], &[&url, "partial"]].concat());
+    let lane = world.temp.path().join("partial");
+    commit(&lane, "fix");
+    let request = KeepRequest {
+        repo: REPO,
+        pr: PR,
+        base_head: &world.base,
+        blocker: Blocker::NeedsHost,
+        gate: "gates",
+    };
+    let try_keep = || world.with_git(|store, git| keep(store, git, &lane, &request, now()));
+    let away = world.temp.path().join("away.git");
+    std::fs::rename(world.remote(), &away).expect("offline");
+    let error = try_keep().expect_err("refused");
+    assert!(
+        error.contains("the default branch could not be read"),
+        "{error}"
+    );
+    assert!(world.store().all().0.is_empty());
+    std::fs::rename(&away, world.remote()).expect("back");
+    assert!(try_keep().expect("kept").is_some());
+}
+
+/// [`RealGit`] with something that happens while the bundle is made.
+struct During<'a>(&'a RealGit<'a>, &'a dyn Fn());
+
+impl Git for During<'_> {
+    fn bundle(&self, tree: &Path, record: &Record, dir: &Path, to: &Path) -> Result<(), String> {
+        (self.1)();
+        self.0.bundle(tree, record, dir, to)
+    }
+    fn head(&self, tree: &Path) -> Result<String, String> {
+        self.0.head(tree)
+    }
+    fn descends(&self, tree: &Path, base: &str, commit: &str) -> Result<bool, String> {
+        self.0.descends(tree, base, commit)
+    }
+    fn has_push_hook(&self, tree: &Path, commit: &str) -> Result<bool, String> {
+        self.0.has_push_hook(tree, commit)
+    }
+    fn prepare(&self, _: &Record, _: &Path, _: &str) -> Result<tempfile::TempDir, String> {
+        unreachable!("keep pushes nothing")
+    }
+    fn push(&self, _: &Path, _: &Record, _: &str) -> Result<(), String> {
+        unreachable!("keep pushes nothing")
+    }
+    fn remote_head(&self, _: &Path, _: &str) -> Result<String, String> {
+        unreachable!("keep pushes nothing")
+    }
+}
+
+/// A fetch can take minutes. Another repair can be ended meanwhile, the scratch directory is
+/// not cleared, and the announced claim is not over before anybody reads it.
+#[test]
+fn a_slow_bundle_blocks_no_other_repair_and_does_not_use_up_the_claim() {
+    let world = World::new();
+    commit(&world.lane(), "fix");
+    let lane = world.temp.path().join("copy");
+    git(world.temp.path(), &["clone", "-q", "lane", "copy"]);
+    let store = world.store();
+    let mut other = world.keep(Blocker::NeedsHost);
+    let bundle = store.bundle(&other);
+    other.pr = PR + 1;
+    std::fs::create_dir_all(store.bundle(&other).parent().expect("dir")).expect("dir");
+    std::fs::copy(bundle, store.bundle(&other)).expect("bundle");
+    store.save(&other).expect("another repair");
+    assert_eq!(store.of(REPO, PR + 1).len(), 1);
+
+    let minutes = Cell::new(0);
+    let posted = RefCell::new(Vec::new());
+    let write = |_: &str, args: &[String]| {
+        posted.borrow_mut().push(args[3].clone());
+        Ok(String::new())
+    };
+    let scratch = || {
+        let entries = std::fs::read_dir(store.root()).expect("store").flatten();
+        let mut paths = entries.map(|entry| entry.path());
+        paths.find(|path| path.to_string_lossy().contains(KEEP_SCRATCH))
+    };
+    let slow = || {
+        minutes.set(17);
+        drop_command(PR + 1, REPO, &world.state(), &write, &mut Vec::new()).expect("ended");
+        // As old as one that a killed pass left.
+        let old = std::time::SystemTime::now() - KEEP_SCRATCH_AGE - Duration::from_mins(1);
+        let open = std::fs::File::open(scratch().expect("in use")).expect("open");
+        open.set_modified(old).expect("age");
+        store
+            .remove(&store.of(REPO, PR)[0])
+            .expect("no read of GitHub");
+        retry_command(&world.state(), &mut Vec::new()).expect("a pass");
+        assert!(scratch().is_some(), "it is in use");
+    };
+    let request = KeepRequest {
+        repo: REPO,
+        pr: PR,
+        base_head: &world.base,
+        blocker: Blocker::NeedsHost,
+        gate: "gate",
+    };
+    let clock = || later(minutes.get());
+    let (record, announced) = world
+        .with_git(|store, git| {
+            let git = During(git, &slow);
+            keep_and_announce(store, &git, &write, &lane, &request, &clock, 0)
+        })
+        .expect("kept")
+        .expect("a new commit");
+    announced.expect("announced");
+    assert!(store.of(REPO, PR + 1).is_empty());
+    assert_eq!(record.kept_at, later(17));
+    // Announced 17 minutes after the start, for 5 minutes.
+    let until = "until 2026-12-23T13:02";
+    let posted = posted.into_inner();
+    assert!(posted.last().expect("posted").contains(until), "{posted:?}");
+}
+
 fn outlives_its_head(world: &World, lane: impl Fn(&World) -> PathBuf) {
     let lane = lane(world);
     let fix = commit(&lane, "fix");
     world.keep_from(&lane, Blocker::NeedsHost, "gates");
+    its_head_goes_away(world, &fix);
+}
+
+/// GitHub and every clone forget the head the repair was made on. The repair is still there.
+fn its_head_goes_away(world: &World, fix: &str) {
     let next = world.next_lane();
     git(&next, &["checkout", "-q", "main"]);
     git(&next, &["push", "-q", "-f", "origin", "main:fix"]);
@@ -736,7 +911,7 @@ fn keep_announces_under_the_lock_and_replaces_what_the_commit_contains() {
     let keep_more = |tries| {
         world
             .with_git(|store, git| {
-                keep_and_announce(store, git, &write, &next, &request, now(), tries)
+                keep_and_announce(store, git, &write, &next, &request, &now, tries)
             })
             .expect("kept")
             .expect("a new commit")
@@ -800,7 +975,7 @@ fn divergent_kept_repairs_release_the_old_shared_owner_before_announcing() {
     };
 
     let (record, announced) = world
-        .with_git(|_, git| keep_and_announce(&store, git, &write, &next, &request, now(), 0))
+        .with_git(|_, git| keep_and_announce(&store, git, &write, &next, &request, &now, 0))
         .expect("kept")
         .expect("a divergent commit");
     announced.expect("announced");
@@ -839,9 +1014,7 @@ fn stale_end_check_does_not_release_a_newer_kept_repair() {
     let read = |_: &str, _: &[String], _: Duration| {
         if !inserted.replace(true) {
             world
-                .with_git(|_, git| {
-                    keep_and_announce(&store, git, &write, &next, &request, now(), 0)
-                })
+                .with_git(|_, git| keep_and_announce(&store, git, &write, &next, &request, &now, 0))
                 .expect("new repair kept")
                 .expect("new repair commit")
                 .1

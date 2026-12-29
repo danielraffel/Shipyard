@@ -291,9 +291,9 @@ fn subdirectories(dir: &Path) -> Vec<PathBuf> {
 
 /// The git work, so tests can point it at local repositories.
 pub(crate) trait Git {
-    /// Write the record's commit from `worktree` to `bundle`, without what the pull
-    /// request's branch and the live default branch hold. Read it back: an error
-    /// unless the bundle holds everything else. `scratch` is an empty directory.
+    /// Write the record's commit from `worktree` to `bundle`, with the pull request's own
+    /// commits and without what the default branch holds. Read it back: an error unless
+    /// the bundle holds everything else. `scratch` is a directory for this work alone.
     fn bundle(
         &self,
         worktree: &Path,
@@ -330,15 +330,22 @@ pub(crate) struct KeepRequest<'a> {
     pub(crate) gate: &'a str,
 }
 
-/// Store `HEAD` of `worktree`. `None` when it is the pull request's own head:
-/// there is nothing to keep. The commit is on disk before this returns.
-pub(crate) fn keep(
+/// A commit with its bundle, read back and ready to be stored.
+pub(crate) struct Prepared {
+    record: Record,
+    bundle: Vec<u8>,
+}
+
+/// Bundle `HEAD` of `worktree`. `None` when it is the pull request's own head:
+/// there is nothing to keep. This can take minutes, so it needs no lock and
+/// leaves nothing in the store.
+pub(crate) fn prepare_keep(
     store: &Store,
     git: &dyn Git,
     worktree: &Path,
     request: &KeepRequest<'_>,
     now: DateTime<Utc>,
-) -> Result<Option<Record>, String> {
+) -> Result<Option<Prepared>, String> {
     let commit = git.head(worktree)?;
     if commit.eq_ignore_ascii_case(request.base_head) {
         return Ok(None);
@@ -367,46 +374,71 @@ pub(crate) fn keep(
         next_attempt_at: None,
         last_result: None,
     };
-    let bundle = store.bundle(&record);
-    if let Some(parent) = bundle.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
-    }
     // A directory of its own: a killed git leaves `<name>.lock`, which refused every later try.
+    std::fs::create_dir_all(store.root())
+        .map_err(|error| format!("{}: {error}", store.root().display()))?;
     let scratch = tempfile::Builder::new()
         .prefix(KEEP_SCRATCH)
         .tempdir_in(store.root())
         .map_err(|error| format!("{}: {error}", store.root().display()))?;
+    let _running = scratch_lock(scratch.path())?;
     let partial = scratch.path().join("repair.bundle");
     git.bundle(worktree, &record, scratch.path(), &partial)?;
-    let bytes =
+    let bundle =
         std::fs::read(&partial).map_err(|error| format!("{}: {error}", partial.display()))?;
-    record.bundle_sha256 = sha256(&bytes);
-    crate::durable_file::replace(&bundle, &bytes)
-        .map_err(|error| format!("{}: {error}", bundle.display()))?;
+    record.bundle_sha256 = sha256(&bundle);
+    Ok(Some(Prepared { record, bundle }))
+}
+
+/// Held by the `keep` that works in the scratch directory `dir`: whoever gets it may clear that.
+pub(crate) fn scratch_lock(dir: &Path) -> Result<std::fs::File, String> {
+    std::fs::File::create(dir.join(".lock"))
+        .and_then(|file| file.try_lock_exclusive().map(|()| file))
+        .map_err(|error| format!("{}: {error}", dir.display()))
+}
+
+/// Put a prepared commit into the store. It is on disk before this returns.
+pub(crate) fn publish(
+    store: &Store,
+    prepared: Prepared,
+    now: DateTime<Utc>,
+) -> Result<Record, String> {
+    let Prepared { mut record, bundle } = prepared;
+    record.kept_at = now;
+    let path = store.bundle(&record);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    crate::durable_file::replace(&path, &bundle)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
     store.save(&record)?;
-    Ok(Some(record))
+    Ok(record)
 }
 
 /// A kept record, and whether it was announced.
 pub(crate) type Kept = (Record, Result<(), String>);
 
-/// [`keep`], then announce it, and say whether that worked. Under the lock from
-/// before the record exists: a pass that ended it in between would otherwise
-/// see it written again, without its bundle, and announced. The commit is kept
-/// even when the lock is busy; the lock is then tried `tries` more times.
+/// Bundle the commit, then store and announce it, and say whether the
+/// announcement worked. The bundle is made before the lock is taken, because
+/// other repairs need the store meanwhile. The lock is held from before the
+/// record exists: a pass that ended it in between would otherwise see it
+/// written again, without its bundle, and announced. The commit is kept even
+/// when the lock is busy; the lock is then tried `tries` more times. The end
+/// of the announced claim counts from the moment of the announcement.
 pub(crate) fn keep_and_announce(
     store: &Store,
     git: &dyn Git,
     write: Write<'_>,
     worktree: &Path,
     request: &KeepRequest<'_>,
-    now: DateTime<Utc>,
+    clock: &dyn Fn() -> DateTime<Utc>,
     tries: u32,
 ) -> Result<Option<Kept>, String> {
-    let mut lock = store.lock();
-    let Some(mut record) = keep(store, git, worktree, request, now)? else {
+    let Some(prepared) = prepare_keep(store, git, worktree, request, clock())? else {
         return Ok(None);
     };
+    let mut lock = store.lock();
+    let mut record = publish(store, prepared, clock())?;
     for _ in 0..tries {
         if lock.is_ok() {
             break;
@@ -427,7 +459,7 @@ pub(crate) fn keep_and_announce(
                 finish_current(store, write, &old, "replaced by a newer kept repair")?;
             }
         }
-        announce(store, write, &mut record, now)
+        announce(store, write, &mut record, clock())
     });
     Ok(Some((record, announced)))
 }

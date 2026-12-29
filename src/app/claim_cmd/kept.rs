@@ -14,7 +14,7 @@ use super::{WRITE_TIMEOUT, fleet_gh, git_here, git_ok, repo_or_origin, run_tool}
 use crate::claim_fence::{FenceIo, Read, Write as Post};
 use crate::kept_repair::{
     Blocker, Git, KEEP_SCRATCH, KeepRequest, OWNER, Outcome, Record, SCRATCH, Store, finish,
-    finish_current, keep_and_announce, over, read_pull, retry, sha256,
+    finish_current, keep_and_announce, over, read_pull, retry, scratch_lock, sha256,
 };
 use crate::process::run_output_with_input_until;
 
@@ -85,46 +85,40 @@ impl Git for RealGit<'_> {
             &["update-ref", "--no-deref", "HEAD", &record.commit],
             "git update-ref",
         )?;
-        // Without an answer only a repair that merged nothing the clone lacks can be kept.
+        // Without an answer, the default branch as this clone last saw it: GitHub keeps that
+        // history. The head the repair was made on is no such thing, because its author can
+        // replace it, so it always goes into the bundle.
+        let known = match &main {
+            Ok(_) => Some(git_ok(
+                git_here(&live).args(["rev-parse", "refs/kept/main"]),
+            )?),
+            Err(_) => seen_default(worktree, &record.repo, &remote),
+        };
         let mut range = vec!["HEAD".to_owned()];
-        if main.is_ok() {
-            range.push(format!(
-                "^{}",
-                git_ok(git_here(&live).args(["rev-parse", "refs/kept/main"]))?
-            ));
-        }
+        range.extend(known.map(|commit| format!("^{commit}")));
+        let range: Vec<&str> = range.iter().map(String::as_str).collect();
         let path = bundle.to_string_lossy();
-        let write = |range: &[String]| {
-            let range: Vec<&str> = range.iter().map(String::as_str).collect();
+        let write = || {
             git(
                 &[&["bundle", "create", "--quiet", &path], &range[..]].concat(),
                 "git bundle create",
             )?;
             git(
-                &[&["rev-list", "--objects"], &range[..]].concat(),
+                &[&["rev-list", "--objects", "--no-object-names"], &range[..]].concat(),
                 "git rev-list",
             )
         };
-        let needed = if let Err(why) = &main {
-            // GitHub gives no answer, so nothing more can be fetched. Start at the head, unless
-            // the pull request is known to have another one by now.
-            let refs = format!("refs/pull/{}/head:refs/kept/pull", record.pr);
-            if fetch(&refs, "git fetch the pull request").is_err()
-                || is_ancestor(&live, &record.base_head, "refs/kept/pull")?
-            {
-                range.push(format!("^{}", record.base_head));
+        // With the pull request's own commits, and the files of them that the clone lacks:
+        // its author may replace them, and GitHub may drop them then.
+        let needed = write().or_else(|error| {
+            if let Err(why) = &main {
+                return Err(format!(
+                    "{error} (the default branch could not be read: {why})"
+                ));
             }
-            write(&range)
-                .map_err(|error| format!("{error} (the default branch could not be read: {why})"))?
-        } else {
-            // With the pull request's own commits, and the files of them that the clone lacks:
-            // its author may replace them, and GitHub may drop them then.
-            write(&range).or_else(|_| {
-                let commits: Vec<&str> = range.iter().map(String::as_str).collect();
-                fetch_files(&whole, &commits, &remote)?;
-                write(&range)
-            })?
-        };
+            fetch_files(&whole, &range, &remote)?;
+            write()
+        })?;
         let held = objects_in(&whole, bundle)?;
         first_missing(&needed, &held).map_or(Ok(()), |object| {
             Err(format!("the bundle does not hold {object}"))
@@ -237,6 +231,19 @@ impl Git for RealGit<'_> {
         )?;
         Ok(listed.split('\t').next().unwrap_or_default().to_owned())
     }
+}
+
+/// The default branch of `repo` as the clone at `worktree` last saw it, when `origin` is that repository.
+fn seen_default(worktree: &Path, repo: &str, remote: &str) -> Option<String> {
+    let origin = git_ok(git_here(worktree).args(["remote", "get-url", "origin"])).ok()?;
+    let slug = crate::app::ship_cmd::git_repo_slug(worktree);
+    if origin != remote && !slug.is_some_and(|slug| slug.eq_ignore_ascii_case(repo)) {
+        return None;
+    }
+    ["HEAD", "main", "master"].iter().find_map(|name| {
+        let commit = format!("refs/remotes/origin/{name}^{{commit}}");
+        git_ok(git_here(worktree).args(["rev-parse", "--verify", "--quiet", &commit])).ok()
+    })
 }
 
 /// An empty repository at `dir` that reads the objects of others, with no config of theirs.
@@ -454,9 +461,17 @@ pub(super) fn keep_command<W: Write>(
         blocker: Blocker::parse(&args.blocker).ok_or_else(|| usage("unknown --blocker"))?,
         gate: args.gate.trim(),
     };
-    let now = Utc::now();
-    let kept = keep_and_announce(&store, &git, &write_comment, cwd, &request, now, LOCK_TRIES)
-        .map_err(|error| failed(format!("claim keep refused: {error}")))?;
+    let clock = &Utc::now;
+    let kept = keep_and_announce(
+        &store,
+        &git,
+        &write_comment,
+        cwd,
+        &request,
+        clock,
+        LOCK_TRIES,
+    )
+    .map_err(|error| failed(format!("claim keep refused: {error}")))?;
     let Some((record, announced)) = kept else {
         writeln!(
             stdout,
@@ -629,6 +644,7 @@ pub(super) fn retry_command<W: Write>(
         let old = || {
             let changed = entry.metadata().and_then(|data| data.modified()).ok();
             changed.and_then(|at| at.elapsed().ok()) > Some(KEEP_SCRATCH_AGE)
+                && scratch_lock(&entry.path()).is_ok()
         };
         if name.starts_with(SCRATCH) || (name.starts_with(KEEP_SCRATCH) && old()) {
             let _ = std::fs::remove_dir_all(entry.path());
