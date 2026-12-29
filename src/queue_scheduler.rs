@@ -238,20 +238,41 @@ impl AlreadyMergedObserver {
         request_store: &QueueRequestStore,
     ) -> Vec<(String, Instant)> {
         let answer = |job: &Job| {
-            let envelope = request_store.load(&job.id).ok().flatten()?;
-            let QueuedExecutionRequest::Ship(request) = envelope.request else {
-                return None;
-            };
-            let key = (canonical_repository(&request.repo), request.pr);
-            let cached = self.observations.get(&key)?;
-            let may_start = match &cached.result {
-                MergedPrObservation::Unknown => false,
-                MergedPrObservation::NotMerged => true,
-                MergedPrObservation::Merged(head) => *head != request.sha,
-            };
-            may_start.then(|| (job.id.clone(), cached.observed_at))
+            let (at, merged) = self.answer(job, request_store)?;
+            (merged.as_ref() != Some(&job.sha)).then(|| (job.id.clone(), at))
         };
         jobs.iter().filter_map(answer).collect()
+    }
+
+    /// Whether the look that began at `start` had an answer about every waiting job. A question
+    /// that failed, or was left out for lack of time or after another failure, has none.
+    pub(crate) fn knows_all(
+        &self,
+        jobs: &[Job],
+        store: &QueueRequestStore,
+        start: Instant,
+    ) -> bool {
+        let mut waiting = jobs.iter().filter(|job| job.status == JobStatus::Pending);
+        waiting.all(|job| {
+            self.answer(job, store).is_some_and(|(at, _)| {
+                start.saturating_duration_since(at) < ALREADY_MERGED_REOBSERVE_INTERVAL
+            })
+        })
+    }
+
+    /// When GitHub last answered about the pull request of a job, and the head it merged with.
+    fn answer(&self, job: &Job, store: &QueueRequestStore) -> Option<(Instant, Option<String>)> {
+        let envelope = store.load(&job.id).ok().flatten()?;
+        let QueuedExecutionRequest::Ship(request) = envelope.request else {
+            return None;
+        };
+        let key = (canonical_repository(&request.repo), request.pr);
+        let cached = self.observations.get(&key)?;
+        match &cached.result {
+            MergedPrObservation::Unknown => None,
+            MergedPrObservation::NotMerged => Some((cached.observed_at, None)),
+            MergedPrObservation::Merged(head) => Some((cached.observed_at, Some(head.clone()))),
+        }
     }
 
     pub(crate) fn observe_pending_with(
@@ -2763,6 +2784,7 @@ mod tests {
                 .contains_key(&("owner/one".to_owned(), 2))
         );
         assert!(observer.answers(&jobs, &store).is_empty());
+        assert!(!observer.knows_all(&jobs, &store, Instant::now()));
     }
 
     #[test]
@@ -2792,6 +2814,8 @@ mod tests {
         let no_time = Instant::now();
         let fetch = |_: &str, _, _| panic!("there is no time to ask");
         observer.observe_pending_with_deadline(&jobs, &store, no_time, fetch);
+        assert!(!observer.knows_all(&jobs, &store, no_time));
+        assert!(observer.knows_all(&jobs, &store, old.expect("earlier")));
         let answers = observer.answers(&jobs, &store);
         assert_eq!(answers.len(), 2);
         for ((id, at), expected) in answers.iter().zip(&ids[1..]) {

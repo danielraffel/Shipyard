@@ -45,8 +45,8 @@ impl CheckoutSchedule {
     }
 
     /// Record that the checkout was read, whatever came of it. This decides only when it is read
-    /// again; whether a job may start is up to [`StartFence`]. `again_soon`: there was no time
-    /// left to ask the provider.
+    /// again; whether a job may start is up to [`StartFence`]. `again_soon`: there is no
+    /// answer from GitHub about a waiting job.
     pub(crate) fn looked(&mut self, cwd: &Path, jobs: Jobs, now: Instant, again_soon: bool) {
         let wait = if again_soon || jobs.iter().any(|(_, running, _)| *running) {
             RUNNING_WAIT
@@ -65,11 +65,10 @@ impl CheckoutSchedule {
         self.0.insert(cwd.to_path_buf(), look);
     }
 
-    /// A job that could start has had no answer since `since`. Look on the next tick, or 30 seconds
-    /// after the last look if that brought none: it may have failed or left the question out.
-    pub(crate) fn want(&mut self, cwd: &Path, since: Instant, now: Instant) {
+    /// A job that could start has had no answer since `since`. Look on the next tick, once.
+    pub(crate) fn want(&mut self, cwd: &Path, since: Instant) {
         if let Some(look) = self.0.get_mut(cwd) {
-            look.wanted |= look.at <= since || now.duration_since(look.at) >= RUNNING_WAIT;
+            look.wanted |= look.at <= since;
         }
     }
 
@@ -207,17 +206,12 @@ mod tests {
         schedule.looked(cwd, waiting.clone(), now, false);
         let since = now + Duration::from_secs(1);
         assert!(!schedule.due(cwd, &waiting, since));
-        schedule.want(cwd, since, since);
+        schedule.want(cwd, since);
         assert!(schedule.due(cwd, &waiting, since));
         let look = since + Duration::from_secs(1);
         schedule.looked(cwd, waiting.clone(), look, false);
-        // It is still held since then, and this look would count for two minutes.
-        schedule.want(cwd, since, look);
+        schedule.want(cwd, since);
         assert!(!schedule.due(cwd, &waiting, look));
-        let later = look + RUNNING_WAIT;
-        assert!(!schedule.due(cwd, &waiting, later));
-        schedule.want(cwd, since, later);
-        assert!(schedule.due(cwd, &waiting, later));
     }
 
     #[test]
