@@ -92,8 +92,8 @@ struct World {
 impl World {
     fn new() -> Self {
         let temp = tempfile::tempdir().expect("temp");
-        let bare = ["init", "-q", "--bare", "-b", "main", "remote.git"];
-        git(temp.path(), &bare);
+        let init = ["init", "-q", "--bare", "-b", "main", "remote.git"];
+        git(temp.path(), &init);
         let remote = temp.path().join("remote.git");
         git(&remote, &["config", "uploadpack.allowFilter", "true"]);
         let lane = temp.path().join("lane");
