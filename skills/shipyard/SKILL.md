@@ -347,6 +347,7 @@ sources are shown as unavailable, without failing the report. Older snapshots
 without full fleet rows are marked incomplete.
 
 Before guessing what to work on, read the steward's own answer:
+An `enqueue_refused:` next action quotes GitHub's refusal and names the repair; when a required status check is expected, make the newest run report that check and correct the workflow. Two consecutive refusals of an approved, green head raise one lead alert per message through the existing flow monitor relay, up to eight delivered messages per head, even if GitHub names a passing condition. The steward retries on each pass without changing who admits the pull request.
 `shipyard next [--repo R] [--json]` lists the five pull requests closest to
 mergeable (stack bases first, then approved green, approved pending, green
 needing review; a stack base must itself be approved to rank first), each
@@ -471,12 +472,15 @@ reason="<text>" placer=<id>`, through the steward's GitHub client. Use it to
 stop a queued PR: converting to draft does not dequeue. It succeeds only after
 a new non-merge queue removal with the PR still open; exit 1 with `NOT
 stopped` means it may still merge, or did. `--until head-changed` fits a plain
-stop. A `manual` queue removal while `shipyard:hold` was on is not counted as an
+stop; `--until released:<owner/repo>@<tag>` waits for a published release (a
+tag or a draft does not count). A row with `check_reason:<cond>` has a met
+condition and a reason that names another PR: decide it by hand. A `manual` queue removal while `shipyard:hold` was on is not counted as an
 ejection. Hold label events are read in a window of their own, the PR's last
 100 label events; a removal with no hold label in that window still counts.
 Conditions:
 `merged:OWNER/REPO#M` (lift once #M merges into its default branch),
-`closed:OWNER/REPO#I` (lift once issue #I closes, for work with no PR yet),
+`closed:OWNER/REPO#I` (lift once the fleet App closes issue #I, for work with
+no PR yet; a person's close does not count),
 `head-changed[:SHA]` (lift once the head moves; no SHA means the live head,
 and a SHA that is not the live head is refused) and
 `superseded-by:OWNER/REPO#M` (report-only: `would_close`, nothing is
@@ -484,6 +488,10 @@ closed). Each steward pass lists the held pull requests once, rereads one
 only when its `updatedAt` moved or 30 minutes passed, and records
 `structured_hold` on the row (`kind` manual or structured, the condition,
 `outcome` such as `would_lift:<cond>`); the m3 summary line adds `holds=`.
+`shipyard hold` and its comment say whether anything lifts the hold in that
+repository: read that line, since under `shadow` you remove the label by hand.
+It refuses a reason that names another PR than `--until`, because only `--until`
+is checked; `--only-this-condition` confirms the condition.
 `[auto_merge] structured_holds` is `shadow` by default and `enforce` lifts
 (audit comment, then label removal, under the mutation guard, at most 5 per
 pass, terminal after 3 failed attempts). Only a trusted comment outside a
@@ -612,6 +620,18 @@ time. The queue's locked mutation helpers save the file only when the serialized
 job list changes. An empty pending cancellation request skips the queue read.
 A nonempty request can still save the file if it trims terminal jobs, even when
 no pending job matches.
+
+The supervisor reads the git state of a waiting job's checkout one minute after
+the last look, then after twice that wait, up to ten minutes. When it has no answer
+from GitHub about each waiting job, and for a running job, it looks after 30 seconds.
+A job that is added, changed or about to start gets a new look at once, so a merged
+pull request can stay in the list for ten minutes, and its job still does not start.
+
+A ship job starts only when GitHub answered for that job within the last 45
+seconds. Without an answer it is asked again every 30 seconds, and after two
+minutes the job starts all the same, so an outage of GitHub delays a start and
+does not stop it. A merge that was found while another process held the queue is
+kept, and its job does not start. Run jobs do not wait for an answer.
 
 ## Local commands that cannot start are deferred
 
@@ -1243,15 +1263,20 @@ and any pre-push hook that runs `shipyard claim check-push "$1" "$2"`
 (Shipyard's own does) refuse a push when an open pull request for the branch
 has another owner's live `repair-claim: <owner> [(<note>)] until <time>`.
 To claim a pull request for this session, run `shipyard claim post --pr <n>
---owner <id> --until 2h` (posts `repair-claim: <id> until <T>` and records that
-comment in this worktree's own git config); the fence then counts that one
-claim as yours in this worktree, and `shipyard claim release --pr <n>` ends it.
+--owner <id> --until 2h` (posts the claim plus a private worktree proof and
+records that comment in this worktree's own git config); the matching
+worktree proof counts for a proof-bearing claim even if the record is missing
+or stale, and `shipyard claim release
+--pr <n>` ends it.
 `ghapp` refuses a comment whose `repair-claim:` line has no owner or time.
 A record for another comment, pull request or worktree, or for an expired,
 released or taken claim, counts for nothing. The fleet runner's
 `SHIPYARD_CLAIM_OWNER` still names its own claims. On a refusal, take the claim:
 `shipyard claim take --from <owner> --reason "..."`, with the owner exactly as
-written; it posts `repair-claim-taken: <you> from <owner> reason=...`.
+written; it posts `repair-claim-taken: <you> from <owner> reason=...` with a
+proof and stores the new proof and record in the taker's worktree. A failed
+post or take preserves earlier claim files, and one refused before posting stores
+no secret. The last confirmed claim's secret is never dropped for newer ones.
 When a committed repair waits for a host or receipt, set `SHIPYARD_CLAIM_OWNER`
 to the repair claim owner and run `shipyard claim pending --pr <n> --head <sha>
 --reason needs-host --gate <gate> --until 3h`. Use `needs-receipt` for a missing
@@ -1990,6 +2015,10 @@ The resulting marker remains valid only while the installed hash, exact
 mutation-probe path, absent lease, daemon PID, and live process start identity
 still match at both workflow checkpoints. Never treat the deferral as a test
 failure, rerun the production work, or accept a missing/null receipt field.
+
+The check for a relay from an older version names the process that holds
+`relay.lock` from `lsof -FpR`. A child that the relay just started has the file open
+too, so a process whose parent is also listed is not the holder.
 
 On macOS, advisory-lock contention can briefly appear before `lsof` reports its
 holder, and a corrected daemon can briefly be the sole reported holder while it

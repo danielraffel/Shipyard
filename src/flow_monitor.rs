@@ -51,12 +51,46 @@ pub struct Ledger {
     /// What the previous passes saw of each repository, for those alarms.
     #[serde(default)]
     pub landing: BTreeMap<String, landing::RepoState>,
+    /// Consecutive definitive enqueue refusals, keyed by repository and pull request.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub enqueue_refusals: BTreeMap<String, EnqueueRefusal>,
     /// Alert rows saved before being copied to the append-only log.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pending_log: BTreeMap<String, Value>,
     /// The same for the digest log.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pending_digests: BTreeMap<String, Value>,
+}
+
+/// One head alerts for this many different refusal texts and then stays silent,
+/// so no text is ever sent twice and the ledger stays small.
+const MAX_DELIVERED_TEXTS: usize = 8;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EnqueueRefusal {
+    /// When a report last listed the pull request.
+    pub listed_at: DateTime<Utc>,
+    pub head: String,
+    pub message: String,
+    pub passes: u8,
+    /// Messages already delivered for this head, at most [`MAX_DELIVERED_TEXTS`].
+    #[serde(default)]
+    pub delivered_texts: Vec<String>,
+}
+
+fn readable_report(report: &Value) -> bool {
+    report.get("prs").and_then(Value::as_array).is_some()
+        && report.get("rate_limit_deferred").is_none_or(Value::is_null)
+        && report
+            .get("errors")
+            .and_then(Value::as_array)
+            .is_none_or(Vec::is_empty)
+}
+
+fn refusal_message_from_reason(reason: &str) -> Option<&str> {
+    reason
+        .strip_prefix("GitHub refused to enqueue: \"")
+        .and_then(|message| message.strip_suffix('"'))
 }
 
 impl Ledger {
@@ -73,6 +107,20 @@ impl Ledger {
                 condition.alerted_at = Some(now);
             } else {
                 condition.undelivered_passes = condition.undelivered_passes.saturating_add(1);
+            }
+        }
+        if delivered
+            && let Some(pr_key) = key.strip_prefix("enqueue_refused:")
+            && let Some(message) = self
+                .conditions
+                .get(key)
+                .and_then(|condition| refusal_message_from_reason(&condition.reason))
+        {
+            let Some(streak) = self.enqueue_refusals.get_mut(pr_key) else {
+                return;
+            };
+            if !streak.delivered_texts.iter().any(|text| text == message) {
+                streak.delivered_texts.push(message.to_owned());
             }
         }
     }
@@ -234,9 +282,9 @@ fn landing_pass(
             ledger
                 .landing
                 .retain(|key, _| !key.starts_with(&format!("{repo}:")));
-            ledger
-                .conditions
-                .retain(|_, condition| condition.repo != *repo);
+            ledger.conditions.retain(|_, condition| {
+                condition.repo != *repo || condition.state == "enqueue_refused"
+            });
             continue;
         }
         let Some(facts) = facts_of(reports, repo) else {
@@ -280,7 +328,8 @@ fn forget_unserved_bases(
     let recent = |seen: DateTime<Utc>| now - seen < Duration::hours(24);
     let landing = &ledger.landing;
     ledger.conditions.retain(|_, condition| {
-        !readable(&condition.repo)
+        condition.state == "enqueue_refused"
+            || !readable(&condition.repo)
             || recent(
                 landing
                     .get(&format!("{}:{}", condition.repo, condition.base))
@@ -333,6 +382,168 @@ fn classify(repo: &str, pr: &Value) -> Option<(String, String, String, String)> 
     None
 }
 
+/// Use only definitive mutation results from this pass. Readability follows
+/// the same predicate as the rest of the monitor: failed or deferred reports
+/// neither count nor clear. Text history belongs to the head, while the
+/// consecutive count starts again after another state.
+#[allow(clippy::too_many_lines)]
+fn enqueue_refusal_pass(
+    repos: &[String],
+    reports: &Value,
+    ledger: &mut Ledger,
+    now: DateTime<Utc>,
+    owner_of: landing::OwnerOf<'_>,
+) -> std::collections::BTreeSet<String> {
+    let mut fresh = std::collections::BTreeSet::new();
+    for repo in repos {
+        let Some(report) = report_of(reports, repo) else {
+            continue;
+        };
+        if !readable_report(report) {
+            continue;
+        }
+        for pr in report
+            .get("prs")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let Some(number) = pr.get("number").and_then(Value::as_u64) else {
+                continue;
+            };
+            let key = format!("{repo}#{number}");
+            if let Some(streak) = ledger.enqueue_refusals.get_mut(&key) {
+                streak.listed_at = now;
+            }
+            let head = pr.get("head_sha").and_then(Value::as_str);
+            if pr.get("blocked_on").and_then(Value::as_str) == Some("deferred_pass_budget") {
+                continue;
+            }
+            let raw_message = pr
+                .get("blocked_on")
+                .and_then(Value::as_str)
+                .and_then(|token| token.strip_prefix("enqueue_refused:"))
+                .filter(|message| !message.is_empty());
+            let mutation = pr
+                .get("mutation")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            // `refusal_token` builds both values and replaces every comma in GitHub's
+            // message, so splitting at commas never cuts a message.
+            let Some(raw_message) = raw_message.filter(|message| {
+                mutation
+                    .split(',')
+                    .any(|part| part == format!("enqueue_refused:{message}"))
+            }) else {
+                if let Some(streak) = ledger.enqueue_refusals.get_mut(&key) {
+                    if head == Some(streak.head.as_str()) {
+                        streak.passes = 0;
+                        streak.message.clear();
+                    } else {
+                        ledger.enqueue_refusals.remove(&key);
+                    }
+                }
+                ledger.conditions.remove(&format!("enqueue_refused:{key}"));
+                continue;
+            };
+            let Some(head) = head else {
+                ledger.enqueue_refusals.remove(&key);
+                ledger.conditions.remove(&format!("enqueue_refused:{key}"));
+                continue;
+            };
+            let message = crate::relay::safe_relay_text(raw_message);
+            let streak = ledger
+                .enqueue_refusals
+                .entry(key.clone())
+                .or_insert_with(|| EnqueueRefusal {
+                    listed_at: now,
+                    head: head.to_owned(),
+                    message: String::new(),
+                    passes: 0,
+                    delivered_texts: Vec::new(),
+                });
+            if streak.head != head {
+                *streak = EnqueueRefusal {
+                    listed_at: now,
+                    head: head.to_owned(),
+                    message: String::new(),
+                    passes: 0,
+                    delivered_texts: Vec::new(),
+                };
+                ledger.conditions.remove(&format!("enqueue_refused:{key}"));
+            }
+            streak.message.clone_from(&message);
+            streak.passes = streak.passes.saturating_add(1);
+            if streak.passes >= 2
+                && streak.delivered_texts.len() < MAX_DELIVERED_TEXTS
+                && !streak.delivered_texts.iter().any(|text| text == &message)
+            {
+                let alert_key = format!("enqueue_refused:{key}");
+                fresh.insert(alert_key.clone());
+                let reason = format!("GitHub refused to enqueue: \"{message}\"");
+                let next_action = pr
+                    .pointer("/next_action/action")
+                    .and_then(Value::as_str)
+                    .map_or_else(
+                        || {
+                            "Read GitHub's message and correct the cause; the steward retries on every pass."
+                                .to_owned()
+                        },
+                        crate::relay::safe_relay_text,
+                    );
+                match ledger.conditions.get_mut(&alert_key) {
+                    Some(condition) if condition.reason == reason => condition.last_seen = now,
+                    Some(condition) => {
+                        condition.reason = reason;
+                        condition.next_action = next_action;
+                        condition.last_seen = now;
+                        condition.alerted_at = None;
+                        condition.raised_logged = false;
+                        condition.delivery_logged = false;
+                    }
+                    None => {
+                        ledger.conditions.insert(
+                            alert_key.clone(),
+                            landing::Condition {
+                                key: alert_key,
+                                repo: repo.clone(),
+                                // Empty: the landing alarms close every condition of a base
+                                // that they do not raise themselves.
+                                base: String::new(),
+                                pr: Some(number),
+                                head: Some(head.to_owned()),
+                                state: "enqueue_refused".to_owned(),
+                                reason,
+                                evidence: format!("{repo} PR #{number} head {head}"),
+                                next_action,
+                                owner: owner_of(repo, Some(number)),
+                                first_seen: now,
+                                last_seen: now,
+                                open: true,
+                                alerted_at: None,
+                                undelivered_passes: 0,
+                                raised_logged: false,
+                                delivery_logged: false,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        // One report lists the pull requests of one base. One that it does not list may be open
+        // on another base, or on its way there, so it is forgotten only after a day.
+        ledger.enqueue_refusals.retain(|key, refusal| {
+            !key.starts_with(&format!("{repo}#")) || now - refusal.listed_at < Duration::hours(24)
+        });
+        let refusals = &ledger.enqueue_refusals;
+        ledger.conditions.retain(|key, _| {
+            key.strip_prefix("enqueue_refused:")
+                .is_none_or(|key| refusals.contains_key(key))
+        });
+    }
+    fresh
+}
+
 #[allow(clippy::too_many_lines)]
 pub fn run_pass(
     config: &toml::Table,
@@ -343,6 +554,7 @@ pub fn run_pass(
     owner_of: landing::OwnerOf<'_>,
 ) -> PassResult {
     let observed_bases = landing_pass(config, repos, reports, &mut ledger, owner_of, now);
+    let fresh_refusals = enqueue_refusal_pass(repos, reports, &mut ledger, now, owner_of);
     let prior_items = ledger.items.clone();
     let observed_repos: std::collections::BTreeSet<&str> = reports
         .as_array()
@@ -356,14 +568,7 @@ pub fn run_pass(
                 .into_iter()
                 .flatten()
                 .find(|report| report.get("repo").and_then(Value::as_str) == Some(*repo))
-                .is_some_and(|report| {
-                    report.get("prs").and_then(Value::as_array).is_some()
-                        && report.get("rate_limit_deferred").is_none_or(Value::is_null)
-                        && report
-                            .get("errors")
-                            .and_then(Value::as_array)
-                            .is_none_or(Vec::is_empty)
-                })
+                .is_some_and(readable_report)
         })
         .collect();
     // A scheduled tick may invoke the steward once per repository while all
@@ -379,7 +584,11 @@ pub fn run_pass(
         .values()
         .filter(|condition| condition.open && condition.alerted_at.is_none())
         .filter(|condition| {
-            observed_bases.contains(&(condition.repo.clone(), condition.base.clone()))
+            if condition.state == "enqueue_refused" {
+                fresh_refusals.contains(&condition.key)
+            } else {
+                observed_bases.contains(&(condition.repo.clone(), condition.base.clone()))
+            }
         })
         .map(|condition| Alert {
             key: condition.key.clone(),
@@ -565,6 +774,182 @@ mod tests {
     }
     fn report(pr: &Value) -> Value {
         serde_json::json!([{"repo":"o/r","prs":[pr],"api_calls":{"rest":2,"graphql":3}}])
+    }
+    #[test]
+    fn two_consecutive_refusals_alert_once_and_interruption_resets_the_count() {
+        let now: DateTime<Utc> = "2026-12-20T00:00:00Z".parse().unwrap();
+        let refused = serde_json::json!({"number":7,"head_sha":"abc",
+            "blocked_on":"enqueue_refused:Base branch was modified",
+            "mutation":"enqueue_refused:Base branch was modified",
+            "next_action":{"action":"Read the refusal"}});
+        let run = |pr: &Value, ledger| {
+            run_pass(
+                &toml::Table::new(),
+                &["o/r".into()],
+                &report(pr),
+                ledger,
+                now,
+            )
+        };
+        let first = run(&refused, Ledger::default());
+        assert!(first.alerts.is_empty());
+        let restored: Ledger =
+            serde_json::from_str(&serde_json::to_string(&first.ledger).unwrap()).unwrap();
+        let second = run(&refused, restored);
+        assert_eq!(second.alerts.len(), 1);
+        assert!(second.alerts[0].reason.contains("Base branch was modified"));
+        assert!(second.alerts[0].evidence.contains("o/r PR #7 head abc"));
+        let mut delivered = second.ledger;
+        delivered.attempted(&second.alerts[0].key, true, now);
+        assert!(run(&refused, delivered.clone()).alerts.is_empty());
+        let other =
+            serde_json::json!({"number":7,"head_sha":"abc","blocked_on":"required_pending"});
+        let reset = run(&other, delivered.clone());
+        assert!(run(&refused, reset.ledger).alerts.is_empty());
+        let changed_head = serde_json::json!({"number":7,"head_sha":"def",
+            "blocked_on":"enqueue_refused:Base branch was modified",
+            "mutation":"enqueue_refused:Base branch was modified"});
+        let new_head_first = run(&changed_head, delivered);
+        assert!(new_head_first.alerts.is_empty());
+        assert_eq!(run(&changed_head, new_head_first.ledger).alerts.len(), 1);
+        let changed_message = serde_json::json!({"number":7,"head_sha":"abc",
+            "blocked_on":"enqueue_refused:Required status check \"X\" is expected",
+            "mutation":"enqueue_refused:Required status check \"X\" is expected"});
+        let new_text_first = run(&changed_message, first.ledger);
+        assert_eq!(new_text_first.alerts.len(), 1);
+        assert!(new_text_first.alerts[0].reason.contains("check \"X\""));
+    }
+
+    fn refusal(head: &str, message: &str) -> Value {
+        serde_json::json!({"number":7,"head_sha":head,
+            "blocked_on":format!("enqueue_refused:{message}"),
+            "mutation":format!("enqueue_refused:{message}")})
+    }
+
+    #[test]
+    fn wording_changes_count_for_the_same_head_and_quote_the_newest_text() {
+        let now = Utc::now();
+        let repos = &["o/r".to_owned()];
+        let first = run_pass(
+            &toml::Table::new(),
+            repos,
+            &report(&refusal("a", "First wording")),
+            Ledger::default(),
+            now,
+        );
+        let second = run_pass(
+            &toml::Table::new(),
+            repos,
+            &report(&refusal("a", "Newest wording")),
+            first.ledger,
+            now,
+        );
+        assert_eq!(second.alerts.len(), 1);
+        assert!(second.alerts[0].reason.contains("Newest wording"));
+        assert!(!second.alerts[0].reason.contains("First wording"));
+        // Negative control: a new head cannot inherit the first head's count.
+        let changed = run_pass(
+            &toml::Table::new(),
+            repos,
+            &report(&refusal("b", "Newest wording")),
+            second.ledger,
+            now,
+        );
+        assert!(changed.alerts.is_empty());
+    }
+
+    #[test]
+    fn delivered_texts_survive_state_changes_and_are_bounded_per_head() {
+        let now = Utc::now();
+        let repos = &["o/r".to_owned()];
+        let run =
+            |row: &Value, ledger| run_pass(&toml::Table::new(), repos, &report(row), ledger, now);
+        let mut ledger = Ledger::default();
+        for message in ["A", "B"] {
+            ledger = run(&refusal("a", message), ledger).ledger;
+            let result = run(&refusal("a", message), ledger);
+            assert_eq!(result.alerts.len(), 1, "{message}");
+            ledger = result.ledger;
+            ledger.attempted(&result.alerts[0].key, true, now);
+        }
+        let other = serde_json::json!({"number":7,"head_sha":"a","blocked_on":"admitted"});
+        ledger = run(&other, ledger).ledger;
+        // Negative control: a single refusal after success cannot alert.
+        let first_again = run(&refusal("a", "A"), ledger);
+        assert!(first_again.alerts.is_empty());
+        let second_again = run(&refusal("a", "A"), first_again.ledger);
+        assert!(second_again.alerts.is_empty(), "A was already delivered");
+        ledger = second_again.ledger;
+        for index in 0..9 {
+            let message = format!("text {index}");
+            ledger = run(&refusal("a", &message), ledger).ledger;
+            let result = run(&refusal("a", &message), ledger);
+            // A and B were the first two of the eight.
+            assert_eq!(result.alerts.len(), usize::from(index < 6), "{message}");
+            ledger = result.ledger;
+            if let Some(alert) = result.alerts.first() {
+                ledger.attempted(&alert.key, true, now);
+            }
+        }
+        assert_eq!(ledger.enqueue_refusals["o/r#7"].delivered_texts.len(), 8);
+        ledger = run(&refusal("a", "A"), ledger).ledger;
+        let repeated = run(&refusal("a", "A"), ledger);
+        assert!(repeated.alerts.is_empty(), "A is never sent twice");
+        ledger = repeated.ledger;
+        let fresh = run(&refusal("b", "B"), ledger);
+        assert!(fresh.alerts.is_empty());
+        assert!(
+            fresh.ledger.enqueue_refusals["o/r#7"]
+                .delivered_texts
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn unreadable_reports_neither_count_nor_clear_refusals() {
+        let now = Utc::now();
+        let repos = &["o/r".to_owned()];
+        let row = refusal("a", "Message");
+        let first = run_pass(
+            &toml::Table::new(),
+            repos,
+            &report(&row),
+            Ledger::default(),
+            now,
+        );
+        let admitted = serde_json::json!({"number":7,"head_sha":"a","blocked_on":"admitted"});
+        let mut ledger = first.ledger.clone();
+        for unreadable in [
+            // A row in another state would end the count if the report were read.
+            serde_json::json!([{"repo":"o/r","prs":[admitted],"errors":["failed"]}]),
+            serde_json::json!([{"repo":"o/r","prs":[admitted],"rate_limit_deferred":{"until":1}}]),
+            serde_json::json!([{"repo":"o/r"}]),
+        ] {
+            let result = run_pass(&toml::Table::new(), repos, &unreadable, ledger, now);
+            assert!(result.alerts.is_empty());
+            assert_eq!(result.ledger.enqueue_refusals["o/r#7"].passes, 1);
+            ledger = result.ledger;
+        }
+        let second = run_pass(&toml::Table::new(), repos, &report(&row), ledger, now);
+        assert_eq!(second.alerts.len(), 1);
+        // Negative controls: readable other state clears, and so does a day without the row.
+        let other = serde_json::json!({"number":7,"head_sha":"b","blocked_on":"admitted"});
+        let cleared = run_pass(
+            &toml::Table::new(),
+            repos,
+            &report(&other),
+            second.ledger,
+            now,
+        );
+        assert!(!cleared.ledger.enqueue_refusals.contains_key("o/r#7"));
+        let absent = run_pass(
+            &toml::Table::new(),
+            repos,
+            &serde_json::json!([{"repo":"o/r","prs":[]}]),
+            first.ledger,
+            now + Duration::hours(24),
+        );
+        assert!(!absent.ledger.enqueue_refusals.contains_key("o/r#7"));
     }
     #[test]
     fn request_totals_saturate_without_aborting_the_pass() {

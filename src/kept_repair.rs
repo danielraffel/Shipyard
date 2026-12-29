@@ -921,6 +921,7 @@ fn check_fence(io: &FenceIo<'_>, record: &Record, branch: &str) -> Result<(), St
         owner: Some(OWNER.to_owned()),
         enabled: true,
         records: Vec::new(),
+        proofs: Vec::new(),
     };
     let io = FenceIo {
         read: &read,

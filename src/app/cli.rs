@@ -898,7 +898,8 @@ pub(super) enum Command {
     /// reports this pull request superseded once that one merges (report
     /// only: closing waits on the superseded-close policy);
     /// `closed:<owner/repo>#<n>` lifts it once that issue is closed, for work
-    /// that has no pull request yet;
+    /// that has no pull request yet; `released:<owner/repo>@<tag>` lifts it
+    /// once the release for that tag is published (not a tag alone or a draft);
     /// `head-changed[:<sha>]` lifts it once the head is no longer <sha> (the
     /// live head when no SHA is given; a SHA that is not the live head is
     /// refused). A pull request closed without merging never counts.
@@ -915,7 +916,7 @@ pub(super) enum Command {
         target: String,
         /// What lifts the hold: `merged:<owner/repo>#<n>`,
         /// `superseded-by:<owner/repo>#<n>`, `closed:<owner/repo>#<n>` (an
-        /// issue) or `head-changed[:<sha>]`.
+        /// issue), `released:<owner/repo>@<tag>` or `head-changed[:<sha>]`.
         #[arg(long, value_name = "COND")]
         until: String,
         /// Why the hold is placed (no `"` or line breaks, at most 300
@@ -926,6 +927,10 @@ pub(super) enum Command {
         /// `<user>@<host>`.
         #[arg(long, value_name = "ID")]
         placer: Option<String>,
+        /// Confirm that `--until` alone ends the hold although the reason
+        /// names another pull request.
+        #[arg(long)]
+        only_this_condition: bool,
         /// Read the pull request and print what would be done; write nothing.
         #[arg(long)]
         dry_run: bool,
@@ -5573,6 +5578,7 @@ mod tests {
             until,
             reason,
             placer,
+            only_this_condition,
             dry_run,
         } = cli.command
         else {
@@ -5582,7 +5588,7 @@ mod tests {
             (target.as_str(), until.as_str(), reason.as_str()),
             ("o/r#7", "merged:o/r#5", "base fix first")
         );
-        assert!(placer.is_none() && dry_run);
+        assert!(placer.is_none() && dry_run && !only_this_condition);
         assert!(Cli::try_parse_from(["shipyard", "hold", "o/r#7", "--reason", "x"]).is_err());
     }
 

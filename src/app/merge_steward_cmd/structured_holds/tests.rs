@@ -107,6 +107,14 @@ impl HoldIo for Fake {
             .unwrap_or_else(|| Err("not found".to_owned()))
     }
 
+    fn read_release(&self, release: &Release) -> Result<TargetState, String> {
+        *self.target_reads.borrow_mut() += 1;
+        self.targets
+            .get(&release.label())
+            .cloned()
+            .unwrap_or_else(|| Err("not found".to_owned()))
+    }
+
     fn post_comment(&self, number: u64, body: &str) -> Result<(), String> {
         let result = self.write(format!("comment #{number}"), "comment");
         if result.is_ok() {
@@ -206,6 +214,7 @@ fn closed_issue_is_revalidated_before_a_lift() {
             ),
             reason: "waits".to_owned(),
             placer: "pulp-lead".to_owned(),
+            only: false,
         },
         marker_comment: 1,
         evidence: "o/r#5 was closed".to_owned(),
@@ -529,8 +538,8 @@ fn a_target_is_read_once_per_pass() {
     let fake = Fake::held(vec![comment(1, 10, &marker("merged:o/r#5"))])
         .target("o/r#5", TargetState::Open);
     let mut targets = Targets::new();
-    assess(&fake, 7, Mode::Shadow, &mut targets);
-    assess(&fake, 7, Mode::Shadow, &mut targets);
+    assess(&fake, "o/r", 7, Mode::Shadow, &mut targets);
+    assess(&fake, "o/r", 7, Mode::Shadow, &mut targets);
     assert_eq!(*fake.target_reads.borrow(), 1);
 }
 
@@ -565,6 +574,9 @@ fn at_most_five_lifts_per_pass() {
         }
         fn read_target(&self, _: &Target) -> Result<TargetState, String> {
             unreachable!()
+        }
+        fn read_release(&self, _: &Release) -> Result<TargetState, String> {
+            unreachable!("no release condition here")
         }
         fn post_comment(&self, _: u64, _: &str) -> Result<(), String> {
             Ok(())
@@ -680,7 +692,7 @@ fn the_target_read_counts_a_merge_into_the_default_branch_only() {
     let issue = |state: &str| {
         json!({"defaultBranchRef": {"name": "main"},
                "pullRequest": {"__typename": "Issue", "number": 5, "issueState": state,
-                                "closedBy": {"__typename": "Bot", "login": "shipyard-local[bot]"}}})
+                                "timelineItems": {"nodes": [{"actor": {"__typename": "Bot", "login": "shipyard-local[bot]"}}]}}})
     };
     assert_eq!(
         parse_target(&issue("CLOSED"), 5),
@@ -694,18 +706,177 @@ fn the_target_read_counts_a_merge_into_the_default_branch_only() {
 fn target_parser_rejects_mixed_variants_and_untrusted_issue_closers() {
     let mixed = json!({"defaultBranchRef": {"name": "main"},
         "pullRequest": {"__typename": "Issue", "number": 5, "issueState": "CLOSED",
-                         "merged": true, "closedBy": {"__typename": "Bot", "login": "shipyard[bot]"}}});
+                         "merged": true, "timelineItems": {"nodes": [{"actor": {"__typename": "Bot", "login": "shipyard[bot]"}}]}}});
     assert!(parse_target(&mixed, 5).is_err());
     let untrusted = json!({"pullRequest": {"__typename": "Issue", "number": 5,
-        "issueState": "CLOSED", "closedBy": {"__typename": "User", "login": "contributor"}}});
+        "issueState": "CLOSED", "timelineItems": {"nodes": [{"actor": {"__typename": "User", "login": "contributor"}}]}}});
     assert!(parse_target(&untrusted, 5).is_err());
+}
+
+const RELEASED: &str = "released:o/r@v1.2.0";
+
+#[test]
+fn a_release_hold_lifts_only_for_the_published_release() {
+    let held = || Fake::held(vec![comment(1, 10, &marker(RELEASED))]);
+    for (state, outcome) in [
+        (TargetState::NoRelease, "holding"),
+        (TargetState::ReleaseDraft, "holding"),
+        (TargetState::Merged, "unread"),
+    ] {
+        let fake = held().target("o/r@v1.2.0", state);
+        let (row, error) = enforce(&fake);
+        assert_eq!(row.outcome, outcome, "{state:?}");
+        assert!(error.is_none() && fake.writes().is_empty());
+    }
+    let unreadable = held();
+    assert_eq!(enforce(&unreadable).0.outcome, "unread");
+    assert!(unreadable.writes().is_empty());
+    // Another tag, also one that differs only in case, is another release.
+    let other = held().target("o/r@V1.2.0", TargetState::ReleasePublished);
+    assert_eq!(enforce(&other).0.outcome, "unread");
+
+    let fake = held().target("o/r@v1.2.0", TargetState::ReleasePublished);
+    assert_eq!(
+        shadow(&fake).outcome,
+        format!("would_lift:{RELEASED}"),
+        "shadow only reports"
+    );
+    assert!(fake.writes().is_empty());
+    assert_eq!(enforce(&fake).0.outcome, format!("lifted:{RELEASED}"));
+    assert_eq!(fake.writes(), ["comment #7", "unlabel #7 shipyard:hold"]);
+}
+
+#[test]
+fn a_release_is_read_again_before_the_lift() {
+    let published = Fake::held(Vec::new()).target("o/r@v1.2.0", TargetState::ReleasePublished);
+    let plan = Plan {
+        marker: Marker {
+            condition: Condition::parse(RELEASED).expect("condition"),
+            reason: "waits".to_owned(),
+            placer: "pulp-lead".to_owned(),
+            only: false,
+        },
+        marker_comment: 1,
+        evidence: "o/r@v1.2.0 was published".to_owned(),
+        audited: false,
+    };
+    assert!(revalidate_plan(&published, HEAD, &plan).is_ok());
+    for fake in [
+        Fake::held(Vec::new()).target("o/r@v1.2.0", TargetState::ReleaseDraft),
+        Fake::held(Vec::new()).target("o/r@v1.2.0", TargetState::NoRelease),
+        Fake::held(Vec::new()),
+    ] {
+        assert!(revalidate_plan(&fake, HEAD, &plan).is_err());
+    }
+}
+
+/// The first two answers are GitHub's, for a published release and for a tag
+/// that has none.
+#[test]
+fn the_release_read_calls_nothing_published_that_it_cannot_prove() {
+    let read = |raw: &str| {
+        let answer: Value = serde_json::from_str(raw).expect("JSON");
+        parse_release(&answer, "v1.2.0")
+    };
+    assert_eq!(
+        read(
+            r#"{"release":{"tagName":"v1.2.0","isDraft":false,"publishedAt":"2026-12-29T03:55:24Z"}}"#
+        ),
+        Ok(TargetState::ReleasePublished)
+    );
+    assert_eq!(read(r#"{"release":null}"#), Ok(TargetState::NoRelease));
+    assert_eq!(
+        read(r#"{"release":{"tagName":"v1.2.0","isDraft":true,"publishedAt":null}}"#),
+        Ok(TargetState::ReleaseDraft)
+    );
+    for unproven in [
+        "{}",
+        r#"{"release":{}}"#,
+        r#"{"release":{"tagName":"v1.2.0","publishedAt":"2026-12-29T03:55:24Z"}}"#,
+        r#"{"release":{"tagName":"v1.2.0","isDraft":false,"publishedAt":null}}"#,
+        r#"{"release":{"tagName":"v1.2.0","isDraft":false,"publishedAt":"soon"}}"#,
+        r#"{"release":{"tagName":"v1.2.1","isDraft":false,"publishedAt":"2026-12-29T03:55:24Z"}}"#,
+    ] {
+        assert!(read(unproven).is_err(), "{unproven}");
+    }
+}
+
+#[test]
+fn a_met_condition_does_not_lift_when_the_reason_names_another_pull_request() {
+    let line = |reason: &str, more: &str| {
+        format!("shipyard-hold: until=merged:o/r#5 reason=\"{reason}\" placer=lead{more}")
+    };
+    let run = |text: &str| {
+        let fake = Fake::held(vec![comment(1, 10, text)]).target("o/r#5", TargetState::Merged);
+        let (row, error) = enforce(&fake);
+        assert!(error.is_none());
+        (row, fake.writes().len())
+    };
+    let (row, writes) = run(&line("needs #5 and acme/engine#9", ""));
+    assert_eq!(row.outcome, "check_reason:merged:o/r#5");
+    assert!(row.evidence.expect("evidence").contains("acme/engine#9"));
+    assert_eq!(writes, 0);
+    // Confirmed by the placer; and a reason that names only the condition's
+    // pull request and the held one.
+    for text in [
+        line("needs #5 and acme/engine#9", " only=yes"),
+        line("#5 is the base of #7", ""),
+    ] {
+        let (row, writes) = run(&text);
+        assert_eq!(row.outcome, "lifted:merged:o/r#5", "{text}");
+        assert_eq!(writes, 2);
+    }
+    // While the condition is not met, the row says only that.
+    let fake =
+        Fake::held(vec![comment(1, 10, &line("also #9", ""))]).target("o/r#5", TargetState::Open);
+    assert_eq!(shadow(&fake).outcome, "holding");
+}
+
+/// Answers GitHub gave to [`TARGET_QUERY`], shortened to other numbers.
+#[test]
+fn the_target_read_accepts_recorded_answers() {
+    let read = |raw: &str| {
+        let answer: Value = serde_json::from_str(raw).expect("recorded JSON");
+        parse_target(&answer["data"]["repository"], 5)
+    };
+    assert_eq!(
+        read(
+            r#"{"data":{"repository":{"defaultBranchRef":{"name":"main"},"pullRequest":{"__typename":"Issue","number":5,"issueState":"OPEN","timelineItems":{"nodes":[]}}}}}"#
+        ),
+        Ok(TargetState::IssueOpen)
+    );
+    assert_eq!(
+        read(
+            r#"{"data":{"repository":{"defaultBranchRef":{"name":"main"},"pullRequest":{"__typename":"PullRequest","number":5,"state":"MERGED","merged":true,"baseRefName":"main"}}}}"#
+        ),
+        Ok(TargetState::Merged)
+    );
+    // Closed by a bot that is not the fleet App.
+    assert!(
+        read(
+            r#"{"data":{"repository":{"defaultBranchRef":{"name":"main"},"pullRequest":{"__typename":"Issue","number":5,"issueState":"CLOSED","timelineItems":{"nodes":[{"actor":{"__typename":"Bot","login":"github-actions"}}]}}}}}"#
+        )
+        .is_err()
+    );
+    // A closer whose account is gone, and no event at all.
+    for nodes in [json!([{"actor": null}]), json!([])] {
+        let issue = json!({"pullRequest": {"__typename": "Issue", "number": 5,
+            "issueState": "CLOSED", "timelineItems": {"nodes": nodes}}});
+        assert!(parse_target(&issue, 5).is_err());
+    }
+}
+
+/// GitHub's `Issue` has no such field, and asking for it fails the whole read.
+#[test]
+fn the_target_query_asks_only_for_fields_an_issue_has() {
+    assert!(!TARGET_QUERY.contains("closedBy"));
 }
 
 #[test]
 fn closed_issue_does_not_require_default_branch() {
     let issue = json!({"defaultBranchRef": null,
         "pullRequest": {"__typename": "Issue", "number": 5, "issueState": "CLOSED",
-                         "closedBy": {"__typename": "Bot", "login": "shipyard-local[bot]"}}});
+                         "timelineItems": {"nodes": [{"actor": {"__typename": "Bot", "login": "shipyard-local[bot]"}}]}}});
     assert_eq!(parse_target(&issue, 5), Ok(TargetState::IssueClosed));
 }
 
