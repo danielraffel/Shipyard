@@ -420,18 +420,11 @@ synced to disk, and only then comments on the pull request. A failed comment
 does not lose the commit. It refuses a commit that does not descend from
 `--base-head`, and keeps nothing when `HEAD` is that head.
 
-The bundle leaves out only what the pull request's head already had in common with
-GitHub's default branch. It holds what the repair merged after that and the pull
-request's own commits, because both branches can be replaced; `keep` fetches the
-files of them that the clone lacks. The rest of the history has to stay on the
-default branch: `resume` and `retry` fetch it from there. When GitHub does not
-answer, the bundle leaves out nothing, and a clone that lacks files is refused:
-keep the worktree and run `keep` again later. `keep` reads the bundle back before
-it says that the commit is kept.
-
-A repair that was started on an older head, or earlier on the same head, never ends
-a newer one. It waits behind it, and `claim kept` lists both. Two repairs whose
-order is not known both stay, and the one that was started later goes first.
+The bundle holds the pull request's own commits and what the repair merged, because
+both branches can be replaced; `keep` fetches the files that the clone lacks. It
+leaves out what the pull request's head already shared with the default branch:
+`resume` and `retry` fetch that from there. When GitHub does not answer it leaves out
+nothing, and a clone that lacks files is refused: keep the worktree and try later.
 
 | `--blocker` | Means | What happens next |
 |---|---|---|
@@ -493,9 +486,9 @@ shipyard claim drop --pr 929                     # nobody wants it: release repa
 A record ends when `claim kept` or `claim retry` finds that the pull request
 contains the commit, has merged, or has been closed for 30 days: it posts
 `repair-claim-released: repair-lane/kept`, deletes the bundle and stops listing
-it. A pull request that GitHub cannot answer for still counts as kept. Only the
-newest commit of a pull request stays kept: `claim keep` ends the earlier ones,
-also when the new commit does not contain them, before it announces the new one.
+it. A pull request that GitHub cannot answer for still counts as kept. `claim
+keep` ends the earlier commits that the new one contains. Any other stays, but only
+the one that was started last is announced and retried; the next follows when it ends.
 
 What the runner that owns the lanes has to do:
 

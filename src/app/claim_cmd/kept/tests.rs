@@ -502,53 +502,21 @@ fn a_repair_that_merged_main_in_a_partial_clone_is_kept_and_restored() {
     assert_eq!(world.live_head(), record.commit);
 }
 
-#[test]
-fn a_damaged_bundle_is_refused() {
-    let world = World::new();
-    let lane = world.lane();
-    let bundle = world.temp.path().join("part.bundle");
-    let path = bundle.to_string_lossy();
-    git(&lane, &["bundle", "create", "-q", &path, "HEAD"]);
-    read_back(&lane, &bundle).expect("whole");
-    let mut bytes = std::fs::read(&bundle).expect("read");
-    let last = bytes.len() - 30;
-    bytes[last] ^= 1;
-    std::fs::write(&bundle, bytes).expect("write");
-    read_back(&lane, &bundle).expect_err("damaged");
-}
-
 /// What GitHub does not have, and the clone neither, makes the repair impossible to restore.
 #[test]
 fn a_repair_that_cannot_be_restored_is_refused_and_not_announced() {
-    let refused = |world: &World, lane: &Path| {
-        let request = world.request("gates");
-        world.with_git(|store, git| {
-            let error = keep(store, git, lane, &request, now()).expect_err("refused");
-            assert!(store.all().0.is_empty(), "{error}");
-            assert!(world.posted.borrow().is_empty());
-            error
-        })
-    };
-    // A file of the repair itself is gone from the clone.
     let world = World::new();
     let lane = world.lane();
     commit(&lane, "repair");
     let object = git(&lane, &["rev-parse", "HEAD:repair"]);
     let (directory, name) = object.split_at(2);
     std::fs::remove_file(lane.join(".git/objects").join(directory).join(name)).expect("remove");
-    let error = refused(&world, &lane);
-    assert!(error.contains(&object), "{error}");
-    // The clone merged a main that was then replaced on GitHub, which dropped the old one.
-    let world = World::new();
-    let author = world.lane();
-    git(&author, &["checkout", "-q", "main"]);
-    two_versions(&author, "late");
-    git(&author, &["push", "-q", "origin", "main"]);
-    let lane = world.partial_clone("partial");
-    git(&lane, &["merge", "-q", "--no-edit", "origin/main"]);
-    git(&author, &["push", "-q", "-f", "origin", "main~2:main"]);
-    git(&world.remote(), &["prune", "--expire=now"]);
-    refused(&world, &lane);
+    world.with_git(|store, git| {
+        let refused = keep(store, git, &lane, &world.request("gates"), now());
+        let error = refused.expect_err("refused");
+        assert!(error.contains(&object), "{error}");
+        assert!(store.all().0.is_empty(), "{error}");
+    });
 }
 
 /// The author replaces the head after the repair was kept, and GitHub drops the old one.
@@ -609,61 +577,61 @@ fn a_commit_that_is_kept_again_does_not_overwrite_the_stored_bundle() {
     check_bundle(&old, &store.bundle(&old)).expect("still there");
     let new = again().expect("kept").expect("a commit");
     check_bundle(&new, &store.bundle(&new)).expect("the new one");
+    // A keep that was started before it and ends after it.
+    let before = |store: &Store, git: &RealGit<'_>| keep(store, git, &copy, &request, later(-1));
+    assert_eq!(world.with_git(before), Ok(Some(new)));
     assert!(!first.exists(), "it is removed after that");
 }
 
-/// A keep on a head that was replaced meanwhile takes long, and a repair of the new head is kept first.
+/// The pull request is reset to an ancestor while a keep on its old head takes long. A repair of the
+/// new head is kept first, and the late one contains nothing of it.
 #[test]
-fn a_late_repair_of_an_older_head_does_not_end_a_newer_one() {
-    for knows_the_new_head in [true, false] {
-        let world = World::new();
-        let stale = world.lane();
-        git(world.temp.path(), &["clone", "-q", "lane", "newer"]);
-        let newer = world.temp.path().join("newer");
-        commit(&stale, "stale");
-        let head = commit(&newer, "pushed");
-        commit(&newer, "good");
-        if knows_the_new_head {
-            git(&stale, &["fetch", "-q", "../newer", "HEAD"]);
-        }
-        let posted = RefCell::new(Vec::new());
-        let write = |_: &str, args: &[String]| {
-            posted.borrow_mut().push(args[3].clone());
-            Ok(String::new())
+fn a_late_repair_of_a_replaced_head_ends_nothing() {
+    let world = World::new();
+    let stale = world.lane();
+    git(
+        world.temp.path(),
+        &["clone", "-q", "-b", "main", "lane", "current"],
+    );
+    let current = world.temp.path().join("current");
+    let head = git(&current, &["rev-parse", "HEAD"]);
+    commit(&stale, "stale");
+    let good = commit(&current, "good");
+    let posted = RefCell::new(Vec::new());
+    let write = |_: &str, args: &[String]| {
+        posted.borrow_mut().push(args[3].clone());
+        Ok(String::new())
+    };
+    let keep = |git: &dyn Git, lane: &Path, base_head: &str, minute| {
+        let request = KeepRequest {
+            base_head,
+            ..world.request("gate")
         };
-        let keep = |git: &dyn Git, lane: &Path, base_head: &str, minute| {
-            let request = KeepRequest {
-                repo: REPO,
-                pr: PR,
-                base_head,
-                blocker: Blocker::NeedsHost,
-                gate: "gate",
-            };
-            let clock = || later(minute);
-            keep_and_announce(&world.store(), git, &write, lane, &request, &clock, 0)
-                .expect("kept")
-                .expect("a new commit")
-        };
-        let ((late, refused), good) = world.with_git(|_, git| {
-            let good = RefCell::new(None);
-            let meanwhile = || {
-                let (record, announced) = keep(git, &newer, &head, 1);
-                announced.expect("announced");
-                good.replace(Some(record));
-            };
-            let late = keep(&During(git, &meanwhile), &stale, &world.base, 0);
-            (late, good.into_inner().expect("kept meanwhile"))
-        });
-        refused.expect_err("it waits");
-        let stored = world.store().of(REPO, PR);
-        let commits: Vec<_> = stored.iter().map(|record| &record.commit).collect();
-        assert_eq!(
-            commits,
-            [&good.commit, &late.commit],
-            "both, the good one first"
-        );
-        assert_eq!(posted.borrow().len(), 1, "nothing was released");
-    }
+        let clock = || later(minute);
+        keep_and_announce(&world.store(), git, &write, lane, &request, &clock, 0)
+            .expect("kept")
+            .expect("a new commit")
+    };
+    let (mut late, refused) = world.with_git(|_, git| {
+        let meanwhile = || keep(git, &current, &head, 1).1.expect("announced");
+        keep(&During(git, &meanwhile), &stale, &world.base, 0)
+    });
+    refused.expect_err("it waits");
+    let store = world.store();
+    let commits = || -> Vec<String> {
+        let stored = store.of(REPO, PR).into_iter();
+        stored.map(|record| record.commit).collect()
+    };
+    assert_eq!(commits(), [&good, &late.commit].map(String::clone));
+    // Its end releases no claim: that belongs to the other one.
+    finish(&store, &write, &mut late, "it was dropped").expect("ended");
+    assert_eq!(commits(), [good]);
+    assert!(store.of(REPO, PR)[0].announced.is_some());
+    let posted = posted.into_inner();
+    assert!(
+        posted.len() == 1 && posted[0].contains("pending-head: "),
+        "{posted:?}"
+    );
 }
 
 /// Files that only GitHub has cannot be bundled during an outage. Nothing is stored then, so the runner
@@ -936,7 +904,7 @@ fn keep_announces_under_the_lock_and_replaces_what_the_commit_contains() {
     let keep_more = |tries| {
         world
             .with_git(|store, git| {
-                keep_and_announce(store, git, &write, &next, &request, &now, tries)
+                keep_and_announce(store, git, &write, &next, &request, &|| later(1), tries)
             })
             .expect("kept")
             .expect("a new commit")
@@ -954,7 +922,7 @@ fn keep_announces_under_the_lock_and_replaces_what_the_commit_contains() {
     });
     let (record, announced) = keep_more(9);
     announced.expect("announced");
-    assert_eq!((record.commit, *posted.borrow()), (more.clone(), 2));
+    assert_eq!((record.commit, *posted.borrow()), (more.clone(), 1));
     let kept = store.of(REPO, PR);
     assert_eq!(kept.len(), 1);
     assert_eq!(kept[0].commit, more);
@@ -973,44 +941,42 @@ fn keep_announces_under_the_lock_and_replaces_what_the_commit_contains() {
         });
         keep_more(9).1.expect("nothing to announce");
     });
-    assert_eq!((store.of(REPO, PR).len(), *posted.borrow()), (0, 2));
+    assert_eq!((store.of(REPO, PR).len(), *posted.borrow()), (0, 1));
 }
 
 #[test]
-fn divergent_kept_repairs_release_the_old_shared_owner_before_announcing() {
+fn divergent_kept_repairs_both_stay_and_take_the_shared_owner_in_turn() {
     let world = World::new();
     commit(&world.lane(), "first");
-    world.keep(Blocker::NeedsHost);
+    let mut first = world.keep(Blocker::NeedsHost);
+    let store = world.store();
+    first.announced = Some("resume".to_owned());
+    store.save(&first).expect("announced before");
 
     let next = world.next_lane();
     git(&next, &["reset", "-q", "--hard", &world.base]);
     let divergent = commit(&next, "divergent");
-    let store = world.store();
     let posted = RefCell::new(Vec::new());
     let write = |_: &str, args: &[String]| {
         posted.borrow_mut().push(args[3].clone());
         Ok(String::new())
     };
-    let request = KeepRequest {
-        repo: REPO,
-        pr: PR,
-        base_head: &world.base,
-        blocker: Blocker::NeedsHost,
-        gate: "gate",
-    };
-
-    let (record, announced) = world
-        .with_git(|_, git| keep_and_announce(&store, git, &write, &next, &request, &now, 0))
+    let request = world.request("gate");
+    let clock = || later(1);
+    let (mut record, announced) = world
+        .with_git(|_, git| keep_and_announce(&store, git, &write, &next, &request, &clock, 0))
         .expect("kept")
         .expect("a divergent commit");
     announced.expect("announced");
-
+    assert_eq!(store.of(REPO, PR), [record.clone(), first.clone()]);
+    finish(&store, &write, &mut record, "it was dropped").expect("ended");
     let posted = posted.into_inner();
-    assert_eq!(posted.len(), 2, "old owner must be released first");
-    assert!(posted[0].contains("repair-claim-released: repair-lane/kept"));
-    assert!(posted[1].contains(&format!("pending-head: {OWNER} {divergent}")));
-    assert_eq!(store.of(REPO, PR).len(), 1);
-    assert_eq!(store.of(REPO, PR)[0].commit, record.commit);
+    assert_eq!(posted.len(), 2);
+    assert!(posted[0].contains(&format!("pending-head: {OWNER} {divergent}")));
+    assert!(posted[1].contains("repair-claim-released: repair-lane/kept"));
+    // It is announced again by the next pass.
+    first.announced = None;
+    assert_eq!(store.of(REPO, PR), [first]);
 }
 
 #[test]
@@ -1039,7 +1005,9 @@ fn stale_end_check_does_not_release_a_newer_kept_repair() {
     let read = |_: &str, _: &[String], _: Duration| {
         if !inserted.replace(true) {
             world
-                .with_git(|_, git| keep_and_announce(&store, git, &write, &next, &request, &now, 0))
+                .with_git(|_, git| {
+                    keep_and_announce(&store, git, &write, &next, &request, &|| later(1), 0)
+                })
                 .expect("new repair kept")
                 .expect("new repair commit")
                 .1
@@ -1067,8 +1035,8 @@ fn stale_end_check_does_not_release_a_newer_kept_repair() {
             .iter()
             .filter(|body| body.contains(&old.commit))
             .count(),
-        1,
-        "stale record was released more than once"
+        0,
+        "the release would end the claim of the newer one"
     );
     let records = store.of(REPO, PR);
     assert_eq!(records.len(), 1, "the newer repair must remain current");

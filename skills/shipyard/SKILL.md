@@ -1277,8 +1277,7 @@ It is announced on the PR as `repair-lane/kept`, and released once the PR contai
 it; `shipyard claim drop --pr <n>` ends and releases it by hand. See
 `docs/claim-fence.md`, "Keeping a repair that cannot be pushed".
 `claim keep` works in a partial clone and after a merge of the base branch: it
-fetches the pull request's own files that the clone lacks, reads the stored copy
-back, and refuses the commit when that copy is not complete.
+fetches the files that the clone lacks, and refuses the commit when it cannot.
 
 `repair-claim-released: <owner>` ends a claim (a bare one ends all). An
 unreadable time ends 4h after its comment, with a warning. The whole check has

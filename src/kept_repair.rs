@@ -220,12 +220,8 @@ impl Store {
     /// Remove the bundles of the record's commit but `current`.
     fn drop_bundles(&self, record: &Record, current: Option<&Path>) -> Result<(), String> {
         let entries = std::fs::read_dir(self.pr_dir(&record.repo, record.pr));
-        for path in entries
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|entry| entry.path())
-        {
+        for entry in entries.into_iter().flatten().flatten() {
+            let path = entry.path();
             let name = path.file_name().unwrap_or_default().to_string_lossy();
             if Some(path.as_path()) != current
                 && name.starts_with(&record.commit)
@@ -338,7 +334,14 @@ impl Store {
         (records, errors)
     }
 
-    /// The records of one pull request, newest first.
+    /// Whether the record is the one that its pull request is about: the comments name only that
+    /// one, `retry` works on it, and the shared claim is its own. The others wait.
+    fn is_first(&self, record: &Record) -> bool {
+        let first = self.of(&record.repo, record.pr).into_iter().next();
+        first.is_none_or(|first| first.commit == record.commit)
+    }
+
+    /// The records of one pull request, the one that was started last first.
     pub(crate) fn of(&self, repo: &str, pr: u64) -> Vec<Record> {
         let mut records = self.all().0;
         records.retain(|record| record.repo.eq_ignore_ascii_case(repo) && record.pr == pr);
@@ -361,9 +364,9 @@ fn subdirectories(dir: &Path) -> Vec<PathBuf> {
 
 /// The git work, so tests can point it at local repositories.
 pub(crate) trait Git {
-    /// Write the record's commit from `worktree` to `bundle`, with the pull request's own
-    /// commits and without what the default branch holds. Read it back: an error unless
-    /// the bundle holds everything else. `scratch` is a directory for this work alone.
+    /// Write the record's commit from `worktree` to `bundle`, with everything that the pull
+    /// request's head did not yet share with the default branch. An error when a part of that
+    /// cannot be found. `scratch` is a directory for this work alone.
     fn bundle(
         &self,
         worktree: &Path,
@@ -400,7 +403,7 @@ pub(crate) struct KeepRequest<'a> {
     pub(crate) gate: &'a str,
 }
 
-/// A commit with its bundle, read back and ready to be stored.
+/// A commit with its bundle, ready to be stored.
 pub(crate) struct Prepared {
     record: Record,
     bundle: Vec<u8>,
@@ -467,11 +470,18 @@ pub(crate) fn scratch_lock(dir: &Path) -> Result<std::fs::File, String> {
         .map_err(|error| format!("{}: {error}", dir.display()))
 }
 
-/// Put a prepared commit into the store. It is on disk before this returns.
+/// Put a prepared commit into the store, unless a later `keep` of the same commit did so. It is
+/// on disk before this returns.
 pub(crate) fn publish(store: &Store, prepared: Prepared) -> Result<Record, String> {
     let Prepared { record, bundle } = prepared;
-    let path = store.named(&record);
     let _files = store.files()?;
+    let mut stored = store.of(&record.repo, record.pr).into_iter();
+    if let Some(later) =
+        stored.find(|old| old.commit == record.commit && old.kept_at > record.kept_at)
+    {
+        return Ok(later);
+    }
+    let path = store.named(&record);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     }
@@ -480,34 +490,6 @@ pub(crate) fn publish(store: &Store, prepared: Prepared) -> Result<Record, Strin
     store.write(&record)?;
     store.drop_bundles(&record, Some(&path))?;
     Ok(record)
-}
-
-/// What becomes of a stored repair `old` when `new` is kept.
-#[derive(PartialEq, Eq)]
-enum Order {
-    /// `new` takes its place.
-    Replaces,
-    /// `new` was started on an older head, or before it on the same one: it waits behind `old`.
-    Behind,
-    /// Not known. Both stay, and the one that was started later goes first.
-    Unknown,
-}
-
-fn order(git: &dyn Git, worktree: &Path, new: &Record, old: &Record) -> Order {
-    let holds = |later: &str, earlier: &str| {
-        later != earlier && git.descends(worktree, earlier, later).unwrap_or(false)
-    };
-    if holds(&old.base_head, &new.base_head) {
-        Order::Behind
-    } else if holds(&new.base_head, &old.base_head) || holds(&new.commit, &old.commit) {
-        Order::Replaces
-    } else if old.kept_at > new.kept_at {
-        Order::Behind
-    } else if new.base_head == old.base_head {
-        Order::Replaces
-    } else {
-        Order::Unknown
-    }
 }
 
 /// A kept record, and whether it was announced.
@@ -547,27 +529,17 @@ pub(crate) fn keep_and_announce(
         }
     }
     let announced = lock.and_then(|_lock| {
-        let mut others = store.of(&record.repo, record.pr);
-        others.retain(|old| old.commit != record.commit);
-        let order = |old: &Record| order(git, worktree, &record, old);
-        let orders: Vec<Order> = others.iter().map(order).collect();
-        let ahead = others.iter().zip(&orders);
-        let ahead = ahead.filter(|(_, order)| **order == Order::Behind);
-        if let Some(first) = ahead.map(|(old, _)| old.kept_at).min() {
-            // The newest record of a pull request is the one that is resumed and retried.
-            record.kept_at = record.kept_at.min(first - ChronoDuration::milliseconds(1));
-            let _files = store.files()?;
-            store.write(&record)?;
-            return Err("a newer repair was kept meanwhile; this one waits behind it".to_owned());
-        }
-        // Only one record may use the shared owner: the others end, or are announced again when
-        // it is their turn.
-        for (mut old, order) in others.into_iter().zip(orders) {
-            if order == Order::Replaces {
+        // Only what this commit contains ends. Anything else may be the better repair, whatever
+        // head it was made on, so it stays and waits.
+        for old in store.of(&record.repo, record.pr) {
+            if old.commit != record.commit
+                && git.descends(worktree, &old.commit, &record.commit) == Ok(true)
+            {
                 finish_current(store, write, &old, "replaced by a newer kept repair")?;
-            } else if old.announced.take().is_some() {
-                store.save(&old)?;
             }
+        }
+        if !store.is_first(&record) {
+            return Err("a repair that was started later is kept; this one waits".to_owned());
         }
         announce(store, write, &mut record, clock())
     });
@@ -635,10 +607,21 @@ pub(crate) fn finish(
         record.commit,
         record.quoted()
     );
+    if !store.is_first(record) {
+        // The release would end the claim of the one that is.
+        return store.remove(record);
+    }
     // Nothing is posted by a store that could not then forget the record.
     store.save(record)?;
     comment(write, record, &body)?;
-    store.remove(record)
+    store.remove(record)?;
+    // The next one is announced again, because that release ended its claim too.
+    if let Some(mut next) = store.of(&record.repo, record.pr).into_iter().next()
+        && next.announced.take().is_some()
+    {
+        store.save(&next)?;
+    }
+    Ok(())
 }
 
 /// Finish a record only when the same bundle is still current for its pull

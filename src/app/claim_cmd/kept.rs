@@ -102,16 +102,17 @@ impl Git for RealGit<'_> {
                 "git bundle create",
             )
         };
-        write().or_else(|error| {
-            if let Err(why) = &main {
-                return Err(format!(
-                    "{error} (the default branch could not be read: {why})"
-                ));
-            }
-            fetch_files(&whole, &range, &remote)?;
-            write()
-        })?;
-        read_back(&whole, bundle)
+        write()
+            .or_else(|error| {
+                if let Err(why) = &main {
+                    return Err(format!(
+                        "{error} (the default branch could not be read: {why})"
+                    ));
+                }
+                fetch_files(&whole, &range, &remote)?;
+                write()
+            })
+            .map(drop)
     }
 
     fn head(&self, worktree: &Path) -> Result<String, String> {
@@ -235,25 +236,6 @@ fn beside(dir: &Path, objects: &[&str]) -> Result<PathBuf, String> {
     let list = quoted.map_err(|error| error.to_string())?.join("\n") + "\n";
     std::fs::write(dir.join("objects/info/alternates"), list).map_err(failed)?;
     Ok(dir.to_path_buf())
-}
-
-/// Read every object of the bundle from its file, in the repository `dir`.
-fn read_back(dir: &Path, bundle: &Path) -> Result<(), String> {
-    let bytes = std::fs::read(bundle).map_err(|error| format!("{}: {error}", bundle.display()))?;
-    let header = bytes.windows(2).position(|pair| pair == b"\n\n");
-    let header = header.ok_or_else(|| format!("{} has no pack", bundle.display()))?;
-    let output = run_output_with_input_until(
-        git_here(dir).args(["index-pack", "--stdin", "--fix-thin"]),
-        &bytes[header + 2..],
-        Instant::now() + GIT_TIMEOUT,
-        "git index-pack".to_owned(),
-    )
-    .map_err(|error| error.to_string())?;
-    if output.status.success() {
-        return Ok(());
-    }
-    let why = String::from_utf8_lossy(&output.stderr);
-    Err(format!("the bundle is not readable: {}", why.trim()))
 }
 
 /// Fetch from `remote` the commits that the bundle builds on and `dir` lacks. No filter: a
@@ -416,17 +398,9 @@ pub(super) fn keep_command<W: Write>(
         blocker: Blocker::parse(&args.blocker).ok_or_else(|| usage("unknown --blocker"))?,
         gate: args.gate.trim(),
     };
-    let clock = &Utc::now;
-    let kept = keep_and_announce(
-        &store,
-        &git,
-        &write_comment,
-        cwd,
-        &request,
-        clock,
-        LOCK_TRIES,
-    )
-    .map_err(|error| failed(format!("claim keep refused: {error}")))?;
+    let at = &Utc::now;
+    let kept = keep_and_announce(&store, &git, &write_comment, cwd, &request, at, LOCK_TRIES)
+        .map_err(|error| failed(format!("claim keep refused: {error}")))?;
     let Some((record, announced)) = kept else {
         writeln!(
             stdout,
@@ -474,6 +448,7 @@ pub(super) fn kept_command<W: Write>(
         pr.is_none_or(|pr| record.pr == pr)
             && repo.is_none_or(|repo| record.repo.eq_ignore_ascii_case(repo))
     });
+    let listed: Vec<_> = records.iter().map(|record| record.kept_at).collect();
     let mut rows = Vec::new();
     for mut record in records {
         let label = format!("{}#{} {}", record.repo, record.pr, record.commit);
@@ -485,26 +460,18 @@ pub(super) fn kept_command<W: Write>(
                 let ended = store
                     .lock()
                     .and_then(|_lock| finish_current(&store, write, &record, why));
-                let replaced = match ended {
-                    Ok(true) => {
-                        eprintln!("claim kept: {label} ended: {why}");
-                        false
-                    }
-                    Ok(false) => {
-                        let Some(current) = store.of(&record.repo, record.pr).into_iter().next()
-                        else {
-                            continue;
-                        };
-                        record = current;
-                        true
-                    }
+                match ended {
+                    Ok(true) => eprintln!("claim kept: {label} ended: {why}"),
+                    Ok(false) => {}
                     Err(error) => {
                         eprintln!("claim kept: {label} is over ({why}), but: {error}");
-                        false
                     }
-                };
-                if !replaced {
-                    continue;
+                }
+                // One that was kept meanwhile is not in the list yet.
+                let mut current = store.of(&record.repo, record.pr).into_iter();
+                match current.find(|record| !listed.contains(&record.kept_at)) {
+                    Some(newer) => record = newer,
+                    None => continue,
                 }
             }
             Ok(None) => {}
@@ -538,10 +505,12 @@ pub(super) fn resume_command<W: Write>(
 ) -> Result<ExitCode, CliFailure> {
     let repo = repo_or_origin(cwd, repo)?;
     let store = Store::new(state_dir);
+    // One that was made on this head, or else the one that was started last.
+    let head = git_ok(git_here(cwd).args(["rev-parse", "HEAD"])).unwrap_or_default();
     let record = store
         .of(&repo, pr)
         .into_iter()
-        .next()
+        .min_by_key(|record| record.base_head != head)
         .ok_or_else(|| failed(format!("nothing is kept for {repo}#{pr}")))?;
     let bundle = store.bundle(&record);
     let refused = |error: String| failed(format!("claim resume: {error}"));
