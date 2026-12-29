@@ -283,6 +283,7 @@ fn fetch_prerequisites(dir: &Path, bundle: &Path, remote: &str) -> Result<Vec<St
 fn fetch_files(dir: &Path, range: &[&str], remote: &str) -> Result<(), String> {
     let mut before = String::new();
     loop {
+        // `--quiet` leaves out what is there; git prints every missing object all the same.
         let listed = git_until(
             git_here(dir)
                 .env("GIT_NO_LAZY_FETCH", "1")

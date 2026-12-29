@@ -529,8 +529,8 @@ pub(crate) fn keep_and_announce(
         }
     }
     let announced = lock.and_then(|_lock| {
-        // Only what this commit contains ends. Anything else may be the better repair, whatever
-        // head it was made on, so it stays and waits.
+        // A stored repair ends only when its own commit is an ancestor of this one, so nothing of
+        // it is lost. The heads that they were made on decide nothing. Any other stays and waits.
         for old in store.of(&record.repo, record.pr) {
             if old.commit != record.commit
                 && git.descends(worktree, &old.commit, &record.commit) == Ok(true)

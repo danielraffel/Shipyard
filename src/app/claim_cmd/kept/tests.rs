@@ -472,8 +472,10 @@ fn a_repair_that_merged_main_in_a_partial_clone_is_kept_and_restored() {
     let lane = world.partial_clone("partial");
     commit(&lane, "repair");
     git(&lane, &["merge", "-q", "--no-edit", "origin/main"]);
-    let missing = git(&lane, &["rev-list", "--objects", "--missing=print", "HEAD"]);
-    assert_eq!(missing.matches('?').count(), 2, "{missing}");
+    for quiet in ["--objects", "--quiet"] {
+        let args = ["rev-list", "--objects", quiet, "--missing=print", "HEAD"];
+        assert_eq!(git(&lane, &args).matches('?').count(), 2, "{quiet}");
+    }
     // What the clone lacks comes from GitHub, whose main has moved on.
     git(&lane, &["remote", "set-url", "origin", "/nonexistent"]);
     commit(&author, "newer");
