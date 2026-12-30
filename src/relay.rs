@@ -877,7 +877,9 @@ pub(crate) fn next_step(digest: &PrDigest, pr: u64) -> String {
         );
     }
     if digest.verdict.as_deref() == Some("APPROVE") && digest.checks == Checks::Success {
-        return "approved and green: the steward will enqueue it; nothing to do".to_owned();
+        return "Approved and green. The steward may still hold this PR if it carries commits \
+                from an unapproved PR. Nothing to do yet."
+            .to_owned();
     }
     if digest.verdict.is_none() && digest.checks == Checks::Success {
         return "green, waiting for the standing reviewer; nothing to do unless it stays \

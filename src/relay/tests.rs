@@ -3009,6 +3009,16 @@ fn only_the_event_that_makes_a_pull_request_ready_triggers_the_admission() {
 }
 
 #[test]
+fn approved_green_next_step_leaves_admission_to_the_steward() {
+    let mut pr = Pr::open(12);
+    pr.checks = green();
+    pr.comments.push(verdict("APPROVE", HEAD_A));
+    let action = next_step(&digest(&pr), 12);
+    assert!(action.contains("may still hold"), "{action}");
+    assert!(!action.contains("will enqueue"), "{action}");
+}
+
+#[test]
 fn an_approval_on_a_green_head_runs_the_admission_once() {
     let mut pr = Pr::open(12);
     pr.checks = green();

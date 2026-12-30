@@ -977,8 +977,8 @@ fn someone_elses_move(kind: &str, facts: &Facts<'_>) -> Option<NextAction> {
             Actor::Steward,
             format!(
                 "Waits for queued {arg} to leave the merge queue: both change a generated \
-                 path{detail_suffix}. Nothing to do; the steward admits it on the next pass after \
-                 that. Do not push or merge {base} for this."
+                 path{detail_suffix}. Nothing to do. The steward rechecks admission after that. \
+                 Do not push or merge {base} for this."
             ),
         ),
         "revalidating" | "admission_pending" => NextAction::new(

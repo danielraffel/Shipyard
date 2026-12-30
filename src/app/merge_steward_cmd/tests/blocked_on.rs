@@ -1702,6 +1702,22 @@ fn a_head_carrying_held_commits_names_the_held_pull_request_and_the_commits() {
     );
     assert_eq!(stall.blocked_on, "carries_unapproved_commits:#11361");
     assert_eq!(stall.blocked_detail.as_deref(), Some(detail));
+    let next = crate::app::merge_steward_cmd::next_action::for_row(
+        &crate::app::merge_steward_cmd::next_action::RowContext {
+            repo: "owner/repo",
+            base: "main",
+            pr: &pr.fact,
+            policy: &policy,
+            error: Some(detail),
+        },
+        &stall,
+    );
+    assert_eq!(
+        next.actor,
+        crate::app::merge_steward_cmd::next_action::Actor::Author
+    );
+    assert!(next.action.contains("#11361's approval"), "{}", next.action);
+    assert!(!next.action.contains("may still hold"), "{}", next.action);
 }
 
 #[test]
