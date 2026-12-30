@@ -3,6 +3,9 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
+import difflib
 import importlib.machinery
 import importlib.util
 import json
@@ -12,6 +15,7 @@ import posixpath
 import re
 import subprocess
 import sys
+from collections import Counter
 from collections.abc import Callable
 from typing import Any, NamedTuple
 from urllib.parse import parse_qs, quote, unquote, urlsplit
@@ -803,10 +807,7 @@ def named_successors(request: CloseRequest, comments: list[dict[str, Any]]) -> l
     )
     numbers: list[int] = []
     for comment in reversed(comments):
-        user = comment.get("user") or {}
-        if comment.get("author_association") not in TRUSTED_ASSOCIATIONS and (
-            user.get("type") != "Bot"
-        ):
+        if not trusted_comment(comment):
             continue
         for found in pattern.findall(str(comment.get("body") or "")):
             number = int(found)
@@ -890,6 +891,194 @@ def open_successor_evidence(request: CloseRequest, query: ApiJson) -> tuple[str 
     return None, "; ".join(reasons) or "no `superseded by #N` comment names a successor"
 
 
+MAX_LANDED_COMMITS = 5
+MAX_LANDED_BLOB_BYTES = 1_000_000
+# difflib is quadratic in the worst case, so longer files prove nothing.
+MAX_LANDED_LINES = 5_000
+LANDED_LINE = re.compile(
+    r"^[ \t]*content landed in commit `?([0-9a-f]{40})`?[ \t]*\.?[ \t]*\r?$",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def trusted_comment(comment: dict[str, Any]) -> bool:
+    """True for a comment from a repository member or a GitHub App."""
+
+    user = comment.get("user") or {}
+    return comment.get("author_association") in TRUSTED_ASSOCIATIONS or (
+        user.get("type") == "Bot"
+    )
+
+
+def landed_commits(comments: list[dict[str, Any]]) -> list[str]:
+    """Full commit SHAs that trusted comments say hold the content, newest first."""
+
+    found: list[str] = []
+    for comment in reversed(comments):
+        if not trusted_comment(comment):
+            continue
+        for sha in LANDED_LINE.findall(str(comment.get("body") or "")):
+            if sha.lower() not in found:
+                found.append(sha.lower())
+    return found[:MAX_LANDED_COMMITS]
+
+
+def follows(repo: str, older: str, newer: str, query: ApiJson, *, same: bool) -> bool:
+    """True when `older` is an ancestor of `newer`; `same` also allows equality."""
+
+    comparison = query(f"repos/{repo}/compare/{older}...{newer}")
+    status = required_string(comparison.get("status"), "status").lower()
+    ahead_by = required_count(comparison.get("ahead_by"), "ahead_by")
+    behind_by = required_count(comparison.get("behind_by"), "behind_by")
+    if status == "identical":
+        return same and ahead_by == 0 and behind_by == 0
+    return status == "ahead" and ahead_by > 0 and behind_by == 0
+
+
+def blob_lines(repo: str, sha: str, query: ApiJson) -> list[bytes]:
+    blob = query(f"repos/{repo}/git/blobs/{sha}")
+    if blob.get("encoding") != "base64" or not isinstance(blob.get("content"), str):
+        raise GuardError(f"blob {sha} has no readable content")
+    try:
+        data = base64.b64decode("".join(blob["content"].split()), validate=True)
+    except (binascii.Error, ValueError) as error:
+        raise GuardError(f"blob {sha} is not valid base64") from error
+    if len(data) != required_count(blob.get("size"), "blob.size"):
+        raise GuardError(f"blob {sha} is truncated")
+    if len(data) > MAX_LANDED_BLOB_BYTES or b"\0" in data:
+        raise GuardError(f"blob {sha} is binary or too large to compare by line")
+    lines = data.split(b"\n")
+    if lines[-1] == b"":
+        lines.pop()
+    if len(lines) > MAX_LANDED_LINES:
+        raise GuardError(f"blob {sha} has too many lines to compare")
+    return lines
+
+
+def missing_change(old: list[bytes], new: list[bytes], landed: list[bytes]) -> str | None:
+    """Say why `landed` does not hold the change `old` -> `new`; None when it does.
+
+    Every run of added lines must be there as one unbroken block. Counts are
+    compared with `new`, not only presence: a line `old` already had elsewhere
+    does not stand in for the added one, and a removed line must be gone."""
+
+    added: list[list[bytes]] = []
+    removed: list[bytes] = []
+    matcher = difflib.SequenceMatcher(None, old, new, autojunk=False)
+    for tag, old_start, old_end, new_start, new_end in matcher.get_opcodes():
+        if tag != "equal":
+            removed += old[old_start:old_end]
+            if new_end > new_start:
+                added.append(new[new_start:new_end])
+    if not any(line.strip() for block in added for line in block):
+        return "adds no text there, so only an identical file would prove it"
+    wanted, held = Counter(new), Counter(landed)
+    for line in (line for block in added for line in block):
+        if line.strip() and held[line] < wanted[line]:
+            return "lacks an added line"
+    for line in removed:
+        if line.strip() and held[line] > wanted[line]:
+            return "still has a removed line"
+    for block in added:
+        size = len(block)
+        if not any(
+            landed[start : start + size] == block
+            for start in range(len(landed) - size + 1)
+        ):
+            return "does not have the added lines as one block"
+    return None
+
+
+def landed_commit_holds(
+    request: CloseRequest,
+    commit: str,
+    head_sha: str,
+    base_sha: str,
+    query: ApiJson,
+) -> str | None:
+    """Say why `commit` does not prove the PR landed; None when it does."""
+
+    repo = request.repo
+    comparison = query(f"repos/{repo}/compare/{base_sha}...{head_sha}")
+    fork = comparison.get("merge_base_commit")
+    fork_sha = required_string(
+        fork.get("sha") if isinstance(fork, dict) else None, "merge_base_commit.sha"
+    )
+    files = comparison.get("files")
+    if not isinstance(files, list) or not files or len(files) >= 300:
+        return "the PR's list of changed files is empty or incomplete"
+    if not follows(repo, commit, base_sha, query, same=True):
+        return "it is not on the live base"
+    # An older commit can hold text that the base dropped before the PR began.
+    if not follows(repo, fork_sha, commit, query, same=False):
+        return "it is not later than the commit the PR started from"
+    cache: TreeCache = {}
+    for item in files:
+        if not isinstance(item, dict):
+            raise GuardError("comparison files contains a non-object entry")
+        status = required_string(item.get("status"), "files.status").lower()
+        path = required_string(item.get("filename"), "files.filename")
+        old, new, landed = (
+            tree_entry_for_path(repo, sha, path, query, cache)
+            for sha in (fork_sha, head_sha, commit)
+        )
+        if status == "removed":
+            if new is not None or landed is not None:
+                return f"{path} is not removed there"
+            continue
+        if status not in {"added", "modified"}:
+            return f"{path} is {status}, which this proof does not cover"
+        if new is None or (old is None) != (status == "added"):
+            raise GuardError(f"tree evidence contradicts status {status} for {path}")
+        if landed == new:
+            continue
+        if landed is None:
+            return f"{path} is not there"
+        if new[1] != "blob" or landed[:2] != new[:2] or (old and old[:2] != new[:2]):
+            return f"{path} has another file mode or type"
+        why = missing_change(
+            blob_lines(repo, old[2], query) if old else [],
+            blob_lines(repo, new[2], query),
+            blob_lines(repo, landed[2], query),
+        )
+        if why:
+            return f"{path} {why}"
+    return None
+
+
+def landed_commit_evidence(request: CloseRequest, query: ApiJson) -> tuple[str | None, str]:
+    """Prove that a commit on the default branch holds the PR's whole change.
+
+    For work that reached the branch by a direct commit, which no merged PR can
+    name. The comment only points at the commit; its content is the proof."""
+
+    if request.hostname is not None:
+        return None, "comments cannot be read on another host"
+    first = pr_snapshot(request, query)
+    head_sha, base_ref, base_sha = first
+    base = query(f"repos/{request.repo}/pulls/{request.pr}").get("base")
+    base_repo = base.get("repo") if isinstance(base, dict) else None
+    default = base_repo.get("default_branch") if isinstance(base_repo, dict) else None
+    if required_string(default, "base.repo.default_branch") != base_ref:
+        return None, f"its base {base_ref} is not the default branch"
+    try:
+        comments, _ = load_review_guard().verdict_listing(request.repo, request.pr)
+    except Exception as error:  # noqa: BLE001 - no evidence, no close
+        return None, str(error)
+    reasons: list[str] = []
+    for commit in landed_commits(comments):
+        try:
+            why = landed_commit_holds(request, commit, head_sha, base_sha, query)
+        except GuardError as error:
+            why = str(error)
+        if why is None:
+            if pr_snapshot(request, query) != first:
+                raise GuardError("PR head or base moved during landed-commit proof; retry")
+            return f"commit {commit} on {base_ref} holds the change of head {head_sha}", ""
+        reasons.append(f"{commit}: {why}")
+    return None, "; ".join(reasons) or "no `content landed in commit <sha>` comment"
+
+
 def main(args: list[str], *, api_json: ApiJson = api_json) -> int:
     try:
         request = close_request(args)
@@ -936,6 +1125,12 @@ def main(args: list[str], *, api_json: ApiJson = api_json) -> int:
             detail = f"{detail}; no open-successor proof ({why})"
         except GuardError as error:
             detail = f"{detail}; open-successor proof unavailable: {error}"
+    if not proof:
+        try:
+            proof, why = landed_commit_evidence(request, query)
+            detail = f"{detail}; no landed-commit proof ({why})"
+        except GuardError as error:
+            detail = f"{detail}; landed-commit proof unavailable: {error}"
     if proof:
         print(f"pr-close-guard: allowing PR #{request.pr}: {proof}", file=sys.stderr)
         return 0
