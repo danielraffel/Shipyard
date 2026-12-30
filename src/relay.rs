@@ -922,7 +922,9 @@ fn pending_step(digest: &PrDigest) -> Option<String> {
     if pending.live {
         return Some(pending.waiting(Utc::now()));
     }
-    (!actionable_now(digest).is_empty()).then(|| pending.recovery())
+    // Expiry cannot unlock a queued head. Keep reporting the live queue
+    // state until the head leaves, then recheck the need for recovery.
+    (!digest.in_queue && !actionable_now(digest).is_empty()).then(|| pending.recovery())
 }
 
 /// The one line delivered for a batch of `events`. `steward_next` is the

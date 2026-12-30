@@ -3147,6 +3147,44 @@ fn pending_head_owns_a_red_pr_until_expiry_or_push() {
 }
 
 #[test]
+fn an_expired_pending_head_is_recovered_only_after_queue_exit() {
+    let mut pr = Pr::open(1);
+    pr.comments.push((
+        format!(
+            "pending-head: lane-a {HEAD_B} until 2026-12-21T01:00Z reason=needs-host gate=macos"
+        ),
+        "2026-12-21T00:00:00Z".to_owned(),
+    ));
+    let expiry = "2026-12-21T01:00:00Z".parse().unwrap();
+    for (held, dirty) in [(true, false), (false, true), (true, true)] {
+        let mut current = pr.clone();
+        current.in_queue = true;
+        if held {
+            current.comments.push(verdict("HOLD", HEAD_A));
+        }
+        if dirty {
+            current.merge = "DIRTY";
+        }
+        let queued = summarize(Some(&current.node()), "main", &gates(), expiry);
+        assert!(!queued.pending_head.as_ref().unwrap().live);
+        for message in [
+            next_step(&queued, 1),
+            render_message(REPO, 1, &queued, &[], None),
+        ] {
+            assert!(message.contains("Do not push"), "{message}");
+            assert!(!message.contains("Claim the PR"), "{message}");
+        }
+        current.in_queue = false;
+        let outside = summarize(Some(&current.node()), "main", &gates(), expiry);
+        let next = render_message(REPO, 1, &outside, &[], None);
+        assert!(
+            next.contains("Claim the PR") && next.contains(HEAD_B),
+            "{next}"
+        );
+    }
+}
+
+#[test]
 fn the_digest_reads_a_claim_with_a_note_and_a_minute_time() {
     // Generous-Corp/vellum#462, verbatim: the note and the minute time are
     // how people write claims, and the relay ignored this one.
