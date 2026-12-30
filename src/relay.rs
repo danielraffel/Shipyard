@@ -865,6 +865,10 @@ pub(crate) fn next_step(digest: &PrDigest, pr: u64) -> String {
                 'repaired: ... at <sha>'"
             .to_owned();
     }
+    // The queue judges the group. A red head check only needs repair after ejection.
+    if digest.in_queue {
+        return "already in the merge queue. The relay will report any change.".to_owned();
+    }
     if digest.checks == Checks::Failure {
         return format!(
             "required check(s) red at your head ({}): run shipyard diagnose --pr {pr}; fix with a \
@@ -875,9 +879,6 @@ pub(crate) fn next_step(digest: &PrDigest, pr: u64) -> String {
                 digest.red.join(",")
             }
         );
-    }
-    if digest.in_queue {
-        return "already in the merge queue. The relay will report any change.".to_owned();
     }
     if digest.verdict.as_deref() == Some("APPROVE") && digest.checks == Checks::Success {
         return "Approved and green. The steward may still hold this PR if it carries commits \
@@ -906,7 +907,7 @@ fn pending_step(digest: &PrDigest) -> Option<String> {
 }
 
 /// The one line delivered for a batch of `events`. `steward_next` is the
-/// steward tick's `next_action` for this head, when fresh.
+/// steward tick's `next_action` for this head, when fresh and still applicable.
 pub(crate) fn render_message(
     repo: &str,
     pr: u64,
@@ -920,14 +921,10 @@ pub(crate) fn render_message(
         .collect::<Vec<_>>()
         .join("; ");
     let next = pending_step(digest).unwrap_or_else(|| {
-        if digest.in_queue {
-            next_step(digest, pr)
-        } else {
-            steward_next.map_or_else(
-                || next_step(digest, pr),
-                |text| format!("(steward) {}", text.trim()),
-            )
-        }
+        steward_next.map_or_else(
+            || next_step(digest, pr),
+            |text| format!("(steward) {}", text.trim()),
+        )
     });
     let verdict = digest.verdict.as_deref().unwrap_or("none");
     let text = format!(
@@ -1122,7 +1119,47 @@ pub(crate) fn wait_alias(field: &str) -> bool {
         })
 }
 
-pub(crate) type StewardAction = (String, String, bool);
+/// A cached instruction and the state the steward observed at that head.
+#[derive(Clone, Debug)]
+pub(crate) struct StewardAction {
+    head: String,
+    pub(crate) text: String,
+    actionable: bool,
+    blocked_on: Option<String>,
+}
+
+impl StewardAction {
+    /// Queue entry can invalidate admission and repair advice without changing
+    /// the head. Only reuse instructions about the queue itself or a hold.
+    fn guidance_for(&self, digest: &PrDigest) -> Option<&str> {
+        if self.head != digest.head {
+            return None;
+        }
+        if !digest.in_queue {
+            return Some(&self.text);
+        }
+        // Preserve the live conditions that outrank queue status in next_step.
+        if digest.terminal() || digest.merge == "DIRTY" || digest.verdict.as_deref() == Some("HOLD")
+        {
+            return None;
+        }
+        let token = self.blocked_on.as_deref()?;
+        let kind = token.split_once(':').map_or(token, |(kind, _)| kind);
+        matches!(
+            kind,
+            "queued"
+                | "admitted"
+                | "owner_decision"
+                | "excluded_label"
+                | "provenance_blocked"
+                | "defect_fix_removal_pending"
+                | "merge_group_stalled"
+                | "merge_group_failed"
+                | "merge_group_never_started"
+        )
+        .then_some(self.text.as_str())
+    }
+}
 
 /// The steward's per-pass report, reduced to what the relay reuses: for each
 /// pull request, the head it judged and its `next_action`.
@@ -1149,7 +1186,15 @@ pub(crate) fn steward_next_actions(report: &Value) -> BTreeMap<u64, StewardActio
                 let actionable = pr["error"].is_null()
                     && (matches!(actor, Some("author" | "repair" | "owner"))
                         || pr.pointer("/next_action/stop").and_then(Value::as_bool) == Some(true));
-                out.insert(number, (head.to_owned(), action.to_owned(), actionable));
+                out.insert(
+                    number,
+                    StewardAction {
+                        head: head.to_owned(),
+                        text: action.to_owned(),
+                        actionable,
+                        blocked_on: pr["blocked_on"].as_str().map(str::to_owned),
+                    },
+                );
             }
         }
     }

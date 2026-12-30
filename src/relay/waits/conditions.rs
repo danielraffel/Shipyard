@@ -410,7 +410,9 @@ pub(super) fn pr_outcome(
         )),
         ("OPEN", false, PrState::Actionable)
             if node["isDraft"] == false
-                && action.is_some_and(|a| a.2 && !a.0.is_empty() && node["headRefOid"] == a.0) =>
+                && action.is_some_and(|a| {
+                    a.actionable && !a.head.is_empty() && node["headRefOid"] == a.head
+                }) =>
         {
             met("is actionable")
         }
@@ -447,7 +449,12 @@ mod tests {
         let open = json!({"state":"OPEN","merged":false,"headRefOid":"a","isDraft":false});
         for (head, actionable, met) in [("b", true, false), ("a", true, true), ("a", false, false)]
         {
-            let action = (head.to_owned(), String::new(), actionable);
+            let action = crate::relay::StewardAction {
+                head: head.to_owned(),
+                text: String::new(),
+                actionable,
+                blocked_on: None,
+            };
             let found = pr_outcome("o/r#7", &open, PrState::Actionable, Some(&action));
             assert_eq!(found != Some(Finding::Open), met, "{found:?}");
         }

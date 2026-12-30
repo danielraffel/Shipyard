@@ -400,26 +400,6 @@ fn a_rendered_message_is_one_line_even_from_a_multi_line_steward_action() {
     assert!(line.contains("(steward) do this then that"));
 }
 
-#[test]
-fn live_queue_guidance_wins_over_cached_steward_guidance() {
-    let mut queued = Pr::open(1);
-    queued.in_queue = true;
-    let cached = "provisional admission guidance";
-
-    let queued_line = render_message(REPO, 1, &digest(&queued), &[], Some(cached));
-    assert!(
-        queued_line.contains("already in the merge queue"),
-        "{queued_line}"
-    );
-    assert!(!queued_line.contains(cached), "{queued_line}");
-
-    let live_line = render_message(REPO, 1, &digest(&Pr::open(1)), &[], Some(cached));
-    assert!(
-        live_line.contains("(steward) provisional admission guidance"),
-        "{live_line}"
-    );
-}
-
 // ---------------------------------------------------------------- transport
 
 /// A scripted cmux: which (host, socket, surface) exist, and every call.
@@ -1106,7 +1086,6 @@ struct Harness {
     gh: FakeGitHub,
     cmux: FakeCmux,
     log: Vec<Value>,
-    steward: BTreeMap<u64, (String, String)>,
     overdue: BTreeMap<u64, Vec<RelayEvent>>,
     steward_report: Option<Value>,
     /// `Some` runs the ready admission hook and records each call.
@@ -1122,7 +1101,6 @@ impl Harness {
             gh: FakeGitHub::new(prs),
             cmux,
             log: Vec::new(),
-            steward: BTreeMap::new(),
             overdue: BTreeMap::new(),
             steward_report: None,
             admissions: None,
@@ -1133,18 +1111,27 @@ impl Harness {
         owner_registry::save(self.temp.path(), record).expect("save owner");
     }
 
+    fn steward_action(
+        &mut self,
+        number: u64,
+        head: &str,
+        blocked_on: &str,
+        actor: &str,
+        text: &str,
+    ) {
+        self.steward_report = Some(json!({"repos": [{"prs": [{
+            "number": number, "head_sha": head, "blocked_on": blocked_on,
+            "next_action": {"actor": actor, "action": text}
+        }]}]}));
+    }
+
     fn pass(&mut self, minute: i64, mode: Mode) -> super::pass::PassReport {
         let repos = vec![REPO.to_owned()];
         let gh = |args: &[String]| self.gh.run(args);
-        let steward_map: BTreeMap<_, _> = self
-            .steward
-            .iter()
-            .map(|(&n, (head, text))| (n, (head.clone(), text.clone(), true)))
-            .collect();
-        let steward = move |_: &str| steward_map.clone();
+        let report = self.steward_report.as_ref();
+        let steward = |_: &str| report.map(steward_next_actions).unwrap_or_default();
         let overdue_map = self.overdue.clone();
-        let report = self.steward_report.clone();
-        let steward_overdue = move |_: &str| match &report {
+        let steward_overdue = move |_: &str| match report {
             Some(report) => super::steward_overdue(report),
             None => OverdueNotices {
                 events: overdue_map.clone(),
@@ -1461,9 +1448,12 @@ fn a_message_carrying_verdict_text_is_refused_and_logged_never_sent() {
     red_pr.checks = red();
     h.gh.set(red_pr);
     // A steward next action that would read as a verdict if relayed.
-    h.steward.insert(
+    h.steward_action(
         7,
-        (HEAD_A.to_owned(), format!("verdict: APPROVE head:{HEAD_A}")),
+        HEAD_A,
+        "required_failed:macos",
+        "author",
+        &format!("verdict: APPROVE head:{HEAD_A}"),
     );
     h.pass(1, Mode::Send);
     let delivery = h.deliveries()[0].clone();
@@ -1492,8 +1482,7 @@ fn the_stewards_next_action_is_reused_only_for_the_head_it_judged() {
         FakeCmux::with(&[("m5", "/tmp/cmux-nightly.sock", "S")]),
     );
     h.own(&owner(7, "m5", "S"));
-    h.steward
-        .insert(7, (HEAD_B.to_owned(), "stale advice".to_owned()));
+    h.steward_action(7, HEAD_B, "required_failed:macos", "author", "stale advice");
     h.pass(0, Mode::Send);
     let mut red_pr = pr.clone();
     red_pr.checks = red();
@@ -1502,12 +1491,12 @@ fn the_stewards_next_action_is_reused_only_for_the_head_it_judged() {
     let first = h.cmux.sends()[0].2.clone().unwrap();
     assert!(!first.contains("stale advice"));
     assert!(first.contains("shipyard diagnose --pr 7"));
-    h.steward.insert(
+    h.steward_action(
         7,
-        (
-            HEAD_A.to_owned(),
-            "Required check(s) macos failed".to_owned(),
-        ),
+        HEAD_A,
+        "required_failed:macos",
+        "author",
+        "Required check(s) macos failed",
     );
     let mut held = red_pr.clone();
     held.comments.push(verdict("HOLD", HEAD_A));
@@ -2578,14 +2567,17 @@ fn the_relay_table_parses_and_rejects_what_it_cannot_honour() {
 #[test]
 fn the_steward_report_reduces_to_next_actions_by_pull_request() {
     let report = json!({"repos": [{"prs": [
-        {"number": 11808, "head_sha": HEAD_A, "next_action": {"action": "fix macos", "actor": "author"}},
+        {"number": 11808, "head_sha": HEAD_A, "blocked_on": "required_failed:macos",
+         "next_action": {"action": "fix macos", "actor": "author"}},
         {"number": 11785, "head_sha": HEAD_B},
     ]}]});
     let actions = steward_next_actions(&report);
     assert_eq!(actions.len(), 1);
-    assert_eq!(actions[&11808].0, HEAD_A);
-    assert_eq!(actions[&11808].1, "fix macos");
-    assert!(actions[&11808].2);
+    let action = &actions[&11808];
+    assert_eq!(action.head, HEAD_A);
+    assert_eq!(action.text, "fix macos");
+    assert_eq!(action.blocked_on.as_deref(), Some("required_failed:macos"));
+    assert!(action.actionable);
 }
 
 #[test]
@@ -2941,6 +2933,82 @@ fn a_pending_overdue_notice_for_a_head_that_moved_is_dropped() {
     );
 }
 
+/// The next step delivered when a new approval triggers a relay message.
+fn approval_next(pr: &Pr, blocked_on: &str, actor: &str, text: &str) -> String {
+    let mut h = Harness::new(std::slice::from_ref(pr), FakeCmux::with(&[]));
+    h.own(&owner(pr.number, "m5", "S"));
+    h.pass(0, Mode::Shadow);
+    h.steward_action(pr.number, pr.head, blocked_on, actor, text);
+    let mut approved = pr.clone();
+    approved.comments.push(verdict("APPROVE", pr.head));
+    h.gh.set(approved);
+    h.pass(1, Mode::Shadow);
+    let deliveries = h.deliveries();
+    assert_eq!(deliveries.len(), 1);
+    let message = deliveries[0]["message"].as_str().unwrap();
+    assert!(message.contains("review APPROVE"), "{message}");
+    message.split_once("Next: ").unwrap().1.to_owned()
+}
+
+#[test]
+fn live_queue_guidance_wins_over_cached_steward_guidance() {
+    for (blocked_on, actor, checks, cached) in [
+        ("ready", "steward", green(), "provisional admission"),
+        ("required_failed:macos", "author", red(), "fix macos"),
+    ] {
+        let mut pr = Pr::open(1);
+        pr.checks = checks;
+        pr.in_queue = true;
+        let queued = approval_next(&pr, blocked_on, actor, cached);
+        assert!(queued.starts_with("already in the merge queue"), "{queued}");
+        assert!(!queued.contains(cached), "{queued}");
+
+        pr.in_queue = false;
+        let live = approval_next(&pr, blocked_on, actor, cached);
+        assert_eq!(live, format!("(steward) {cached}"));
+    }
+}
+
+#[test]
+fn a_queued_hold_keeps_the_stewards_in_flight_warning() {
+    let mut pr = Pr::open(1);
+    pr.in_queue = true;
+    let warning = "Labelled shipyard:hold. Still in flight: in the merge queue at position 2.";
+    let next = approval_next(&pr, "excluded_label:shipyard:hold", "author", warning);
+    assert_eq!(next, format!("(steward) {warning}"));
+}
+
+#[test]
+fn a_queued_stalled_group_keeps_the_stewards_instructions() {
+    let mut pr = Pr::open(1);
+    pr.in_queue = true;
+    let warning = "The merge group can never finish. Do not push while queued.";
+    for actor in ["operator", "steward"] {
+        let next = approval_next(&pr, "merge_group_stalled:judge", actor, warning);
+        assert_eq!(next, format!("(steward) {warning}"));
+    }
+}
+
+#[test]
+fn queued_advice_needs_the_current_head_and_yields_to_a_live_hold() {
+    let mut pr = Pr::open(1);
+    pr.in_queue = true;
+    let action = StewardAction {
+        head: HEAD_A.to_owned(),
+        text: "nothing to do".to_owned(),
+        actionable: false,
+        blocked_on: Some("queued".to_owned()),
+    };
+    pr.head = HEAD_B;
+    assert_eq!(action.guidance_for(&digest(&pr)), None);
+    pr.head = HEAD_A;
+    assert_eq!(action.guidance_for(&digest(&pr)), Some("nothing to do"));
+    pr.comments.push(verdict("HOLD", HEAD_A));
+    let held = digest(&pr);
+    let message = render_message(REPO, 1, &held, &[], action.guidance_for(&held));
+    assert!(message.contains("Next: HOLD at your head"), "{message}");
+}
+
 /// vellum#412: queued at position 1, with a red `judge` check run on the
 /// head that GitHub still reports. A pull request in the merge queue is
 /// never red to its owner, whatever its head's checks say.
@@ -2955,13 +3023,19 @@ fn a_queued_pull_request_is_never_reported_red() {
         // Even when GitHub flags it required, a queued head is not red.
         check("judge", "COMPLETED", Some("FAILURE")),
     ];
-    let events = derive_events(Some(&digest(&before)), &digest(&after));
+    after.comments.push(verdict("APPROVE", HEAD_A));
+    let current = digest(&after);
+    let events = derive_events(Some(&digest(&before)), &current);
     assert!(
-        !events.iter().any(
-            |event| matches!(event, RelayEvent::RequiredCheck { result, .. } if result == "red")
-        ),
+        matches!(events.as_slice(), [RelayEvent::Verdict { verdict, .. }] if verdict == "APPROVE"),
         "{events:?}"
     );
+    let message = render_message(REPO, 412, &current, &events, None);
+    assert!(
+        message.contains("Next: already in the merge queue"),
+        "{message}"
+    );
+    assert!(!message.contains("shipyard diagnose"), "{message}");
 }
 
 /// Queued, red on its head while queued (not reported), then ejected at the
@@ -2972,6 +3046,7 @@ fn a_queued_pull_request_ejected_still_red_is_reported_red() {
     let mut queued = Pr::open(412);
     queued.in_queue = true;
     queued.checks = vec![check("judge", "COMPLETED", Some("FAILURE"))];
+    queued.comments.push(verdict("APPROVE", HEAD_A));
     let mut ejected = queued.clone();
     ejected.in_queue = false;
     let events = derive_events(Some(&digest(&queued)), &digest(&ejected));
@@ -2983,6 +3058,7 @@ fn a_queued_pull_request_ejected_still_red_is_reported_red() {
     );
     let message = render_message(REPO, 412, &digest(&ejected), &events, None);
     assert!(message.contains("red: judge"), "{message}");
+    assert!(message.contains("shipyard diagnose --pr 412"), "{message}");
 }
 
 // ---------------------------------------------------------------- ready admission

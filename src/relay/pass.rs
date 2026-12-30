@@ -87,7 +87,7 @@ pub(crate) struct RelayState {
     pub(crate) sentinel_unreachable_hosts: BTreeSet<String>,
 }
 
-/// The steward's `next_action` per pull request (head, text), for a repo.
+/// The steward's `next_action` and blocker per pull request, for a repo.
 pub(crate) type StewardActions<'a> = dyn Fn(&str) -> BTreeMap<u64, super::StewardAction> + 'a;
 
 /// The steward's overdue rows per pull request, as relay events, for a repo.
@@ -119,7 +119,7 @@ pub(crate) struct PassInput<'a> {
     pub(crate) now: DateTime<Utc>,
     pub(crate) gh: Gh<'a>,
     pub(crate) runner: &'a dyn CmuxRunner,
-    /// The steward's `next_action` per pull request (head, text), by repo.
+    /// The steward's `next_action` and blocker per pull request, by repo.
     pub(crate) steward: &'a StewardActions<'a>,
     /// The steward's overdue rows (dwell limits) per pull request, by repo.
     pub(crate) steward_overdue: &'a StewardOverdue<'a>,
@@ -544,8 +544,7 @@ fn run_repo(
         }
         let steward_next = steward
             .get(number)
-            .filter(|action| action.0 == digest.head)
-            .map(|action| action.1.as_str());
+            .and_then(|action| action.guidance_for(&digest));
         let tracked_key = key(repo, *number);
         let tracked = state.prs.get_mut(&tracked_key).expect("tracked PR");
         let owner = dwell_owner(input, tracked, node.as_ref());
