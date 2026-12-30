@@ -841,6 +841,23 @@ pub(crate) fn summarize(
     }
 }
 
+// GitHub locks the queued head even when a live blocker needs attention.
+fn queued_blocker(digest: &PrDigest) -> Option<String> {
+    if !digest.in_queue {
+        return None;
+    }
+    let reason = match (digest.verdict.as_deref(), digest.merge.as_str()) {
+        (Some("HOLD"), "DIRTY") => format!("HOLD at your head and conflicts with {}", digest.base),
+        (Some("HOLD"), _) => "HOLD at your head".to_owned(),
+        (_, "DIRTY") => format!("conflicts with {}", digest.base),
+        _ => return None,
+    };
+    Some(format!(
+        "{reason}. Still in the merge queue. Do not push or merge the base while queued. \
+         Recheck the head and blocker after queue exit."
+    ))
+}
+
 /// The next step for the owner, in the register `pr_relay.py` established.
 pub(crate) fn next_step(digest: &PrDigest, pr: u64) -> String {
     if digest.state == "MERGED" {
@@ -851,6 +868,12 @@ pub(crate) fn next_step(digest: &PrDigest, pr: u64) -> String {
     }
     if let Some(next) = pending_step(digest) {
         return next;
+    }
+    // The queue judges the group. A red head check matters only after ejection.
+    if digest.in_queue {
+        return queued_blocker(digest).unwrap_or_else(|| {
+            "already in the merge queue. The relay will report any change.".to_owned()
+        });
     }
     if digest.merge == "DIRTY" {
         return format!(
@@ -875,9 +898,6 @@ pub(crate) fn next_step(digest: &PrDigest, pr: u64) -> String {
                 digest.red.join(",")
             }
         );
-    }
-    if digest.in_queue {
-        return "already in the merge queue. The relay will report any change.".to_owned();
     }
     if digest.verdict.as_deref() == Some("APPROVE") && digest.checks == Checks::Success {
         return "Approved and green. The steward may still hold this PR if it carries commits \
