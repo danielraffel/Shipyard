@@ -4846,7 +4846,8 @@ and push; dispatching the workflow is not offered.
   `HOLD_LABELS` (`shipyard:hold`, `shipyard:no-auto-merge`) deny admission:
   `classify_pr` returns `ExcludedLabel` (after the opt-out label, before queue
   position) so no enqueue, exact-head merge, native arm or backstop arm happens
-  while one is attached, and removing the label admits the PR on the next pass.
+  while one is attached. After label removal, the steward can recheck admission.
+  Other guards still apply.
   The set lives in `excluded_admission_label` in `src/merge_steward.rs`, which
   the `blocked_on` report reads too. A held PR reads `excluded_label:<label>`,
   never `merge_state:DIRTY` or `required_failed`, so the steward never routes
@@ -5516,16 +5517,20 @@ and `invalid_merge_commit` is never re-enqueued on the same head. Refusals
 read `ejected_same_head:<cause>:needs_new_head`: push a fix, or for
 `invalid_merge_commit`/`merge_conflict` merge the base once and push once. The
 same `[auto_merge]` table holds `generated_paths` (globs) and
-`generated_path_batch_guard`: a head that changes a generated path a queued entry
-also changes waits as `generated_path_batch:#<n>` (no error, nothing to do; it
-arms on the next pass after `#<n>` leaves), and `red_check_outranks_pending`,
-under which a red required check reports `blocked_on=required_failed` while others still run (admission and recovery still wait for a settled head).
+`generated_path_batch_guard`. If a head and queued entry `#<n>` change the same
+generated path, the head waits as `generated_path_batch:#<n>` (no error, nothing to do).
+After `#<n>` leaves the queue, the steward can recheck admission. Other guards
+still apply. With `[auto_merge] red_check_outranks_pending`, a red required check
+reports `blocked_on=required_failed` while others still run (admission and
+recovery still wait for a settled head).
 `[auto_merge] must_not_be_red` (check names, default none): an approved head on
 which a named check that is not required is red is not enqueued. It reads
 `must_not_be_red:<checks>` for the repair lane, with the job's link in
 `next_action`; fix it, or rerun it, since a pass clears it. An unfinished one
 reads `must_not_be_red_running:<checks>` for at most
-`must_not_be_red_wait_minutes` (default 30), then the head is enqueued with
+`must_not_be_red_wait_minutes` (default 30) per run. Once all unfinished named
+checks reach the limit, the steward can recheck admission. Other guards still apply.
+If the steward enqueues the head despite those unfinished checks, it reports
 `unfinished_not_waited_for:<checks>`. A failure stands until a rerun has
 passed, however long the rerun is pending. An absent check has no effect.
 The pass's JSON report shows the setting it read as `repos[].must_not_be_red`.
@@ -5551,11 +5556,11 @@ queue with a head that contains the base tip; otherwise it waits as
 rebuilds it; do not push to it). When an entry lands ahead of it the steward
 removes only its own entry (`dequeued_solo_entry:<k>_ahead`); an entry behind
 it is reported as `solo_entry_shared_batch_risk` and never touched. Nothing to
-do for a held row: it is admitted once the solo pull request merges or the
-hold ends (a solo entry the queue ejects ends it on the next pass), and the
-`solo_entry` line of the report says which
-(`HOLD RELEASED`, `RELEASE WINDOW EXPIRED`). The named fix for a confirmed red
-base is not held. See `docs/automated-draining.md` "Solo entry".
+do for a held row. Once the solo pull request merges or the hold otherwise
+ends, the steward can recheck admission. Other guards still apply. If the
+queue ejects the solo entry, the hold ends on the next pass. The `solo_entry`
+line reports `HOLD RELEASED` or `RELEASE WINDOW EXPIRED`. The named fix for a
+confirmed red base is not held. See `docs/automated-draining.md` "Solo entry".
 
 **A flake that ejected several approved pull requests is re-enqueued once.**
 When the same failing test signature (each failing required check with the

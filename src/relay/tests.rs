@@ -400,6 +400,26 @@ fn a_rendered_message_is_one_line_even_from_a_multi_line_steward_action() {
     assert!(line.contains("(steward) do this then that"));
 }
 
+#[test]
+fn live_queue_guidance_wins_over_cached_steward_guidance() {
+    let mut queued = Pr::open(1);
+    queued.in_queue = true;
+    let cached = "provisional admission guidance";
+
+    let queued_line = render_message(REPO, 1, &digest(&queued), &[], Some(cached));
+    assert!(
+        queued_line.contains("already in the merge queue"),
+        "{queued_line}"
+    );
+    assert!(!queued_line.contains(cached), "{queued_line}");
+
+    let live_line = render_message(REPO, 1, &digest(&Pr::open(1)), &[], Some(cached));
+    assert!(
+        live_line.contains("(steward) provisional admission guidance"),
+        "{live_line}"
+    );
+}
+
 // ---------------------------------------------------------------- transport
 
 /// A scripted cmux: which (host, socket, surface) exist, and every call.

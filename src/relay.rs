@@ -920,10 +920,14 @@ pub(crate) fn render_message(
         .collect::<Vec<_>>()
         .join("; ");
     let next = pending_step(digest).unwrap_or_else(|| {
-        steward_next.map_or_else(
-            || next_step(digest, pr),
-            |text| format!("(steward) {}", text.trim()),
-        )
+        if digest.in_queue {
+            next_step(digest, pr)
+        } else {
+            steward_next.map_or_else(
+                || next_step(digest, pr),
+                |text| format!("(steward) {}", text.trim()),
+            )
+        }
     });
     let verdict = digest.verdict.as_deref().unwrap_or("none");
     let text = format!(

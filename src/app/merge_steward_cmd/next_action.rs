@@ -814,10 +814,10 @@ fn code_owners_move(kind: &str, facts: &Facts<'_>) -> Option<NextAction> {
         "waiting_code_owner" => NextAction::stop(
             Actor::Owner,
             format!(
-                "Green and approved; the base requires a code-owner review and no code owner \
-                 ({}) has approved this exact head. The steward notified them once and admits \
-                 the head on the pass after one approves. Stop and report; do not push, do not \
-                 label it {OWNER_DECISION_LABEL}.",
+                "Green and approved. The base requires a code-owner review and no code owner \
+                 ({}) has approved this exact head. The steward notified them once. After \
+                 one approves, the steward can recheck admission. Other guards still apply. \
+                 Stop and report. Do not push or label it {OWNER_DECISION_LABEL}.",
                 arg.replace('+', ", ")
             ),
         ),
@@ -1202,7 +1202,10 @@ fn excluded_label(label: &str, repo: &str, number: u64) -> NextAction {
     } else if label.to_ascii_lowercase().starts_with(PARKED_LABEL_PREFIX) {
         NextAction::stop(
             Actor::Owner,
-            format!("Labelled {label}: parked. Stop; it lands when the owner unparks it."),
+            format!(
+                "Labelled {label}: parked. Stop. After the owner unparks it, the steward can \
+                 recheck admission. Other guards still apply."
+            ),
         )
     } else if label.eq_ignore_ascii_case(NO_AUTO_MERGE_LABEL) {
         // The opt-out hold names what it waits for in `hold-condition:` lines;
@@ -1619,6 +1622,23 @@ mod tests {
             assert!(next.stop, "{token}");
             assert!(next.actionable(), "{token}");
             assert!(next.action.contains(needle), "{token}: {next:?}");
+        }
+    }
+
+    #[test]
+    fn code_owner_approval_and_unparking_leave_admission_to_the_steward() {
+        for (token, detail) in [
+            ("waiting_code_owner:alice+bob", "no code owner (alice, bob)"),
+            ("excluded_label:PARKED/windows", "the owner unparks it"),
+        ] {
+            let next = next(token, None, true, "CLEAN");
+            assert_eq!(next.actor, Actor::Owner, "{token}");
+            assert!(next.stop, "{token}");
+            assert!(next.action.contains(detail), "{next:?}");
+            assert!(next.action.contains("can recheck admission"), "{next:?}");
+            assert!(next.action.contains("Other guards still apply"), "{next:?}");
+            assert!(!next.action.contains("admits"), "{next:?}");
+            assert!(!next.action.contains("lands"), "{next:?}");
         }
     }
 
