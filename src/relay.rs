@@ -922,9 +922,16 @@ fn pending_step(digest: &PrDigest) -> Option<String> {
     if pending.live {
         return Some(pending.waiting(Utc::now()));
     }
-    // Expiry cannot unlock a queued head. Keep reporting the live queue
-    // state until the head leaves, then recheck the need for recovery.
-    (!digest.in_queue && !actionable_now(digest).is_empty()).then(|| pending.recovery())
+    // Expiry cannot unlock a queued head. Return a step here so a cached
+    // recovery instruction cannot take precedence in render_message.
+    if digest.in_queue {
+        return Some(queued_blocker(digest).unwrap_or_else(|| {
+            "The pending claim expired in the merge queue. Do not push while queued. \
+             Recheck the head and claim after queue exit."
+                .to_owned()
+        }));
+    }
+    (!actionable_now(digest).is_empty()).then(|| pending.recovery())
 }
 
 /// The one line delivered for a batch of `events`. `steward_next` is the

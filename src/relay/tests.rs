@@ -3156,9 +3156,10 @@ fn an_expired_pending_head_is_recovered_only_after_queue_exit() {
         "2026-12-21T00:00:00Z".to_owned(),
     ));
     let expiry = "2026-12-21T01:00:00Z".parse().unwrap();
-    for (held, dirty) in [(true, false), (false, true), (true, true)] {
+    for (held, dirty) in [(true, false), (false, true), (true, true), (false, false)] {
         let mut current = pr.clone();
         current.in_queue = true;
+        current.checks = red();
         if held {
             current.comments.push(verdict("HOLD", HEAD_A));
         }
@@ -3170,9 +3171,11 @@ fn an_expired_pending_head_is_recovered_only_after_queue_exit() {
         for message in [
             next_step(&queued, 1),
             render_message(REPO, 1, &queued, &[], None),
+            render_message(REPO, 1, &queued, &[], Some("Claim the PR and push once")),
         ] {
             assert!(message.contains("Do not push"), "{message}");
             assert!(!message.contains("Claim the PR"), "{message}");
+            assert!(!message.contains("push once"), "{message}");
         }
         current.in_queue = false;
         let outside = summarize(Some(&current.node()), "main", &gates(), expiry);
