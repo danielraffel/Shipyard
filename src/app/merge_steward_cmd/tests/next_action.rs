@@ -703,6 +703,64 @@ fn actionable_wait_reads_verdicts_without_a_required_verdict_check() {
 
 #[cfg(unix)]
 #[test]
+fn approved_and_green_without_a_merge_queue_is_provisional() {
+    let temp = tempfile::tempdir().expect("temp");
+    let rollup = format!(
+        "{},{}",
+        check("macos", "SUCCESS", "2026-11-01T10:00:00Z"),
+        check("review-verdict", "SUCCESS", "2026-11-01T10:05:00Z")
+    );
+    let row = pr_row("OPEN", "main", "CLEAN", 3, &rollup);
+    let review = json!({
+        "id": 123, "login": "shipyard-review[bot]", "type": "Bot",
+        "state": "APPROVED", "commit_id": HEAD, "at": "2026-11-01T10:04:00Z"
+    });
+    let cases = format!(
+        r#"
+  # CARRIED_COMMITS and potentialMergeCommit disable shims that bypass the call log.
+  *"mergeQueue(branch"*) printf '%s' '{{"data":{{"repository":{{"mergeQueue":null}}}}}}' ;;
+  *"pulls/42/reviews"*) printf '%s\n' '{review}' ;;
+  *"BASE_REF_CHANGED_EVENT"*) printf '%s' '{no_base_changes}' ;;
+"#,
+        no_base_changes = crate::head_approval::base_change::NO_BASE_CHANGES,
+    );
+    let body = script(&temp.path().join("calls"), &row, "", &cases);
+    let (snapshot, calls) = read_snapshot(&temp, &body);
+    assert_eq!(snapshot["blocked_on"], "ready", "{snapshot:#}\n{calls}");
+    assert_eq!(
+        snapshot["required_contexts"],
+        json!(["macos (app_id=15368)", "review-verdict (app_id=15368)"])
+    );
+    assert_eq!(snapshot["actionable"], false);
+    assert_eq!(snapshot["next_action"]["actor"], "steward");
+    assert_eq!(snapshot["next_action"]["stop"], false);
+    let action = snapshot["next_action"]["action"].as_str().expect("action");
+    assert!(action.contains("may still hold"), "{action}");
+    assert!(!action.contains("next pass"), "{action}");
+
+    // Only the existing snapshot reads, including the approval and code owner checks.
+    let reads = [
+        ("pr view 42 ", 1),
+        ("api repos/owner/repo\n", 1),
+        ("rules/branches/main", 2),
+        ("branches/main/protection/required_status_checks", 1),
+        ("mergeQueue(branch", 1),
+        ("/check-runs?", 1),
+        ("contents/.shipyard/config.toml", 3),
+        ("isInMergeQueue", 1),
+        ("pulls/42/reviews", 1),
+        ("issues/42/comments", 1),
+        ("BASE_REF_CHANGED_EVENT", 1),
+    ];
+    let total = reads.iter().map(|(_, count)| count).sum::<usize>();
+    assert_eq!(calls.lines().count(), total, "{calls}");
+    for (read, count) in reads {
+        assert_eq!(calls.matches(read).count(), count, "{read}\n{calls}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn green_with_no_verdict_is_a_wait_not_an_action() {
     let temp = tempfile::tempdir().expect("temp");
     let log = temp.path().join("calls");

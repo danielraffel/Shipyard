@@ -919,8 +919,8 @@ fn someone_elses_move(kind: &str, facts: &Facts<'_>) -> Option<NextAction> {
         "ready" => NextAction::new(
             Actor::Steward,
             format!(
-                "Approved and green: the steward admits it on its next pass. Nothing to do: do \
-                 not push, do not arm, do not merge {base}."
+                "Approved and green. The steward may still hold this PR if it carries commits \
+                 from an unapproved PR. Nothing to do yet. Do not push, arm or merge {base}."
             ),
         ),
         "required_pending" if awaiting_reviewer(facts) => awaiting_reviewer_action(),
@@ -1668,6 +1668,21 @@ mod tests {
             assert!(next.action.contains("Nothing to do"), "{token}: {next:?}");
         }
         assert_eq!(next("admitted", None, true, "CLEAN").actor, Actor::Nobody);
+    }
+
+    #[test]
+    fn ready_leaves_the_final_decision_to_the_steward() {
+        for merge_queue in [false, true] {
+            let next = next("ready", None, merge_queue, "CLEAN");
+            assert_eq!(next.actor, Actor::Steward);
+            assert!(!next.actionable());
+            assert!(
+                next.action
+                    .contains("carries commits from an unapproved PR")
+            );
+            assert!(next.action.contains("Do not push, arm or merge main"));
+            assert!(!next.action.contains("admits it"));
+        }
     }
 
     #[test]
