@@ -794,7 +794,7 @@ fn approved_and_green_without_a_merge_queue_is_provisional() {
         let pr = &report["repos"][0]["prs"][0];
         assert_eq!(pr["number"], 42);
         assert_eq!(pr["head_sha"], HEAD);
-        let text = relay().remove(&42).expect("relay guidance").text;
+        let text = relay().remove(&42).expect("relay guidance").1;
         assert_eq!(pr["next_action"]["action"], text, "{pr:#}");
         (pr.clone(), text, calls)
     };
@@ -818,7 +818,7 @@ fn approved_and_green_without_a_merge_queue_is_provisional() {
     // has its normal budget and must not overwrite the previous tick.
     fs::write(&log, "").expect("reset calls");
     assert_provisional_snapshot(&temp, &body);
-    assert_eq!(relay().remove(&42).expect("prior refusal").text, guidance);
+    assert_eq!(relay().remove(&42).expect("prior refusal").1, guidance);
     let (cleared, guidance, calls) = apply(2);
     assert_eq!(cleared["blocked_on"], "admitted", "{cleared:#}\n{calls}");
     assert!(cleared["error"].is_null(), "{cleared:#}");
