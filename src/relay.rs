@@ -876,6 +876,9 @@ pub(crate) fn next_step(digest: &PrDigest, pr: u64) -> String {
             }
         );
     }
+    if digest.in_queue {
+        return "already in the merge queue. The relay will report any change.".to_owned();
+    }
     if digest.verdict.as_deref() == Some("APPROVE") && digest.checks == Checks::Success {
         return "Approved and green. The steward may still hold this PR if it carries commits \
                 from an unapproved PR. Nothing to do yet."

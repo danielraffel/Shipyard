@@ -3016,6 +3016,11 @@ fn approved_green_next_step_leaves_admission_to_the_steward() {
     let action = next_step(&digest(&pr), 12);
     assert!(action.contains("may still hold"), "{action}");
     assert!(!action.contains("will enqueue"), "{action}");
+
+    pr.in_queue = true;
+    let queued = next_step(&digest(&pr), 12);
+    assert!(queued.contains("already in the merge queue"), "{queued}");
+    assert!(!queued.contains("may still hold"), "{queued}");
 }
 
 #[test]

@@ -555,7 +555,7 @@ close anything. See [superseded-close.md](superseded-close.md).
 | `ejected_same_head:<cause>:needs_new_head` | The same, under the retry discipline ([Ejection guards](#ejection-guards)): `<cause>` is `failed_checks` with no infrastructure signature, `merge_conflict`, or `invalid_merge_commit`. Only a new head moves it; for `invalid_merge_commit` or `merge_conflict`, merge the base once and push once | author or repair lane |
 | `must_not_be_red:<checks>` | Approved, but a check the base names in `[auto_merge] must_not_be_red` is red on this head. It is not required, yet it keeps the head out of the merge queue. `blocked_detail` names it and its run, `next_action` links the job. See [Named checks](#named-checks-that-are-not-required) | repair lane: fix it and push once, or rerun it; a pass clears it |
 | `must_not_be_red_running:<checks>` | Approved, and a named check has not finished and has no uncleared failure. The steward waits `must_not_be_red_wait_minutes` (default 30), then enqueues the head anyway | CI (nothing to do) |
-| `generated_path_batch:#<n>` | Approved and green, but this head changes a generated path (`[auto_merge] generated_paths`) that queued entry `#<n>` also changes; `blocked_detail` names the shared paths. Not an error: the steward admits it on the first pass after `#<n>` leaves the queue | steward (nothing to do) |
+| `generated_path_batch:#<n>` | Approved and green, but this head changes a generated path (`[auto_merge] generated_paths`) that queued entry `#<n>` also changes; `blocked_detail` names the shared paths. Not an error: the steward rechecks it after `#<n>` leaves the queue and admits it only if all guards pass | steward (nothing to do) |
 | `waiting_full_test_tier`, `waiting_enqueue_requirements` | Admission waits on a deferred check tier or a GitHub requirement | CI |
 | `carries_unapproved_commits:#Q` | Approved and green, but carries commits of open pull request #Q, whose head is not approved; `blocked_detail` names the commits | Q's reviewer, or the author: drop Q's commits, or, when this head replaces Q, [close Q into it](superseded-close.md#closing-into-an-approved-open-successor-shipped-guard-only) |
 | `carried_commits_over_cap:#N`, `carried_commits_unreadable` | Whether the head carries unapproved commits could not be proven (an unapproved #N whose own diff is over 250 commits while P has more than 50 commits to probe and #N's head reaches a root of P's commits, or P's commits have more than 50 roots; for a P over 250 commits, an unapproved #N whose own commits are over 250, have more than 50 roots, or exceed P's 100 probes; or a failed read) | author, or next pass |
@@ -740,8 +740,9 @@ known_flaky_tests = []                    # names or `*` globs; empty by default
   GitHub's 3000-file limit only for a larger pull request). When the candidate
   changes a generated path it reads each queued entry's files; the first entry that changes the same path defers
   the candidate as `generated_path_batch:#<n>`, with no mutation and no error.
-  It is admitted on the first pass after `#<n>` leaves the queue. A file list
-  that cannot be read never admits (`steward_error`); one that is still
+  After `#<n>` leaves the queue, the steward rechecks the candidate and
+  admits it only if all guards pass. A file list that cannot be read
+  never admits (`steward_error`); one that is still
   incomplete after paging is compared by the other side's generated paths, so
   it can only defer. Two different files under one glob (two shards) do not
   collide; only the same path does. With no `generated_paths` the guard never
