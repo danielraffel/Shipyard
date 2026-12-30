@@ -814,10 +814,10 @@ fn code_owners_move(kind: &str, facts: &Facts<'_>) -> Option<NextAction> {
         "waiting_code_owner" => NextAction::stop(
             Actor::Owner,
             format!(
-                "Green and approved; the base requires a code-owner review and no code owner \
-                 ({}) has approved this exact head. The steward notified them once and admits \
-                 the head on the pass after one approves. Stop and report; do not push, do not \
-                 label it {OWNER_DECISION_LABEL}.",
+                "Green and approved. The base requires a code-owner review and no code owner \
+                 ({}) has approved this exact head. The steward notified them once. After \
+                 one approves, the steward can recheck admission. Other guards still apply. \
+                 Stop and report. Do not push or label it {OWNER_DECISION_LABEL}.",
                 arg.replace('+', ", ")
             ),
         ),
@@ -919,8 +919,8 @@ fn someone_elses_move(kind: &str, facts: &Facts<'_>) -> Option<NextAction> {
         "ready" => NextAction::new(
             Actor::Steward,
             format!(
-                "Approved and green: the steward admits it on its next pass. Nothing to do: do \
-                 not push, do not arm, do not merge {base}."
+                "Approved and green. The steward may still hold this PR if it carries commits \
+                 from an unapproved PR. Nothing to do yet. Do not push, arm or merge {base}."
             ),
         ),
         "required_pending" if awaiting_reviewer(facts) => awaiting_reviewer_action(),
@@ -977,8 +977,8 @@ fn someone_elses_move(kind: &str, facts: &Facts<'_>) -> Option<NextAction> {
             Actor::Steward,
             format!(
                 "Waits for queued {arg} to leave the merge queue: both change a generated \
-                 path{detail_suffix}. Nothing to do; the steward admits it on the next pass after \
-                 that. Do not push or merge {base} for this."
+                 path{detail_suffix}. Nothing to do. The steward rechecks admission after that. \
+                 Do not push or merge {base} for this."
             ),
         ),
         "revalidating" | "admission_pending" => NextAction::new(
@@ -1202,7 +1202,10 @@ fn excluded_label(label: &str, repo: &str, number: u64) -> NextAction {
     } else if label.to_ascii_lowercase().starts_with(PARKED_LABEL_PREFIX) {
         NextAction::stop(
             Actor::Owner,
-            format!("Labelled {label}: parked. Stop; it lands when the owner unparks it."),
+            format!(
+                "Labelled {label}: parked. Stop. After the owner unparks it, the steward can \
+                 recheck admission. Other guards still apply."
+            ),
         )
     } else if label.eq_ignore_ascii_case(NO_AUTO_MERGE_LABEL) {
         // The opt-out hold names what it waits for in `hold-condition:` lines;
@@ -1623,6 +1626,23 @@ mod tests {
     }
 
     #[test]
+    fn code_owner_approval_and_unparking_leave_admission_to_the_steward() {
+        for (token, detail) in [
+            ("waiting_code_owner:alice+bob", "no code owner (alice, bob)"),
+            ("excluded_label:PARKED/windows", "the owner unparks it"),
+        ] {
+            let next = next(token, None, true, "CLEAN");
+            assert_eq!(next.actor, Actor::Owner, "{token}");
+            assert!(next.stop, "{token}");
+            assert!(next.action.contains(detail), "{next:?}");
+            assert!(next.action.contains("can recheck admission"), "{next:?}");
+            assert!(next.action.contains("Other guards still apply"), "{next:?}");
+            assert!(!next.action.contains("admits"), "{next:?}");
+            assert!(!next.action.contains("lands"), "{next:?}");
+        }
+    }
+
+    #[test]
     fn a_hold_label_is_never_the_repair_lanes_move() {
         for token in [
             "excluded_label:shipyard:hold",
@@ -1668,6 +1688,21 @@ mod tests {
             assert!(next.action.contains("Nothing to do"), "{token}: {next:?}");
         }
         assert_eq!(next("admitted", None, true, "CLEAN").actor, Actor::Nobody);
+    }
+
+    #[test]
+    fn ready_leaves_the_final_decision_to_the_steward() {
+        for merge_queue in [false, true] {
+            let next = next("ready", None, merge_queue, "CLEAN");
+            assert_eq!(next.actor, Actor::Steward);
+            assert!(!next.actionable());
+            assert!(
+                next.action
+                    .contains("carries commits from an unapproved PR")
+            );
+            assert!(next.action.contains("Do not push, arm or merge main"));
+            assert!(!next.action.contains("admits it"));
+        }
     }
 
     #[test]

@@ -2921,6 +2921,31 @@ fn a_pending_overdue_notice_for_a_head_that_moved_is_dropped() {
     );
 }
 
+#[test]
+fn repairs_wait_for_queue_exit_even_if_the_head_has_a_hold_and_a_conflict() {
+    for (held, dirty) in [(true, false), (false, true), (true, true)] {
+        let mut pr = Pr::open(1);
+        pr.in_queue = true;
+        if held {
+            pr.comments.push(verdict("HOLD", HEAD_A));
+        }
+        if dirty {
+            pr.merge = "DIRTY";
+        }
+        let queued = next_step(&digest(&pr), 1);
+        assert_eq!(queued.contains("HOLD at your head"), held, "{queued}");
+        assert_eq!(queued.contains("conflicts with main"), dirty, "{queued}");
+        assert!(queued.contains("Do not push"), "{queued}");
+        assert!(!queued.contains("push once"), "{queued}");
+        assert!(!queued.contains("merge origin/"), "{queued}");
+
+        pr.in_queue = false;
+        let ejected = next_step(&digest(&pr), 1);
+        assert!(ejected.contains("push once"), "{ejected}");
+        assert!(!ejected.contains("while queued"), "{ejected}");
+    }
+}
+
 /// vellum#412: queued at position 1, with a red `judge` check run on the
 /// head that GitHub still reports. A pull request in the merge queue is
 /// never red to its owner, whatever its head's checks say.
@@ -2935,13 +2960,19 @@ fn a_queued_pull_request_is_never_reported_red() {
         // Even when GitHub flags it required, a queued head is not red.
         check("judge", "COMPLETED", Some("FAILURE")),
     ];
-    let events = derive_events(Some(&digest(&before)), &digest(&after));
+    after.comments.push(verdict("APPROVE", HEAD_A));
+    let current = digest(&after);
+    let events = derive_events(Some(&digest(&before)), &current);
     assert!(
-        !events.iter().any(
-            |event| matches!(event, RelayEvent::RequiredCheck { result, .. } if result == "red")
-        ),
+        matches!(events.as_slice(), [RelayEvent::Verdict { verdict, .. }] if verdict == "APPROVE"),
         "{events:?}"
     );
+    let message = render_message(REPO, 412, &current, &events, None);
+    assert!(
+        message.contains("Next: already in the merge queue"),
+        "{message}"
+    );
+    assert!(!message.contains("shipyard diagnose"), "{message}");
 }
 
 /// Queued, red on its head while queued (not reported), then ejected at the
@@ -2952,6 +2983,7 @@ fn a_queued_pull_request_ejected_still_red_is_reported_red() {
     let mut queued = Pr::open(412);
     queued.in_queue = true;
     queued.checks = vec![check("judge", "COMPLETED", Some("FAILURE"))];
+    queued.comments.push(verdict("APPROVE", HEAD_A));
     let mut ejected = queued.clone();
     ejected.in_queue = false;
     let events = derive_events(Some(&digest(&queued)), &digest(&ejected));
@@ -2963,6 +2995,7 @@ fn a_queued_pull_request_ejected_still_red_is_reported_red() {
     );
     let message = render_message(REPO, 412, &digest(&ejected), &events, None);
     assert!(message.contains("red: judge"), "{message}");
+    assert!(message.contains("shipyard diagnose --pr 412"), "{message}");
 }
 
 // ---------------------------------------------------------------- ready admission
@@ -3006,6 +3039,21 @@ fn only_the_event_that_makes_a_pull_request_ready_triggers_the_admission() {
         head: HEAD_B.to_owned(),
     }];
     assert!(!pass::became_ready(&stale, &ready), "another head's event");
+}
+
+#[test]
+fn approved_green_next_step_leaves_admission_to_the_steward() {
+    let mut pr = Pr::open(12);
+    pr.checks = green();
+    pr.comments.push(verdict("APPROVE", HEAD_A));
+    let action = next_step(&digest(&pr), 12);
+    assert!(action.contains("may still hold"), "{action}");
+    assert!(!action.contains("will enqueue"), "{action}");
+
+    pr.in_queue = true;
+    let queued = next_step(&digest(&pr), 12);
+    assert!(queued.contains("already in the merge queue"), "{queued}");
+    assert!(!queued.contains("may still hold"), "{queued}");
 }
 
 #[test]
@@ -3096,6 +3144,47 @@ fn pending_head_owns_a_red_pr_until_expiry_or_push() {
     let pushed = summarize(Some(&pr.node()), "main", &gates(), before);
     assert!(pushed.claim.is_none());
     assert!(!next_step(&pushed, 1).contains("pending head"));
+}
+
+#[test]
+fn an_expired_pending_head_is_recovered_only_after_queue_exit() {
+    let mut pr = Pr::open(1);
+    pr.comments.push((
+        format!(
+            "pending-head: lane-a {HEAD_B} until 2026-12-21T01:00Z reason=needs-host gate=macos"
+        ),
+        "2026-12-21T00:00:00Z".to_owned(),
+    ));
+    let expiry = "2026-12-21T01:00:00Z".parse().unwrap();
+    for (held, dirty) in [(true, false), (false, true), (true, true), (false, false)] {
+        let mut current = pr.clone();
+        current.in_queue = true;
+        current.checks = red();
+        if held {
+            current.comments.push(verdict("HOLD", HEAD_A));
+        }
+        if dirty {
+            current.merge = "DIRTY";
+        }
+        let queued = summarize(Some(&current.node()), "main", &gates(), expiry);
+        assert!(!queued.pending_head.as_ref().unwrap().live);
+        for message in [
+            next_step(&queued, 1),
+            render_message(REPO, 1, &queued, &[], None),
+            render_message(REPO, 1, &queued, &[], Some("Claim the PR and push once")),
+        ] {
+            assert!(message.contains("Do not push"), "{message}");
+            assert!(!message.contains("Claim the PR"), "{message}");
+            assert!(!message.contains("push once"), "{message}");
+        }
+        current.in_queue = false;
+        let outside = summarize(Some(&current.node()), "main", &gates(), expiry);
+        let next = render_message(REPO, 1, &outside, &[], None);
+        assert!(
+            next.contains("Claim the PR") && next.contains(HEAD_B),
+            "{next}"
+        );
+    }
 }
 
 #[test]
