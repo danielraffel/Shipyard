@@ -218,6 +218,12 @@ is in the branch's history); otherwise it says why, and the branch drops those
 commits or passes `--not-stacked`. `--not-stacked` never waives a held or
 unapproved carried commit.
 
+A `ready` snapshot means checks and approval passed for that head. The
+steward still checks for commits from other open pull requests at admission.
+If it reports `carries_unapproved_commits`, follow the action for the named
+pull request. Confirm admission from the queue entry and landing from the
+merged commit. On repositories without a queue, verify the merge directly.
+
 `shipyard pr` pushes the branch before it asks `gh pr create` for the PR, so a
 failed creation leaves the branch on the remote and no PR. When `gh pr create`
 exits non-zero and prints nothing, the error reads `gh pr create failed: process
