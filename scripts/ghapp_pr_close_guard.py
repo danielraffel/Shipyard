@@ -1074,7 +1074,7 @@ def landed_commit_evidence(request: CloseRequest, query: ApiJson) -> tuple[str |
         if why is None:
             if pr_snapshot(request, query) != first:
                 raise GuardError("PR head or base moved during landed-commit proof; retry")
-            return f"commit {commit} on {base_ref} holds the change of head {head_sha}", ""
+            return f"the change of head {head_sha} landed in {base_ref} commit {commit}", ""
         reasons.append(f"{commit}: {why}")
     return None, "; ".join(reasons) or "no `content landed in commit <sha>` comment"
 

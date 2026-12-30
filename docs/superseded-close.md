@@ -104,6 +104,8 @@ Q adds no text needs identical content.
 Renames, copies, mode changes, 300 or more files, and changed files that are
 binary, over 1 MB or over 5,000 lines prove nothing. The comment only points at
 the commit: wrong words cannot close a pull request whose content is missing.
+This is proof by content, so it is not the "closing on text evidence" that stays
+with the owner (below).
 
 The proof says the change landed, not that it is still there. A later commit may
 have edited or reverted it, as with a merged successor. A pull request that newer

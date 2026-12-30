@@ -1108,7 +1108,7 @@ class LandedCommitCloseTests(unittest.TestCase):
     def test_commit_that_holds_the_change_allows_the_close(self) -> None:
         code, message = self.close()
         self.assertEqual(code, 0, message)
-        self.assertIn(f"commit {self.LANDED} on main holds the change", message)
+        self.assertIn(f"the change of head {self.HEAD} landed in main commit {self.LANDED}", message)
 
     def test_one_missing_line_is_refused(self) -> None:
         self.trees[self.LANDED]["doc.md"] = (
