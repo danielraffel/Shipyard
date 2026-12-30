@@ -3007,6 +3007,33 @@ fn queued_advice_needs_the_current_head_and_yields_to_a_live_hold() {
     let held = digest(&pr);
     let message = render_message(REPO, 1, &held, &[], action.guidance_for(&held));
     assert!(message.contains("Next: HOLD at your head"), "{message}");
+    assert!(message.contains("Do not push"), "{message}");
+    assert!(!message.contains("push once"), "{message}");
+}
+
+#[test]
+fn repairs_wait_for_queue_exit_even_if_the_head_has_a_hold_and_a_conflict() {
+    for (held, dirty) in [(true, false), (false, true), (true, true)] {
+        let mut pr = Pr::open(1);
+        pr.in_queue = true;
+        if held {
+            pr.comments.push(verdict("HOLD", HEAD_A));
+        }
+        if dirty {
+            pr.merge = "DIRTY";
+        }
+        let queued = next_step(&digest(&pr), 1);
+        assert_eq!(queued.contains("HOLD at your head"), held, "{queued}");
+        assert_eq!(queued.contains("conflicts with main"), dirty, "{queued}");
+        assert!(queued.contains("Do not push"), "{queued}");
+        assert!(!queued.contains("push once"), "{queued}");
+        assert!(!queued.contains("merge origin/"), "{queued}");
+
+        pr.in_queue = false;
+        let ejected = next_step(&digest(&pr), 1);
+        assert!(ejected.contains("push once"), "{ejected}");
+        assert!(!ejected.contains("while queued"), "{ejected}");
+    }
 }
 
 /// vellum#412: queued at position 1, with a red `judge` check run on the

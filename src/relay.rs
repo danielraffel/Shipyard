@@ -852,6 +852,23 @@ pub(crate) fn next_step(digest: &PrDigest, pr: u64) -> String {
     if let Some(next) = pending_step(digest) {
         return next;
     }
+    // The live blocker matters while queued, but GitHub still locks the head.
+    // Recheck after removal before suggesting a repair or a push.
+    if digest.in_queue {
+        let reason = match (digest.verdict.as_deref(), digest.merge.as_str()) {
+            (Some("HOLD"), "DIRTY") => {
+                format!("HOLD at your head and conflicts with {}", digest.base)
+            }
+            (Some("HOLD"), _) => "HOLD at your head".to_owned(),
+            (_, "DIRTY") => format!("conflicts with {}", digest.base),
+            // The queue judges the group. A red head check matters only after ejection.
+            _ => return "already in the merge queue. The relay will report any change.".to_owned(),
+        };
+        return format!(
+            "{reason}. Still in the merge queue. Do not push or merge the base while queued. \
+             Recheck the head and blocker after queue exit."
+        );
+    }
     if digest.merge == "DIRTY" {
         return format!(
             "conflicts with {base}: merge origin/{base} (never rebase), regenerate generated files \
@@ -864,10 +881,6 @@ pub(crate) fn next_step(digest: &PrDigest, pr: u64) -> String {
         return "HOLD at your head: fix what it names with a test, push once, comment \
                 'repaired: ... at <sha>'"
             .to_owned();
-    }
-    // The queue judges the group. A red head check only needs repair after ejection.
-    if digest.in_queue {
-        return "already in the merge queue. The relay will report any change.".to_owned();
     }
     if digest.checks == Checks::Failure {
         return format!(
