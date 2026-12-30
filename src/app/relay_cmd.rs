@@ -473,7 +473,7 @@ mod tests {
             "Generous-Corp/pulp",
             Duration::from_secs(600),
         );
-        assert_eq!(fresh.get(&5).map(|a| a.text.as_str()), Some("wait"));
+        assert_eq!(fresh.get(&5).map(|a| a.1.as_str()), Some("wait"));
         assert!(
             steward_actions(
                 Some(temp.path()),

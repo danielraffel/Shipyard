@@ -1683,6 +1683,35 @@ fn an_admission_outranks_every_label() {
 }
 
 #[test]
+fn generated_path_wait_names_the_path_without_promising_admission() {
+    use crate::app::merge_steward_cmd::next_action::{Actor, RowContext, for_row};
+
+    let pr = pr_with(11721, &[], "CLEAN", &green_rollup());
+    let (stall, _) = row(
+        &pr,
+        Some("generated_path_batch:#11720@test/ctest_script_inputs.json"),
+        GateRead::Admits,
+    );
+    assert_eq!(stall.blocked_on, "generated_path_batch:#11720");
+    let next = for_row(
+        &RowContext {
+            repo: "owner/repo",
+            base: "main",
+            pr: &pr.fact,
+            policy: &queue_policy(),
+            error: None,
+        },
+        &stall,
+    );
+    assert_eq!(next.actor, Actor::Steward);
+    assert!(!next.actionable());
+    assert!(next.action.contains("#11720"));
+    assert!(next.action.contains("test/ctest_script_inputs.json"));
+    assert!(next.action.contains("rechecks admission"));
+    assert!(!next.action.contains("admitted on the first"), "{next:?}");
+}
+
+#[test]
 fn a_head_carrying_held_commits_names_the_held_pull_request_and_the_commits() {
     let pr = pr_with(11369, &[], "CLEAN", &green_rollup());
     let policy = queue_policy();

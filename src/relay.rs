@@ -852,23 +852,6 @@ pub(crate) fn next_step(digest: &PrDigest, pr: u64) -> String {
     if let Some(next) = pending_step(digest) {
         return next;
     }
-    // The live blocker matters while queued, but GitHub still locks the head.
-    // Recheck after removal before suggesting a repair or a push.
-    if digest.in_queue {
-        let reason = match (digest.verdict.as_deref(), digest.merge.as_str()) {
-            (Some("HOLD"), "DIRTY") => {
-                format!("HOLD at your head and conflicts with {}", digest.base)
-            }
-            (Some("HOLD"), _) => "HOLD at your head".to_owned(),
-            (_, "DIRTY") => format!("conflicts with {}", digest.base),
-            // The queue judges the group. A red head check matters only after ejection.
-            _ => return "already in the merge queue. The relay will report any change.".to_owned(),
-        };
-        return format!(
-            "{reason}. Still in the merge queue. Do not push or merge the base while queued. \
-             Recheck the head and blocker after queue exit."
-        );
-    }
     if digest.merge == "DIRTY" {
         return format!(
             "conflicts with {base}: merge origin/{base} (never rebase), regenerate generated files \
@@ -892,6 +875,9 @@ pub(crate) fn next_step(digest: &PrDigest, pr: u64) -> String {
                 digest.red.join(",")
             }
         );
+    }
+    if digest.in_queue {
+        return "already in the merge queue. The relay will report any change.".to_owned();
     }
     if digest.verdict.as_deref() == Some("APPROVE") && digest.checks == Checks::Success {
         return "Approved and green. The steward may still hold this PR if it carries commits \
@@ -920,7 +906,7 @@ fn pending_step(digest: &PrDigest) -> Option<String> {
 }
 
 /// The one line delivered for a batch of `events`. `steward_next` is the
-/// steward tick's `next_action` for this head, when fresh and still applicable.
+/// steward tick's `next_action` for this head, when fresh.
 pub(crate) fn render_message(
     repo: &str,
     pr: u64,
@@ -1132,47 +1118,7 @@ pub(crate) fn wait_alias(field: &str) -> bool {
         })
 }
 
-/// A cached instruction and the state the steward observed at that head.
-#[derive(Clone, Debug)]
-pub(crate) struct StewardAction {
-    head: String,
-    pub(crate) text: String,
-    actionable: bool,
-    blocked_on: Option<String>,
-}
-
-impl StewardAction {
-    /// Queue entry can invalidate admission and repair advice without changing
-    /// the head. Only reuse instructions about the queue itself or a hold.
-    fn guidance_for(&self, digest: &PrDigest) -> Option<&str> {
-        if self.head != digest.head {
-            return None;
-        }
-        if !digest.in_queue {
-            return Some(&self.text);
-        }
-        // Preserve the live conditions that outrank queue status in next_step.
-        if digest.terminal() || digest.merge == "DIRTY" || digest.verdict.as_deref() == Some("HOLD")
-        {
-            return None;
-        }
-        let token = self.blocked_on.as_deref()?;
-        let kind = token.split_once(':').map_or(token, |(kind, _)| kind);
-        matches!(
-            kind,
-            "queued"
-                | "admitted"
-                | "owner_decision"
-                | "excluded_label"
-                | "provenance_blocked"
-                | "defect_fix_removal_pending"
-                | "merge_group_stalled"
-                | "merge_group_failed"
-                | "merge_group_never_started"
-        )
-        .then_some(self.text.as_str())
-    }
-}
+pub(crate) type StewardAction = (String, String, bool);
 
 /// The steward's per-pass report, reduced to what the relay reuses: for each
 /// pull request, the head it judged and its `next_action`.
@@ -1199,15 +1145,7 @@ pub(crate) fn steward_next_actions(report: &Value) -> BTreeMap<u64, StewardActio
                 let actionable = pr["error"].is_null()
                     && (matches!(actor, Some("author" | "repair" | "owner"))
                         || pr.pointer("/next_action/stop").and_then(Value::as_bool) == Some(true));
-                out.insert(
-                    number,
-                    StewardAction {
-                        head: head.to_owned(),
-                        text: action.to_owned(),
-                        actionable,
-                        blocked_on: pr["blocked_on"].as_str().map(str::to_owned),
-                    },
-                );
+                out.insert(number, (head.to_owned(), action.to_owned(), actionable));
             }
         }
     }

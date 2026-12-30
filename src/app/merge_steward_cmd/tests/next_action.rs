@@ -702,9 +702,7 @@ fn actionable_wait_reads_verdicts_without_a_required_verdict_check() {
 }
 
 #[cfg(unix)]
-#[test]
-fn approved_and_green_without_a_merge_queue_is_provisional() {
-    let temp = tempfile::tempdir().expect("temp");
+fn carried_predecessor_script(log: &Path, predecessor: &str, predecessor_reviews: &Path) -> String {
     let rollup = format!(
         "{},{}",
         check("macos", "SUCCESS", "2026-11-01T10:00:00Z"),
@@ -715,17 +713,134 @@ fn approved_and_green_without_a_merge_queue_is_provisional() {
         "id": 123, "login": "shipyard-review[bot]", "type": "Bot",
         "state": "APPROVED", "commit_id": HEAD, "at": "2026-11-01T10:04:00Z"
     });
+    let listing = json!({"data":{"repository":{"pullRequests":{
+        "pageInfo":{"hasNextPage":false}, "nodes":[{
+            "number":41, "state":"OPEN", "isDraft":false, "isCrossRepository":false,
+            "headRefName":"predecessor", "baseRefName":"main", "headRefOid":predecessor,
+            "author":{"login":"other"}, "carriedCommits":{
+                "totalCount":1, "nodes":[{"commit":{"oid":predecessor}}]
+            }
+        }]
+    }}}});
     let cases = format!(
         r#"
   # CARRIED_COMMITS and potentialMergeCommit disable shims that bypass the call log.
   *"mergeQueue(branch"*) printf '%s' '{{"data":{{"repository":{{"mergeQueue":null}}}}}}' ;;
   *"pulls/42/reviews"*) printf '%s\n' '{review}' ;;
   *"BASE_REF_CHANGED_EVENT"*) printf '%s' '{no_base_changes}' ;;
+  *"/compare/main...{HEAD}?"*"total_commits"*) printf '%s' '{{"total":2,"shas":["{predecessor}","{HEAD}"]}}' ;;
+  *"carriedCommits"*) printf '%s' '{listing}' ;;
+  *"isInMergeQueue"*"number=41"*) printf '%s' '{{"data":{{"repository":{{"pullRequest":{{"number":41,"state":"OPEN","headRefOid":"{predecessor}","isInMergeQueue":false,"mergeQueueEntry":null,"autoMergeRequest":null,"timelineItems":{{"pageInfo":{{"hasPreviousPage":false}},"nodes":[]}}}}}}}}}}' ;;
+  *"pulls/41/reviews"*) cat '{reviews}' ;;
+  *"issues/41/comments"*) ;;
+  "api repos/owner/repo/git/ref/heads/main") printf '%s' '{{"ref":"refs/heads/main","object":{{"type":"commit","sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}}}' ;;
+  *"mergePullRequest("*'expectedHeadOid:$head'*"head={HEAD}"*) printf '%s' '{{"data":{{"mergePullRequest":{{"pullRequest":{{"number":42,"merged":true}}}}}}}}' ;;
 "#,
+        reviews = predecessor_reviews.display(),
         no_base_changes = crate::head_approval::base_change::NO_BASE_CHANGES,
     );
-    let body = script(&temp.path().join("calls"), &row, "", &cases);
-    let (snapshot, calls) = read_snapshot(&temp, &body);
+    script(log, &row, "", &cases)
+}
+
+#[cfg(unix)]
+#[test]
+fn approved_and_green_without_a_merge_queue_is_provisional() {
+    use crate::app::merge_steward_cmd::ready_event::{ReadyEvent, observe_event_pr};
+    use crate::app::relay_cmd::steward_actions;
+
+    const PREDECESSOR: &str = "cccccccccccccccccccccccccccccccccccccccc";
+    let temp = tempfile::tempdir().expect("temp");
+    let log = temp.path().join("calls");
+    let reviews = temp.path().join("reviews-41");
+    fs::write(&reviews, "").expect("no predecessor approval");
+    let body = carried_predecessor_script(&log, PREDECESSOR, &reviews);
+    let relay = || steward_actions(Some(temp.path()), "owner/repo", Duration::from_mins(10));
+    assert!(relay().is_empty());
+    assert_provisional_snapshot(&temp, &body);
+
+    // Only an applying pass checks for overlap. Feed its actual PR rows to the
+    // relay's tick reader, keeping the successor and the ledger across passes.
+    let control = mutation_control(&temp, "studio", "studio");
+    let mut ledger = StewardLedger::default();
+    let event = ReadyEvent {
+        repo: "owner/repo".to_owned(),
+        base: "main".to_owned(),
+        number: 42,
+        head: HEAD.to_owned(),
+    };
+    let actions = fake_gh(&temp, &body);
+    let observation = observe_event_pr(&actions, &event).expect("successor");
+    let args = single_repo_args(&event.repo, &event.base, true);
+    let policy = cancellation::pass_policy(&actions, &args, &observation);
+    let mut apply = |tick: u8| {
+        fs::write(&log, "").expect("reset calls");
+        let (prs, _) = crate::head_approval::with_host_review_default(true, || {
+            cancellation::apply_pr_plans(
+                &actions,
+                &args,
+                &observation,
+                &policy,
+                &control.state_dir.join("merge-steward.json"),
+                &mut ledger,
+                Some(&control),
+            )
+        });
+        let calls = fs::read_to_string(&log).expect("applied calls");
+        assert_eq!(calls.matches("carriedCommits").count(), 1, "{calls}");
+        assert_eq!(calls.matches("pulls/41/reviews").count(), 1, "{calls}");
+        let report = json!({"repos": [{"repo": event.repo, "prs": prs}]});
+        let path = temp.path().join(format!("owner_repo-{tick}.json"));
+        fs::write(path, report.to_string()).expect("tick report");
+        let pr = &report["repos"][0]["prs"][0];
+        assert_eq!(pr["number"], 42);
+        assert_eq!(pr["head_sha"], HEAD);
+        let text = relay().remove(&42).expect("relay guidance").text;
+        assert_eq!(pr["next_action"]["action"], text, "{pr:#}");
+        (pr.clone(), text, calls)
+    };
+    let (refused, guidance, calls) = apply(1);
+    assert_eq!(refused["blocked_on"], "carries_unapproved_commits:#41");
+    assert_eq!(refused["mutation"], refused["blocked_on"], "{refused:#}");
+    assert_eq!(refused["next_action"]["actor"], "author");
+    assert!(guidance.contains("wait for #41's approval"), "{guidance}");
+    assert!(guidance.contains("drop its commits"), "{guidance}");
+    assert!(!calls.contains("mutation("), "{calls}");
+
+    // A fresh tick informs the relay. A single-PR read still has no such evidence.
+    fs::write(&log, "").expect("reset calls");
+    assert_provisional_snapshot(&temp, &body);
+    let approval = json!({
+        "id": 124, "login": "shipyard-review[bot]", "type": "Bot",
+        "state": "APPROVED", "commit_id": PREDECESSOR, "at": "2026-11-01T10:06:00Z"
+    });
+    fs::write(reviews, approval.to_string()).expect("approve predecessor");
+    // An approval alone is not fresh applied evidence. This read still
+    // has its normal budget and must not overwrite the previous tick.
+    fs::write(&log, "").expect("reset calls");
+    assert_provisional_snapshot(&temp, &body);
+    assert_eq!(relay().remove(&42).expect("prior refusal").text, guidance);
+    let (cleared, guidance, calls) = apply(2);
+    assert_eq!(cleared["blocked_on"], "admitted", "{cleared:#}\n{calls}");
+    assert!(cleared["error"].is_null(), "{cleared:#}");
+    assert_eq!(cleared["mutation"], format!("merged_exact_head:{HEAD}"));
+    assert_eq!(calls.matches("mergePullRequest(").count(), 1, "{calls}");
+    assert_eq!(cleared["next_action"]["actor"], "nobody");
+    assert!(!guidance.contains("#41"), "{guidance}");
+}
+
+#[cfg(unix)]
+fn assert_provisional_snapshot(temp: &tempfile::TempDir, body: &str) {
+    let ledger = temp.path().join("state/merge-steward.json");
+    let before = fs::read(&ledger).ok();
+    let (snapshot, calls) = read_snapshot(temp, body);
+    assert_eq!(fs::read(ledger).ok(), before);
+    assert!(
+        !calls.contains("mutation(") && !calls.contains("-X POST"),
+        "{calls}"
+    );
+    assert_eq!(snapshot["number"], 42);
+    assert_eq!(snapshot["headRefOid"], HEAD);
+    assert!(snapshot["mutation"].is_null(), "{snapshot:#}");
     assert_eq!(snapshot["blocked_on"], "ready", "{snapshot:#}\n{calls}");
     assert_eq!(
         snapshot["required_contexts"],
