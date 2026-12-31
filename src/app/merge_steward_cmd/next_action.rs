@@ -250,12 +250,13 @@ pub(super) fn pending_repair_blocker(stall: &Stall) -> bool {
 
 pub(super) fn pending_repair_action(
     pending: &crate::work_claim::PendingHead,
+    pr: u64,
     now: DateTime<Utc>,
 ) -> NextAction {
     if pending.live {
         NextAction::new(Actor::Operator, pending.waiting(now))
     } else {
-        NextAction::new(Actor::Repair, pending.recovery())
+        NextAction::new(Actor::Repair, pending.recovery(pr))
     }
 }
 
@@ -295,7 +296,7 @@ pub(super) fn repair_advice(
     let now = Utc::now();
     let claims = crate::work_claim::held_claims(&trusted);
     if let Some(pending) = crate::work_claim::pending_head(&claims, &pr.head_sha, now) {
-        return Ok(Some(pending_repair_action(&pending, now)));
+        return Ok(Some(pending_repair_action(&pending, pr.number, now)));
     }
     if !report.blocked.blocked_on.starts_with("required_failed:") {
         return Ok(None);

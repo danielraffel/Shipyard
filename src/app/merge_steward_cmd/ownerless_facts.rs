@@ -31,8 +31,11 @@ impl Row {
         if let Some(pending) = &self.pending_head
             && super::next_action::pending_repair_blocker(&report.blocked)
         {
-            report.blocked.next_action =
-                Some(super::next_action::pending_repair_action(pending, now));
+            report.blocked.next_action = Some(super::next_action::pending_repair_action(
+                pending,
+                report.number,
+                now,
+            ));
         }
         report.blocked.ownerless = self;
     }

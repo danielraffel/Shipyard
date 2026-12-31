@@ -500,6 +500,11 @@ pending head for 5 minutes and no claim. It quotes at most 200 characters of
 was made on: when the pull request has another head, the repair is based on an
 older one and cannot be pushed as it is.
 
+The steward's `next_action`, `shipyard wait pr` and the relay read that comment.
+At the head the repair was made on they name the commit, its blocker and
+`shipyard claim resume`. At another head they say that the commit was overtaken
+and that the next repair starts from the current head.
+
 ```sh
 shipyard claim kept --repo OWNER/REPO --pr 929   # JSON; exit 0 kept, 1 nothing kept, 2 a record is unreadable
 shipyard claim resume --pr 929                   # in the new lane's worktree: fast-forward to the kept commit
@@ -509,7 +514,10 @@ shipyard claim drop --pr 929                     # nobody wants it: release repa
 A record ends when `claim kept` or `claim retry` finds that the pull request
 contains the commit, has merged, or has been closed for 30 days: it posts
 `repair-claim-released: repair-lane/kept`, deletes the bundle and stops listing
-it. A pull request that GitHub cannot answer for still counts as kept. `claim keep`
+it. A pull request that GitHub cannot answer for still counts as kept. Each listed
+row has `pull_request_head`, and `overtaken`, which is true when that is not the
+record's `base_head`; both are missing when GitHub did not answer. The mark
+deletes nothing. `claim keep`
 ends the earlier commits that the new one contains, when its bundle needs no more from
 GitHub. Only the one started last is announced and retried; the next follows it.
 
