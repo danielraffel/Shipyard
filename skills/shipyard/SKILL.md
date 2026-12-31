@@ -1312,6 +1312,8 @@ or check cannot be read. It pushes over an approved head only when another requi
 check is red; that push voids the approval. It tries four pushes at most, at least
 5, 15 and 45 minutes apart; its last comment says that this host has stopped, and
 then a repair lane has to `resume` the commit.
+On a gate host, `shipyard claim can-finish` says whether that host could test a kept
+commit now. It posts and pushes nothing.
 It is announced on the PR as `repair-lane/kept`, and released once the PR contains
 it; `shipyard claim drop --pr <n>` ends and releases it by hand. See
 `docs/claim-fence.md`, "Keeping a repair that cannot be pushed".
