@@ -274,6 +274,37 @@ fn pending_head_waits_for_capacity_and_becomes_claimable_at_expiry() {
 
 #[cfg(unix)]
 #[test]
+fn a_kept_repair_names_its_blocker_and_the_command_only_at_the_head_it_was_made_on() {
+    let (kept, old) = ("b".repeat(40), "c".repeat(40));
+    for (base, resumes) in [(HEAD, true), (old.as_str(), false)] {
+        let body = format!(
+            "repair-claim-released: repair-lane/kept\npending-head: repair-lane/kept {kept} until \
+             2020-01-01T00:00Z reason=needs-host gate=`macos`\n\nThis repair is committed but not \
+             pushed. It was made on head {base}. While that is"
+        );
+        let comments = [repair_comment(
+            7_572_388_920,
+            "02:04:00",
+            "shipyard-local[bot]",
+            &body,
+        )];
+        let (snapshot, _) =
+            repaired_red_snapshot(&repair_comments_response(HEAD, false, &comments));
+        assert_eq!(snapshot["next_action"]["actor"], "repair", "{snapshot:#}");
+        let action = repair_action(&snapshot);
+        assert!(action.contains(&kept), "{action}");
+        assert_eq!(
+            action.contains("shipyard claim resume --pr"),
+            resumes,
+            "{action}"
+        );
+        assert_eq!(action.contains("needs-host (`macos`)"), resumes, "{action}");
+        assert_eq!(action.contains(&old), !resumes, "{action}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn repaired_head_uses_a_valid_agent_trailer_or_marks_the_login_as_fallback() {
     let bot = "shipyard-local[bot]";
     for (agent, owner) in [

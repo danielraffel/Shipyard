@@ -866,7 +866,7 @@ pub(crate) fn next_step(digest: &PrDigest, pr: u64) -> String {
     if digest.state == "CLOSED" {
         return "closed without merging; check whether it was superseded".to_owned();
     }
-    if let Some(next) = pending_step(digest) {
+    if let Some(next) = pending_step(digest, pr) {
         return next;
     }
     // The queue judges the group. A red head check matters only after ejection.
@@ -914,7 +914,7 @@ pub(crate) fn next_step(digest: &PrDigest, pr: u64) -> String {
         .to_owned()
 }
 
-fn pending_step(digest: &PrDigest) -> Option<String> {
+fn pending_step(digest: &PrDigest, pr: u64) -> Option<String> {
     let pending = digest
         .pending_head
         .as_ref()
@@ -931,7 +931,7 @@ fn pending_step(digest: &PrDigest) -> Option<String> {
                 .to_owned()
         }));
     }
-    (!actionable_now(digest).is_empty()).then(|| pending.recovery())
+    (!actionable_now(digest).is_empty()).then(|| pending.recovery(pr))
 }
 
 /// The one line delivered for a batch of `events`. `steward_next` is the
@@ -948,7 +948,7 @@ pub(crate) fn render_message(
         .map(RelayEvent::describe)
         .collect::<Vec<_>>()
         .join("; ");
-    let next = pending_step(digest).unwrap_or_else(|| {
+    let next = pending_step(digest, pr).unwrap_or_else(|| {
         steward_next.map_or_else(
             || next_step(digest, pr),
             |text| format!("(steward) {}", text.trim()),

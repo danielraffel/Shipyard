@@ -434,9 +434,9 @@ pub(super) fn kept_command<W: Write>(
     for mut record in records {
         let label = format!("{}#{} {}", record.repo, record.pr, record.commit);
         let now = Utc::now();
-        match read_pull(read, &record.repo, record.pr)
-            .and_then(|pull| over(read, &record, &pull, now))
-        {
+        let pull = read_pull(read, &record.repo, record.pr);
+        let head = pull.as_ref().ok().map(|pull| pull.head.clone());
+        match pull.and_then(|pull| over(read, &record, &pull, now)) {
             Ok(Some(why)) => {
                 let ended = store
                     .lock()
@@ -460,6 +460,10 @@ pub(super) fn kept_command<W: Write>(
         }
         let mut row = serde_json::to_value(&record).unwrap_or_default();
         row["bundle"] = store.bundle(&record).to_string_lossy().into_owned().into();
+        if let Some(head) = head {
+            row["overtaken"] = (head != record.base_head).into();
+            row["pull_request_head"] = head.into();
+        }
         rows.push(row);
     }
     let text = serde_json::to_string_pretty(&rows).map_err(failed)?;

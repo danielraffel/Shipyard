@@ -371,6 +371,8 @@ pub(crate) struct HeldClaim {
     pub(crate) pending_head: Option<String>,
     pub(crate) pending_reason: Option<String>,
     pub(crate) pending_gate: Option<String>,
+    /// The pull request head the pending commit was made on, when the comment says so.
+    pub(crate) pending_base: Option<String>,
     /// The comment that put the claim in this owner's hands.
     pub(crate) comment_id: u64,
     /// Whether the current holder posted a whole claim line with no trailing text.
@@ -469,6 +471,17 @@ impl HeldClaim {
     }
 }
 
+/// What `shipyard claim keep` writes before the head a kept repair was made on.
+pub(crate) const MADE_ON: &str = "It was made on head ";
+
+fn made_on(body: &str) -> Option<String> {
+    let (_, rest) = body.rsplit_once(MADE_ON)?;
+    let head = rest.get(..40)?;
+    head.bytes()
+        .all(|byte| byte.is_ascii_hexdigit())
+        .then(|| head.to_ascii_lowercase())
+}
+
 /// The pending commit to report at the current PR head.
 #[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub(crate) struct PendingHead {
@@ -477,6 +490,13 @@ pub(crate) struct PendingHead {
     pub(crate) until: String,
     claimed_at: String,
     pub(crate) live: bool,
+    #[serde(default)]
+    pub(crate) reason: String,
+    #[serde(default)]
+    pub(crate) gate: String,
+    /// The head it was made on, when that is no longer the PR head.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) overtaken_base: Option<String>,
 }
 
 impl PendingHead {
@@ -496,10 +516,29 @@ impl PendingHead {
         )
     }
 
-    pub(crate) fn recovery(&self) -> String {
+    /// What the next repairer does with a commit nobody holds any more.
+    pub(crate) fn recovery(&self, pr: u64) -> String {
+        let head = &self.head;
+        if let Some(base) = &self.overtaken_base {
+            return format!(
+                "Kept repair {head} was made on {base}, which is no longer the PR head. \
+                 Claim the PR and start from the current head; do not push the kept commit as it is."
+            );
+        }
+        let blocker = if self.reason.is_empty() {
+            String::new()
+        } else {
+            format!(" Blocker: {} ({}).", self.reason, self.gate)
+        };
+        if self.owner == crate::kept_repair::OWNER {
+            return format!(
+                "Finished repair {head} is kept and not pushed.{blocker} Claim the PR, then run \
+                 `shipyard claim resume --pr {pr}` in its worktree, on the host where \
+                 `shipyard claim kept --pr {pr}` lists it, before starting a new repair."
+            );
+        }
         format!(
-            "The claim on pending head {} expired. Claim the PR and recover that commit before starting a new repair.",
-            self.head
+            "The claim on pending head {head} expired.{blocker} Claim the PR and recover that commit before starting a new repair."
         )
     }
 }
@@ -530,6 +569,12 @@ pub(crate) fn pending_head(
         until: claim.until.clone(),
         claimed_at: claim.claimed_at.clone(),
         live: live.is_some(),
+        reason: claim.pending_reason.clone().unwrap_or_default(),
+        gate: claim.pending_gate.clone().unwrap_or_default(),
+        overtaken_base: claim
+            .pending_base
+            .clone()
+            .filter(|base| !base.eq_ignore_ascii_case(head)),
     })
 }
 
@@ -585,6 +630,7 @@ pub(crate) fn held_claims(comments: &[ClaimComment<'_>]) -> Vec<HeldClaim> {
                             pending_head: None,
                             pending_reason: None,
                             pending_gate: None,
+                            pending_base: None,
                             comment_id: comment.id,
                             direct: complete,
                             claimed_at: comment.at.to_owned(),
@@ -612,6 +658,7 @@ pub(crate) fn held_claims(comments: &[ClaimComment<'_>]) -> Vec<HeldClaim> {
                             pending_head: Some(head),
                             pending_reason: Some(reason),
                             pending_gate: Some(gate),
+                            pending_base: made_on(comment.body),
                             comment_id: comment.id,
                             direct: complete,
                             claimed_at: comment.at.to_owned(),

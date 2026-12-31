@@ -23,6 +23,7 @@ use serde_json::Value;
 
 use crate::claim_fence::{Fence, FenceEnv, FenceIo, Read, Write, check_push, claim_time};
 use crate::head_approval::{COMMENT_RECORD_JQ, is_fleet_author, trusted_reviewer, verdict_line};
+use crate::work_claim::MADE_ON;
 
 /// The claim owner a kept repair is announced under. It names a repair-lane
 /// signer, so the fence judges it as one, and no fleet-pass lane uses the tag:
@@ -155,7 +156,7 @@ impl Record {
         };
         format!(
             "repair-claim-released: {OWNER}\npending-head: {OWNER} {} until {} reason={} gate={}\n\n\
-             This repair is committed but not pushed.{stopped} It was made on head {}. While that is \
+             This repair is committed but not pushed.{stopped} {MADE_ON}{}. While that is \
              the pull request's head, the next repairer recovers it with \
              `shipyard claim resume --repo {} --pr {}` in its worktree instead of starting again. \
              If the head is another commit, this repair is based on an older head and cannot be \
@@ -939,7 +940,7 @@ fn check_fence(io: &FenceIo<'_>, record: &Record, branch: &str) -> Result<(), St
 
 #[derive(Eq, PartialEq)]
 pub(crate) struct Pull {
-    head: String,
+    pub(crate) head: String,
     branch: String,
     head_repo: String,
     author: String,

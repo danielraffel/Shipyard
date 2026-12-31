@@ -289,6 +289,15 @@ impl World {
 
     /// `claim kept` for the pull request, and what it posted.
     fn kept(&self, pull: &serde_json::Value) -> (ExitCode, Vec<String>) {
+        let (code, posted, _) = self.kept_rows(pull);
+        (code, posted)
+    }
+
+    /// The same with the rows it listed.
+    fn kept_rows(
+        &self,
+        pull: &serde_json::Value,
+    ) -> (ExitCode, Vec<String>, Vec<serde_json::Value>) {
         let posted = RefCell::new(Vec::new());
         let read = |_: &str, args: &[String], _: Duration| self.github(args, pull);
         let write = |_: &str, args: &[String]| {
@@ -296,9 +305,11 @@ impl World {
             Ok(String::new())
         };
         let github: (Read<'_>, Post<'_>) = (&read, &write);
-        let code = kept_command(Some(PR), Some(REPO), &self.state(), github, &mut Vec::new())
-            .expect("listed");
-        (code, posted.into_inner())
+        let mut out = Vec::new();
+        let code =
+            kept_command(Some(PR), Some(REPO), &self.state(), github, &mut out).expect("listed");
+        let rows = serde_json::from_slice(&out).expect("rows");
+        (code, posted.into_inner(), rows)
     }
 
     /// `claim resume` in the worktree `lane`.
@@ -409,6 +420,24 @@ fn only_the_kept_release_ends_the_pending_head() {
         crate::work_claim::pending_head(&held, &world.base, later(60)).map(|pending| pending.head)
     };
     assert_eq!(asked_for(&comments).as_ref(), Some(&record.commit));
+
+    // The advice reads the announcement: the commit, what it needs and the
+    // command, or, once the head moved, that the commit is based on an old one.
+    let advice = |head: &str| {
+        let held = crate::work_claim::held_claims_in_records(&comments);
+        let pending = crate::work_claim::pending_head(&held, head, later(60)).expect("pending");
+        pending.recovery(PR)
+    };
+    let resume = format!("`shipyard claim resume --pr {PR}`");
+    let current = advice(&world.base);
+    for part in [record.commit.as_str(), &resume, "Blocker: needs-"] {
+        assert!(current.contains(part), "{current}");
+    }
+    let moved = advice(&"e".repeat(40));
+    assert!(moved.contains(&world.base), "{moved}");
+    assert!(moved.contains("start from the current head"), "{moved}");
+    assert!(!moved.contains(&resume), "{moved}");
+
     finish(&world.store(), &write, &mut record, "landed").expect("ended");
     comments.push(comment(3, "2026-12-23T13:00:00Z", &body.borrow()));
     assert_eq!(asked_for(&comments), None);
@@ -526,6 +555,34 @@ fn a_kept_repair_outlives_the_head_it_was_made_on() {
     let fix = commit(&world.lane(), "fix");
     world.keep(Blocker::NeedsHost);
     its_head_goes_away(&world, &fix);
+}
+
+/// `claim kept` marks a commit whose pull request moved on, and keeps its bundle.
+#[test]
+fn a_kept_repair_that_was_overtaken_is_marked_and_not_deleted() {
+    let world = World::new();
+    let open = serde_json::json!({});
+    commit(&world.lane(), "fix");
+    let record = world.keep(Blocker::NeedsHost);
+    let (_, _, rows) = world.kept_rows(&open);
+    assert_eq!(rows[0]["overtaken"], false, "{rows:?}");
+    assert_eq!(rows[0]["pull_request_head"], world.base.as_str());
+
+    let next = world.next_lane();
+    let head = commit(&next, "another");
+    git(&next, &["push", "-q", "origin", "fix"]);
+    let (code, posted, rows) = world.kept_rows(&open);
+    assert_eq!((code, posted), (ExitCode::SUCCESS, Vec::new()));
+    assert_eq!(rows[0]["overtaken"], true, "{rows:?}");
+    assert_eq!(rows[0]["pull_request_head"], head.as_str());
+    assert_eq!(rows[0]["commit"], record.commit.as_str());
+    assert!(world.store().bundle(&record).exists());
+
+    // A pull request that cannot be read is neither.
+    let unread = serde_json::json!({"head": null});
+    let (_, _, rows) = world.kept_rows(&unread);
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].get("overtaken").is_none(), "{rows:?}");
 }
 
 /// The same during an outage. Nothing is known to be on GitHub then, so the bundle needs nothing from it.
