@@ -367,6 +367,18 @@ impl Queue {
                     job.id, queued.status
                 )));
             }
+            if queued.status == JobStatus::Completed
+                && queued.results.values().any(|result| {
+                    result.failure_class.as_deref() == Some("UNCERTAIN")
+                        && result.error_message.as_deref() == Some(STALE_RECOVERY_MESSAGE)
+                })
+                && queued != job
+            {
+                return Err(QueueError::StateConflict(format!(
+                    "job {} already ended with uncertain foreground ownership",
+                    job.id
+                )));
+            }
             let prior = queued.clone();
             let terminal = matches!(job.status, JobStatus::Completed | JobStatus::Cancelled);
             if terminal {
@@ -576,6 +588,55 @@ impl Queue {
                 recover_running_jobs_matching(jobs, |job| selected.contains(job.id.as_str()));
             let _ = trim_terminal(jobs);
             Ok(recovered)
+        })
+    }
+
+    /// End only the exact silent foreground snapshot audited by the supervisor.
+    /// The state lock fences a concurrent heartbeat, restart, or cancellation.
+    pub(crate) fn finalize_dead_foreground_job(
+        &mut self,
+        expected: &Job,
+        now: DateTime<Utc>,
+        silent: chrono::Duration,
+    ) -> QueueResult<Option<Job>> {
+        self.with_jobs_locked_strict(|jobs| {
+            let Some(job) = jobs.iter_mut().find(|job| job.id == expected.id) else {
+                return Ok(None);
+            };
+            if job != expected || !job.is_stale_running(now, silent) {
+                return Ok(None);
+            }
+            let ended = if job.cancel_requested_at.is_some() {
+                job.cancel_with_reason_and_proof(
+                    job.cancellation_reason.clone(),
+                    job.cancellation_proof.clone(),
+                )
+                .map_err(|error| QueueError::StateConflict(error.to_string()))?
+            } else {
+                let mut ended = job
+                    .complete()
+                    .map_err(|error| QueueError::StateConflict(error.to_string()))?;
+                for target_name in &ended.target_names {
+                    let mut result = stale_recovery_result(target_name);
+                    result.failure_class = Some("UNCERTAIN".to_owned());
+                    ended.results.insert(target_name.clone(), result);
+                }
+                if ended.target_names.is_empty() {
+                    let mut result = stale_recovery_result("foreground-recovery");
+                    result.failure_class = Some("UNCERTAIN".to_owned());
+                    ended
+                        .results
+                        .insert("foreground-recovery".to_owned(), result);
+                }
+                ended
+            };
+            crate::log_retention::invalidate_conflicting_terminal_manifest(
+                &self.state_dir,
+                &ended,
+            )?;
+            *job = ended.clone();
+            let _ = trim_terminal(jobs);
+            Ok(Some(ended))
         })
     }
 
@@ -1887,6 +1948,153 @@ mod tests {
         assert_eq!(
             result.error_message.as_deref(),
             Some("worker ownership lost")
+        );
+    }
+
+    #[test]
+    fn dead_foreground_recovery_rechecks_identity_and_heartbeat_under_state_lock() {
+        let temp = queue_dir();
+        let mut queue = Queue::new(temp.path()).expect("queue");
+        let mut running = queue
+            .enqueue(job("main", "sha", &["mac"]))
+            .expect("enqueue")
+            .start()
+            .expect("start");
+        running.started_at = Some(Utc::now() - chrono::Duration::hours(26));
+        let mut passed = TargetResult::new("mac", "macos", TargetStatus::Pass, "local");
+        passed.completed_at = running.started_at;
+        running = running.with_result(passed);
+        queue.update(&running).expect("running");
+        let snapshot = running.clone();
+        let mut heartbeat = TargetResult::new("mac", "macos", TargetStatus::Running, "local");
+        heartbeat.last_heartbeat_at = Some(Utc::now());
+        running = running.with_result(heartbeat);
+        queue.update(&running).expect("live heartbeat");
+        assert!(
+            queue
+                .finalize_dead_foreground_job(&snapshot, Utc::now(), chrono::Duration::hours(24))
+                .expect("recheck")
+                .is_none()
+        );
+        assert_eq!(
+            queue.get(&snapshot.id).expect("read"),
+            Some(running.clone())
+        );
+
+        running = snapshot.clone();
+        running.started_at = Some(snapshot.started_at.expect("start") - chrono::Duration::hours(1));
+        queue.update(&running).expect("new worker identity");
+        assert!(
+            queue
+                .finalize_dead_foreground_job(&snapshot, Utc::now(), chrono::Duration::hours(24))
+                .expect("recheck identity")
+                .is_none()
+        );
+        assert_eq!(queue.get(&snapshot.id).expect("read"), Some(running));
+
+        queue.update(&snapshot).expect("restore snapshot");
+        let ended = queue
+            .finalize_dead_foreground_job(&snapshot, Utc::now(), chrono::Duration::hours(24))
+            .expect("end")
+            .expect("job");
+        assert!(!ended.passed());
+        assert_eq!(
+            ended.results["mac"].failure_class.as_deref(),
+            Some("UNCERTAIN")
+        );
+        assert!(matches!(
+            queue.update(&snapshot.complete().expect("late owner")),
+            Err(super::QueueError::StateConflict(_))
+        ));
+
+        let mut empty = queue
+            .enqueue(job("empty", "sha", &[]))
+            .expect("enqueue empty")
+            .start()
+            .expect("start empty");
+        empty.started_at = Some(Utc::now() - chrono::Duration::hours(26));
+        queue.update(&empty).expect("running empty");
+        let unknown = queue
+            .finalize_dead_foreground_job(&empty, Utc::now(), chrono::Duration::hours(24))
+            .expect("end empty")
+            .expect("job");
+        assert!(!unknown.passed());
+        assert_eq!(
+            unknown.results["foreground-recovery"]
+                .failure_class
+                .as_deref(),
+            Some("UNCERTAIN")
+        );
+    }
+
+    #[test]
+    fn dead_foreground_recovery_trims_completed_history() {
+        assert_dead_foreground_retention(JobStatus::Completed);
+    }
+
+    #[test]
+    fn dead_foreground_recovery_trims_cancelled_history() {
+        assert_dead_foreground_retention(JobStatus::Cancelled);
+    }
+
+    fn assert_dead_foreground_retention(expected_status: JobStatus) {
+        let temp = queue_dir();
+        let mut queue = Queue::new(temp.path()).expect("queue");
+        let mut oldest_id = None;
+        for index in 0..KEEP_COMPLETED {
+            let pending = queue
+                .enqueue(job("history", &format!("old-{index}"), &["mac"]))
+                .expect("enqueue history");
+            let completed = completed_from(
+                pending,
+                i64::try_from(KEEP_COMPLETED - index).expect("seconds"),
+            );
+            oldest_id.get_or_insert_with(|| completed.id.clone());
+            queue.update(&completed).expect("seed terminal history");
+        }
+
+        let mut running = queue
+            .enqueue(job("foreground", "stale", &["mac"]))
+            .expect("enqueue stale job")
+            .start()
+            .expect("start stale job");
+        running.started_at = Some(Utc::now() - chrono::Duration::hours(26));
+        queue.update(&running).expect("seed stale job");
+        let snapshot = if expected_status == JobStatus::Cancelled {
+            queue
+                .request_cancel(&running.id, Some("cancel stale job".to_owned()))
+                .expect("request cancel")
+                .expect("running job")
+        } else {
+            running
+        };
+        let pending = queue
+            .enqueue(job("waiting", "next", &["mac"]))
+            .expect("enqueue waiting job");
+        let now = Utc::now();
+        let silent = chrono::Duration::hours(24);
+        let ended = queue
+            .finalize_dead_foreground_job(&snapshot, now, silent)
+            .expect("recover")
+            .expect("terminal job");
+        assert_eq!(ended.status, expected_status);
+
+        let mut reopened = Queue::new(temp.path()).expect("reopen queue");
+        let recent = reopened.get_recent(KEEP_COMPLETED + 1).expect("history");
+        assert_eq!(recent.len(), KEEP_COMPLETED);
+        assert_eq!(recent.first(), Some(&ended));
+        assert!(
+            reopened
+                .get(&oldest_id.expect("oldest job"))
+                .expect("read oldest")
+                .is_none()
+        );
+        assert_eq!(reopened.get_pending().expect("pending jobs"), vec![pending]);
+        assert!(
+            reopened
+                .finalize_dead_foreground_job(&snapshot, now, silent)
+                .expect("retry recovery")
+                .is_none()
         );
     }
 
