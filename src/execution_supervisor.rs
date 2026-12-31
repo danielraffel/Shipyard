@@ -196,7 +196,8 @@ pub struct ExecutionSupervisor {
     /// When to look at the checkouts of daemon jobs and of cancelled foreground jobs again.
     daemon_looks: CheckoutSchedule,
     foreground_looks: CheckoutSchedule,
-    /// Last inventory look that found a related process for a dead foreground job.
+    /// Last inventory look at a silent foreground job that did not end it: a related process
+    /// lives, or the inventory could not be read.
     foreground_inventory_looks: BTreeMap<String, Instant>,
     start_fence: StartFence,
     /// Merges that GitHub reported, of waiting and of running jobs, until the queue has recorded
@@ -1152,10 +1153,9 @@ impl ExecutionSupervisor {
             {
                 continue;
             }
-            let Ok(related) = inventory(&job.id, &envelope.cwd) else {
-                continue;
-            };
-            if !related.is_empty() {
+            // An unreadable inventory counts as a live process, and waits as long for the next look.
+            let gone = inventory(&job.id, &envelope.cwd).is_ok_and(|related| related.is_empty());
+            if !gone {
                 self.foreground_inventory_looks
                     .insert(job.id.clone(), Instant::now());
                 continue;
@@ -3927,6 +3927,8 @@ mod tests {
             })
             .expect("hold while child lives");
         assert_eq!(queue.get(&running.id).expect("read"), Some(running.clone()));
+        // Due again, so that this call reads the inventory.
+        supervisor.foreground_inventory_looks.clear();
         supervisor
             .end_dead_foreground_jobs_with_inventory(&mut queue, &store, |_, _| {
                 Err(io::Error::other("inventory unreadable"))
@@ -3990,6 +3992,43 @@ mod tests {
             .end_dead_foreground_jobs_with_inventory(&mut queue, &store, &mut related)
             .expect("new daemon look");
         assert_eq!(looks.get(), 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_foreground_inventory_is_throttled_too() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let state = temp.path().join("state");
+        let running = silent_foreground_ship(&state, "inventory-unreadable");
+        let store = QueueRequestStore::new(&state).expect("store");
+        let mut queue = Queue::new(&state).expect("queue");
+        let mut supervisor = waiting_ships(temp.path(), 0);
+        let looks = std::cell::Cell::new(0);
+        let mut unreadable = |_: &str, _: &Path| {
+            looks.set(looks.get() + 1);
+            Err(io::Error::other("inventory unreadable"))
+        };
+        for _ in 0..2 {
+            supervisor
+                .end_dead_foreground_jobs_with_inventory(&mut queue, &store, &mut unreadable)
+                .expect("tick");
+        }
+        assert_eq!(looks.get(), 1);
+        assert_eq!(queue.get(&running.id).expect("read"), Some(running.clone()));
+
+        supervisor.foreground_inventory_looks.insert(
+            running.id.clone(),
+            Instant::now()
+                .checked_sub(FOREGROUND_INVENTORY_WAIT + StdDuration::from_secs(1))
+                .expect("earlier inventory look"),
+        );
+        supervisor
+            .end_dead_foreground_jobs_with_inventory(&mut queue, &store, |_, _| Ok(Vec::new()))
+            .expect("look after ten minutes");
+        assert_eq!(
+            queue.get(&running.id).expect("read").expect("job").status,
+            JobStatus::Completed
+        );
     }
 
     #[cfg(unix)]
