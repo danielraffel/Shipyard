@@ -207,8 +207,9 @@ fn the_job_outlives_the_callers_shell_and_its_process_group() {
     let sandbox = Sandbox::new();
     let go = sandbox.0.path().join("go");
     let script = format!(
-        "{} --mode isolated job start orphan -- /bin/sh -c 'until [ -e {} ]; do /bin/sleep 0.1; done' && /bin/sleep 60",
+        "{} --mode isolated job start orphan -- /bin/sh -c 'i=0; while [ ! -e {} ] && [ $i -lt 600 ]; do /bin/sleep 0.1; i=$((i+1)); done; [ -e {} ]' && /bin/sleep 60",
         env!("CARGO_BIN_EXE_shipyard"),
+        go.display(),
         go.display()
     );
     let mut shell = sandbox
