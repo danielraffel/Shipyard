@@ -4519,8 +4519,7 @@ pub(super) enum ClaimCommand {
         gate: String,
     },
     /// List kept repairs as JSON. Exits 0 when one is kept, 1 when none is and
-    /// 2 when a record cannot be read, so escalation can check it first. Ends
-    /// the record of a commit the pull request already contains.
+    /// 2 when a record cannot be read, so escalation can check it first.
     Kept {
         /// Only this pull request.
         #[arg(long)]
@@ -4528,6 +4527,9 @@ pub(super) enum ClaimCommand {
         /// Only this repository.
         #[arg(long, value_name = "OWNER/REPO")]
         repo: Option<String>,
+        /// End records the pull request no longer needs and post their release.
+        #[arg(long)]
+        apply: bool,
     },
     /// Bring the commit kept for a pull request into this worktree.
     Resume {
