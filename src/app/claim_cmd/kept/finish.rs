@@ -390,20 +390,13 @@ impl Finisher<'_> {
     }
 }
 
-pub(in crate::app::claim_cmd) fn can_finish_command<W: Write>(
-    args: &CanFinishArgs,
+/// Give `act` this host's [`Finisher`] for a policy file, for as long as no other run has it.
+fn on_this_host<T>(
+    policy: &Path,
     state_dir: &Path,
-    stdout: &mut W,
-) -> Result<ExitCode, CliFailure> {
-    let (policy, record) = (&args.policy, &args.record);
-    let usage = |path: &Path, error: String| {
-        CliFailure::new(2, format!("claim can-finish: {}: {error}", path.display()))
-    };
-    let read =
-        |path: &Path| std::fs::read_to_string(path).map_err(|error| usage(path, error.to_string()));
-    let parsed = Policy::parse(&read(policy)?).map_err(|error| usage(policy, error))?;
-    let row: Record =
-        serde_json::from_str(&read(record)?).map_err(|error| usage(record, error.to_string()))?;
+    act: impl FnOnce(&Finisher<'_>) -> Result<T, CliFailure>,
+) -> Result<T, CliFailure> {
+    let policy = Policy::parse(&read_file(policy)?).map_err(|error| usage(policy, &error))?;
     let config = LoadedConfig::load_machine_global(RuntimeMode::Shipyard).map_err(failed)?;
     let started = Instant::now();
     let io = FenceIo {
@@ -414,16 +407,44 @@ pub(in crate::app::claim_cmd) fn can_finish_command<W: Write>(
     };
     let finisher = Finisher {
         dir: state_dir.join("kept-finishes"),
-        policy: &parsed,
+        policy: &policy,
         config: &config,
         io: &io,
         remote: &github_remote,
     };
-    let later = |error: String| CliFailure::new(3, format!("claim can-finish: not now: {error}"));
-    let _lock = finisher.lock().map_err(later)?;
-    let (_, stop) = finisher.prepare(&row, &args.bundle).map_err(later)?;
-    let (code, detail) = stop.unzip();
-    let line = json!({"commit": row.commit, "code": code, "detail": detail});
+    let _lock = finisher.lock().map_err(|error| not_now(&error))?;
+    act(&finisher)
+}
+
+fn usage(path: &Path, error: &str) -> CliFailure {
+    CliFailure::new(2, format!("{}: {error}", path.display()))
+}
+
+/// Nothing began, and another try may.
+fn not_now(error: &str) -> CliFailure {
+    CliFailure::new(3, format!("not now: {error}"))
+}
+
+fn read_file(path: &Path) -> Result<String, CliFailure> {
+    std::fs::read_to_string(path).map_err(|error| usage(path, &error.to_string()))
+}
+
+fn read_record(path: &Path) -> Result<Record, CliFailure> {
+    serde_json::from_str(&read_file(path)?).map_err(|error| usage(path, &error.to_string()))
+}
+
+pub(in crate::app::claim_cmd) fn can_finish_command<W: Write>(
+    args: &CanFinishArgs,
+    state_dir: &Path,
+    stdout: &mut W,
+) -> Result<ExitCode, CliFailure> {
+    let record = read_record(&args.record)?;
+    let stop = on_this_host(&args.policy, state_dir, |finisher| {
+        let prepared = finisher.prepare(&record, &args.bundle);
+        prepared.map_err(|error| not_now(&error))
+    })?;
+    let (code, detail) = stop.1.unzip();
+    let line = json!({"commit": record.commit, "code": code, "detail": detail});
     writeln!(stdout, "{line}").map_err(failed)?;
     Ok(ExitCode::from(u8::from(code.is_some())))
 }
