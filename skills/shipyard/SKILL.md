@@ -4937,7 +4937,8 @@ required = true
 `{url}`, exports the same facts as `SHIPYARD_PR_*`, and runs the hook before the
 steward status/label receipt or validation dispatch. It inherits the submitting
 session's Whence/cmux/router environment. A configured hook defaults to
-required and fails closed. Explicit recovery through `shipyard ship --pr`
+required and fails closed; the pushing session is already registered as the
+pull request's owner by then, so the relay can still reach it. Explicit recovery through `shipyard ship --pr`
 never invokes the hook, because a later recovery agent must not overwrite the
 original submitter's provenance.
 

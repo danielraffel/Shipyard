@@ -473,6 +473,27 @@ pub(super) fn ship_command<W: Write>(
             .map_err(|write_error| CliFailure::new(1, write_error.to_string()))?;
         }
     }
+    // Record the pushing session as the pull request's owner, so the relay
+    // can tell it when the pull request changes. Only when this run pushed
+    // (`--pr N` attaches to an existing pull request without pushing, and is
+    // how other sessions wait on it). Never fatal. Before the provenance hook:
+    // a required hook that fails ends this run, and must not cost the owner.
+    if !repo.is_empty()
+        && super::owner_cmd::push_registers(args.pr, &|name| std::env::var(name).ok())
+    {
+        let line = super::owner_cmd::register_after_push(
+            cwd,
+            config,
+            runtime_paths,
+            &repo,
+            pr_context.number,
+        );
+        if json_mode {
+            let _ = crate::writer_domain_lease::write_stderr(format_args!("{line}"));
+        } else {
+            writeln!(stdout, "{line}").map_err(|error| CliFailure::new(1, error.to_string()))?;
+        }
+    }
     if matches!(args.invocation, ShipInvocation::PrCommand { .. }) {
         let mut progress = LeasedStderr;
         let mut messages: &mut dyn Write = if json_mode { &mut progress } else { stdout };
@@ -513,26 +534,6 @@ pub(super) fn ship_command<W: Write>(
                 pr_context.number
             ),
         };
-        if json_mode {
-            let _ = crate::writer_domain_lease::write_stderr(format_args!("{line}"));
-        } else {
-            writeln!(stdout, "{line}").map_err(|error| CliFailure::new(1, error.to_string()))?;
-        }
-    }
-    // Record the pushing session as the pull request's owner, so the relay
-    // can tell it when the pull request changes. Only when this run pushed
-    // (`--pr N` attaches to an existing pull request without pushing, and is
-    // how other sessions wait on it). Never fatal.
-    if !repo.is_empty()
-        && super::owner_cmd::push_registers(args.pr, &|name| std::env::var(name).ok())
-    {
-        let line = super::owner_cmd::register_after_push(
-            cwd,
-            config,
-            runtime_paths,
-            &repo,
-            pr_context.number,
-        );
         if json_mode {
             let _ = crate::writer_domain_lease::write_stderr(format_args!("{line}"));
         } else {

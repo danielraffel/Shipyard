@@ -350,6 +350,7 @@ fn run_pr_patch_check_through_pr_command(
         false,
         true,
         "",
+        "",
         BranchRace::None,
         &mut stdout,
     );
@@ -370,6 +371,7 @@ fn run_pr_patch_check_with_output(
         json,
         remote_drifts,
         false,
+        "",
         "",
         BranchRace::None,
         stdout,
@@ -397,6 +399,7 @@ fn run_pr_patch_check_inner(
     remote_drifts: bool,
     through_pr_command: bool,
     base_policy_toml: &str,
+    project_extra_toml: &str,
     race: BranchRace,
     stdout: &mut impl std::io::Write,
 ) -> (Result<ExitCode, super::CliFailure>, bool) {
@@ -543,7 +546,7 @@ esac
         std::fs::write(
             project.join("config.toml"),
             format!(
-                "{}\n[validation]\npr_gates = false\n",
+                "{}\n[validation]\npr_gates = false\n{project_extra_toml}",
                 OPT_IN_MAC.replace("default = false", "")
             ),
         )
@@ -845,6 +848,7 @@ fn the_implicit_stack_guard_refuses_after_the_push_and_before_creation_when_it_c
         false,
         false,
         "[auto_merge]\narm_requires_head_approval = true\nreviewer_identities = [\"someone\"]\n",
+        "",
         BranchRace::None,
         &mut stdout,
     );
@@ -877,6 +881,7 @@ fn a_branch_moved_after_the_guard_creates_no_pull_request_impl() {
         false,
         false,
         "[auto_merge]\narm_requires_head_approval = true\nreviewer_identities = [\"someone\"]\n",
+        "",
         BranchRace::BeforeCreate,
         &mut stdout,
     );
@@ -905,6 +910,7 @@ fn a_branch_moved_during_creation_closes_the_created_pull_request_impl() {
         false,
         false,
         "[auto_merge]\narm_requires_head_approval = true\nreviewer_identities = [\"someone\"]\n",
+        "",
         BranchRace::DuringCreate,
         &mut stdout,
     );
@@ -944,6 +950,7 @@ fn a_close_failure_retries_rechecks_drafts_and_reports_the_open_pull_request_imp
         false,
         false,
         "[auto_merge]\narm_requires_head_approval = true\nreviewer_identities = [\"someone\"]\n",
+        "",
         BranchRace::DuringCreateCloseFails,
         &mut stdout,
     );
@@ -1702,4 +1709,29 @@ fn prepush_policy_targets_include_opt_in_targets() {
     let targets = super::prepush_policy_targets(&config_from(temp.path(), OPT_IN_MAC))
         .expect("declared targets");
     assert_eq!(names(&targets), vec!["mac"]);
+}
+
+/// A required provenance hook that fails still ends the run, but the session
+/// is already recorded as the owner.
+#[test]
+#[cfg(unix)]
+fn a_failing_provenance_hook_still_leaves_the_owner_registered() {
+    let mut stdout = Vec::new();
+    let (code, created) = run_pr_patch_check_inner(
+        None,
+        &[],
+        false,
+        false,
+        true,
+        "",
+        "\n[pr.provenance]\ncommand = [\"/bin/sh\", \"-c\", \"echo no-footer >&2; exit 7\"]\n",
+        BranchRace::None,
+        &mut stdout,
+    );
+    let output = String::from_utf8(stdout).expect("UTF-8");
+    let error = code.expect_err("a required hook still fails the run");
+    assert!(error.message.contains("exit 7"), "{}", error.message);
+    assert!(error.message.contains("no-footer"), "{}", error.message);
+    assert!(created, "{output}");
+    assert!(output.contains("Owner of o/r#88"), "{output}");
 }
