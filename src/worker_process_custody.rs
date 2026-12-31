@@ -148,11 +148,15 @@ fn cwd_process_is_related_to_job(
     job_started_at: Option<DateTime<Utc>>,
     process_started_at: Option<DateTime<Utc>>,
 ) -> bool {
-    let is_shipyard = command
-        .split_whitespace()
-        .next()
-        .and_then(|program| Path::new(program).file_stem())
-        .is_some_and(|name| name == "shipyard");
+    let command = command.trim_start();
+    let is_shipyard = command == "shipyard"
+        || command.starts_with("shipyard ")
+        || command.match_indices("/shipyard").any(|(index, _)| {
+            command[index + "/shipyard".len()..]
+                .chars()
+                .next()
+                .is_none_or(char::is_whitespace)
+        });
     if is_shipyard || command.contains(job_id) {
         return true;
     }
@@ -458,7 +462,7 @@ mod unix_tests {
 
     #[test]
     fn command_inventory_finds_job_processes_without_a_checkout_match() {
-        let output = "+ 101  1 /outside/validator --job=job-42
+        let output = " 101  1 /outside/validator --job=job-42
  102  1 shipyard execution-worker job-42
  103  1 shipyard execution-worker job-43
  104  1 /outside/validator";
@@ -503,6 +507,8 @@ mod unix_tests {
         ));
         for (command, related) in [
             ("/usr/local/bin/shipyard ship --foreground", true),
+            ("/Users/Shared/Build Tools/shipyard ship --foreground", true),
+            ("/opt/shipyard-tools/bin/shipyard ship --foreground", true),
             ("shipyard run", true),
             ("vim shipyard", false),
             ("/bin/zsh -l", false),
