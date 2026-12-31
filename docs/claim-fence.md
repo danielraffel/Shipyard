@@ -537,6 +537,52 @@ What the runner that owns the lanes has to do:
 2. Give `claim resume` to the next lane when `claim kept` finds a commit.
 3. Not mark a pull request `owner needed` unless `claim kept` exits 1.
 
+### Finishing a kept repair on a gate host
+
+Most kept commits need only the gates, on a host that can run them. `claim can-finish`
+says whether a gate host may do that for one commit now. Copy one row of `shipyard claim
+kept` and the bundle it names to the gate host, then:
+
+```sh
+shipyard claim can-finish --policy finish.toml --record row.json --bundle repair.bundle
+```
+
+```toml
+repository = "OWNER/REPO"
+clone_dir = "/path/to/a/clone/only/this/command/uses"   # made when it is missing
+gate = ["/path/to/run-the-gates", "origin/main"]
+review = ["/path/to/run-the-review"]    # for needs-receipt; exits 0 without a finding
+sensitive_paths = ["tools/gates*"]
+review_minutes = 60
+gate_minutes = 180
+push_minutes = 60
+```
+
+It posts and pushes nothing. It exits 0 when the commit is checked out in the clone, on
+the pull request's branch name, ready for its gates.
+
+The clone is reused, and every run first gives it the git settings of a new clone. Do not
+keep settings or files there.
+
+It exits 3 when it cannot begin now:
+
+- the bundle does not match the record's checksum, or the commit is not on top of
+  the recorded head;
+- the pull request is not open, is a draft, has another head than the recorded one,
+  has an approved head, a hold label or somebody else's live claim, or one of these
+  cannot be read;
+- the tracked pre-push hook is not executable, because git would skip it;
+- another run uses the clone.
+
+It exits 1 when the commit is for a repair lane. The JSON line on stdout has the code
+and the detail:
+
+| Code | Reason |
+|---|---|
+| `sensitive` | the repair changes a hook, a workflow or one of `sensitive_paths`; what it merged from the base branch does not count |
+| `too-large` | the whole pull request is over `[pr.size]` |
+| `no-review` | the commit needs a review, and the policy has no command for one |
+
 ## Naming the session
 
 `ghapp`'s `verdict-session-stamp` guard stamps a comment with a

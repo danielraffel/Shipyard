@@ -871,7 +871,7 @@ fn attempt(
 }
 
 /// The time now. `io.now` is when this retry began.
-fn clock(io: &FenceIo<'_>) -> DateTime<Utc> {
+pub(crate) fn clock(io: &FenceIo<'_>) -> DateTime<Utc> {
     io.now + ChronoDuration::from_std((io.elapsed)()).unwrap_or_default()
 }
 
@@ -901,7 +901,7 @@ fn claim(
 }
 
 /// Whether the claim fence lets a repair lane push `branch` now.
-fn check_fence(io: &FenceIo<'_>, record: &Record, branch: &str) -> Result<(), String> {
+pub(crate) fn check_fence(io: &FenceIo<'_>, record: &Record, branch: &str) -> Result<(), String> {
     // The fence has its own deadline, which the reads before it do not use up.
     let start = (io.elapsed)();
     let elapsed = || (io.elapsed)().saturating_sub(start);
@@ -941,13 +941,13 @@ fn check_fence(io: &FenceIo<'_>, record: &Record, branch: &str) -> Result<(), St
 #[derive(Eq, PartialEq)]
 pub(crate) struct Pull {
     pub(crate) head: String,
-    branch: String,
-    head_repo: String,
+    pub(crate) branch: String,
+    pub(crate) head_repo: String,
     author: String,
-    base: String,
-    draft: bool,
+    pub(crate) base: String,
+    pub(crate) draft: bool,
     merged: bool,
-    closed_at: Option<DateTime<Utc>>,
+    pub(crate) closed_at: Option<DateTime<Utc>>,
 }
 
 fn api(read: Read<'_>, repo: &str, path: String, extra: &[&str]) -> Result<String, String> {
@@ -1158,7 +1158,7 @@ fn newest(name: &str, entries: &[&Entry<'_>]) -> Result<Option<Check>, String> {
 /// A push voids an approval, so an approved head is left to land unless
 /// another required check is red. Whatever cannot be told is an error, and
 /// then nothing is pushed.
-fn refuse_approved(read: Read<'_>, record: &Record, pull: &Pull) -> Result<(), String> {
+pub(crate) fn refuse_approved(read: Read<'_>, record: &Record, pull: &Pull) -> Result<(), String> {
     let (repo, head) = (&record.repo, &pull.head);
     let required = required_contexts(read, repo, &pull.base)?;
     let list = |what: &str, jq: &str| {

@@ -17,6 +17,8 @@ use crate::kept_repair::{
 };
 use crate::process::run_output_with_input_until;
 
+pub(super) mod finish;
+
 /// One git transfer may not hang longer than this.
 const GIT_TIMEOUT: Duration = Duration::from_mins(10);
 /// Longer than every git step of one `keep` together.

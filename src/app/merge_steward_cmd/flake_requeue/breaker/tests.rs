@@ -135,6 +135,7 @@ fn step(check: &str, tests: &[&str], reading: StepReading) -> StepEvidence {
         reading,
         infra: None,
         failed_tests: tests.iter().map(|test| (*test).to_owned()).collect(),
+        follow_on: false,
     }
 }
 

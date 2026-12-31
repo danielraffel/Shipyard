@@ -4386,6 +4386,19 @@ pub(super) enum OwnerCommand {
     },
 }
 
+#[derive(Debug, clap::Args)]
+pub(super) struct CanFinishArgs {
+    /// TOML file with the gates, the sensitive paths and the limits.
+    #[arg(long, value_name = "FILE")]
+    pub(super) policy: std::path::PathBuf,
+    /// One row of `shipyard claim kept`, as a JSON file.
+    #[arg(long, value_name = "FILE")]
+    pub(super) record: std::path::PathBuf,
+    /// The bundle that row names, copied to this host.
+    #[arg(long, value_name = "FILE")]
+    pub(super) bundle: std::path::PathBuf,
+}
+
 #[derive(Debug, Subcommand)]
 pub(super) enum ClaimCommand {
     /// Judge a push: exits 1 when a pushed branch's open pull request has
@@ -4490,6 +4503,11 @@ pub(super) enum ClaimCommand {
     /// Try every kept repair that is due. Pushes only a tested commit, as a
     /// plain fast-forward of the head it was made from, and keeps the rest.
     Retry,
+    /// Say whether this host could finish one kept repair now, and check it out
+    /// in the policy's clone. Copy the record and the bundle here first. It
+    /// posts and pushes nothing. Exits 0 when the commit is ready for its
+    /// gates, 1 when it is for a repair lane and 3 when it cannot begin now.
+    CanFinish(CanFinishArgs),
     /// Stop keeping a pull request's commits: post the release of
     /// `repair-lane/kept` and delete the bundles.
     Drop {
