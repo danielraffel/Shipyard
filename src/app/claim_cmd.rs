@@ -119,6 +119,7 @@ pub(super) fn claim_command<W: Write>(
             kept::kept_command(pr, repo.as_deref(), state_dir, github, stdout)
         }
         ClaimCommand::Retry => kept::retry_command(state_dir, stdout),
+        ClaimCommand::CanFinish(args) => kept::finish::can_finish_command(&args, state_dir, stdout),
         ClaimCommand::Drop { pr, repo } => {
             let repo = repo_or_origin(cwd, repo)?;
             kept::drop_command(pr, &repo, state_dir, &kept::write_comment, stdout)
