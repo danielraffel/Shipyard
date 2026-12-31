@@ -85,6 +85,9 @@ pub mod delegated_validation;
 pub mod deliberate_cancel;
 /// Typed dependency-channel policy and immutable consumer locks.
 pub mod dependency;
+/// Detached commands whose end is always recorded (`shipyard job`).
+#[cfg(unix)]
+pub(crate) mod detached_job;
 /// Bounded CI failure diagnosis (`shipyard diagnose`): failing step, tests,
 /// capped evidence, classification and check-run annotations.
 pub mod diagnose;

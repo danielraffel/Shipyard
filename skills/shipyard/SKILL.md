@@ -46,6 +46,17 @@ for routed crashes and crashes suppressed by a known fingerprint. Set
 `SHIPYARD_HOST_SIGNALS_FALLBACK=host/surface` for an explicit host-wide
 destination when a crash cannot be attributed to a live session.
 
+## Detached jobs: `shipyard job`
+
+Start every long script with it, not `nohup` or a bare background command:
+`job start NAME [--deadline SECS] [--tell host/surface] -- CMD`, then
+`job wait NAME... [--timeout SECS]` or `job status [--json]`. `wait` exits 0 on
+success, 4 on failure, deadline (rc 124) or a vanished supervisor, 1 on timeout.
+`--tell` messages a cmux surface at the end and starts nothing; a disabled or
+shadow relay sends nothing. A killed supervisor or restarted host sends nothing
+either; only `wait` and `status` see it. Output is kept and not pruned, so never
+pass a secret. Queue jobs (`sy-*`) use `shipyard wait job`.
+
 ## File-size ratchet
 
 Use `shipyard gate size-ratchet --base origin/main` as a repository validation
