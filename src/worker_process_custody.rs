@@ -5,6 +5,8 @@
 //! these primitives.
 
 #[cfg(unix)]
+use std::collections::BTreeMap;
+#[cfg(unix)]
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -54,25 +56,14 @@ pub(crate) fn related_process_inventory_since(
     cwd: &Path,
     job_started_at: Option<DateTime<Utc>>,
 ) -> io::Result<Vec<String>> {
-    let mut related = Vec::new();
     let ps = Command::new("/bin/ps")
-        .args(["-axo", "pid=,ppid=,command="])
+        .args(["-ww", "-axo", "pid=,ppid=,command="])
         .output()?;
     if !ps.status.success() {
         return Err(io::Error::other("process inventory ps failed"));
     }
-    let mut commands = std::collections::BTreeMap::new();
-    for line in String::from_utf8_lossy(&ps.stdout).lines() {
-        if line.contains("execution-worker") && line.contains(job_id) {
-            related.push(line.trim().to_owned());
-        }
-        let mut fields = line.split_whitespace();
-        let Some(pid) = fields.next().and_then(|value| value.parse::<u32>().ok()) else {
-            continue;
-        };
-        let _ppid = fields.next();
-        commands.insert(pid, fields.collect::<Vec<_>>().join(" "));
-    }
+    let (commands, mut related) =
+        inventory_process_commands(job_id, &String::from_utf8_lossy(&ps.stdout));
     let lsof_path = ["/usr/sbin/lsof", "/usr/bin/lsof"]
         .into_iter()
         .find(|path| Path::new(path).is_file())
@@ -129,6 +120,25 @@ pub(crate) fn related_process_inventory_since(
     related.sort();
     related.dedup();
     Ok(related)
+}
+
+#[cfg(unix)]
+fn inventory_process_commands(job_id: &str, output: &str) -> (BTreeMap<u32, String>, Vec<String>) {
+    let mut commands = BTreeMap::new();
+    let mut related = Vec::new();
+    for line in output.lines() {
+        let mut fields = line.split_whitespace();
+        let Some(pid) = fields.next().and_then(|value| value.parse::<u32>().ok()) else {
+            continue;
+        };
+        let _ppid = fields.next();
+        let command = fields.collect::<Vec<_>>().join(" ");
+        if command.contains(job_id) {
+            related.push(line.trim().to_owned());
+        }
+        commands.insert(pid, command);
+    }
+    (commands, related)
 }
 
 #[cfg(unix)]
@@ -445,6 +455,23 @@ mod windows_tests {
 #[cfg(all(test, unix))]
 mod unix_tests {
     use super::*;
+
+    #[test]
+    fn command_inventory_finds_job_processes_without_a_checkout_match() {
+        let output = "+ 101  1 /outside/validator --job=job-42
+ 102  1 shipyard execution-worker job-42
+ 103  1 shipyard execution-worker job-43
+ 104  1 /outside/validator";
+        let (_, related) = inventory_process_commands("job-42", output);
+        assert_eq!(
+            related,
+            [
+                "101  1 /outside/validator --job=job-42",
+                "102  1 shipyard execution-worker job-42",
+            ]
+        );
+        assert!(inventory_process_commands("job-42", "").1.is_empty());
+    }
 
     #[test]
     fn cwd_process_cutoff_has_job_id_and_unreadable_start_controls() {
