@@ -15,7 +15,7 @@ use super::owner_cmd::{local_host, machine_relay_config_from_dir};
 use crate::detached_job::{self as jobs, End, Record, State};
 use crate::owner_registry::SessionIdentity;
 use crate::paths::RuntimePaths;
-use crate::relay::config::{Address, Mode, RelayConfig};
+use crate::relay::config::{Address, RelayConfig};
 use crate::relay::transport::{ProcessRunner, send};
 
 /// The exit codes `shipyard wait` uses.
@@ -140,18 +140,6 @@ fn address(target: &str, relay: &RelayConfig, host: &str) -> Result<String, Stri
     Ok(full)
 }
 
-/// Why this host's relay settings forbid sending. A host without `[relay]`
-/// has not chosen shadow mode, so an explicit `--tell` is sent there.
-fn muted(relay: &RelayConfig) -> Option<&'static str> {
-    if !relay.enabled {
-        Some("relay.enabled is false")
-    } else if relay.configured && relay.mode != Mode::Send {
-        Some("relay.mode is shadow")
-    } else {
-        None
-    }
-}
-
 /// One short message. No log lines: they are untrusted and may hold secrets.
 fn message(record: &Record, end: &End, host: &str) -> String {
     let outcome = if end.rc == 0 { "succeeded" } else { "FAILED" };
@@ -179,8 +167,10 @@ fn deliver(relay: &RelayConfig, record: &Record, end: &End) -> Vec<Value> {
     let text = message(record, end, &host);
     let mut routes = BTreeMap::new();
     let mut one = |target: &str| {
-        if let Some(why) = muted(relay) {
-            return Err(why.to_owned());
+        // As `wait-for` does: an explicit request is sent whatever `relay.mode`
+        // says, and only the relay's off switch stops it.
+        if !relay.enabled {
+            return Err("relay.enabled is false".to_owned());
         }
         let mut to = Address::parse(target)?;
         if to.host == host {

@@ -256,8 +256,8 @@ fn tell_sends_a_short_message_and_a_refused_one_leaves_the_result() {
     assert!(text.contains("FAILED (rc=3, exited)"), "{text}");
     assert!(!text.contains("hunter2"), "{text}");
 
-    // A bare [relay] table is shadow mode. A config that no longer reads when
-    // the job ends is a failed delivery too.
+    // A bare [relay] table (shadow mode) still sends; the off switch does not. A
+    // config that no longer reads when the job ends is a failed delivery too.
     let dir = sandbox.0.path().join("relay");
     let config = dir.join("config.toml");
     let tell = [
@@ -269,9 +269,13 @@ fn tell_sends_a_short_message_and_a_refused_one_leaves_the_result() {
     std::fs::create_dir_all(&dir).expect("config dir");
     std::fs::write(&config, "[relay]\n").expect("config");
     sandbox.start_with("s", &tell, "exit 0");
-    let row = sandbox.told("s", 0);
+    assert_eq!(sandbox.told("s", 0)["sent"], true);
+    std::fs::write(&config, "[relay]\nenabled = false\n").expect("config");
+    sandbox.start_with("o", &tell, "exit 0");
+    let row = sandbox.told("o", 0);
     assert_eq!(row["sent"], false, "{row}");
-    assert!(row["detail"].to_string().contains("shadow"), "{row}");
+    assert!(row["detail"].to_string().contains("enabled"), "{row}");
+    let text = std::fs::read_to_string(&sent).expect("sent");
     std::fs::remove_file(&config).expect("remove");
     let spoil = format!("echo 'not toml' > '{}'", config.display());
     sandbox.start_with("c", &tell, &spoil);
