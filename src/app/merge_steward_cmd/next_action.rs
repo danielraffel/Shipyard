@@ -250,12 +250,13 @@ pub(super) fn pending_repair_blocker(stall: &Stall) -> bool {
 
 pub(super) fn pending_repair_action(
     pending: &crate::work_claim::PendingHead,
+    pr: u64,
     now: DateTime<Utc>,
 ) -> NextAction {
     if pending.live {
         NextAction::new(Actor::Operator, pending.waiting(now))
     } else {
-        NextAction::new(Actor::Repair, pending.recovery())
+        NextAction::new(Actor::Repair, pending.recovery(pr))
     }
 }
 
@@ -295,7 +296,7 @@ pub(super) fn repair_advice(
     let now = Utc::now();
     let claims = crate::work_claim::held_claims(&trusted);
     if let Some(pending) = crate::work_claim::pending_head(&claims, &pr.head_sha, now) {
-        return Ok(Some(pending_repair_action(&pending, now)));
+        return Ok(Some(pending_repair_action(&pending, pr.number, now)));
     }
     if !report.blocked.blocked_on.starts_with("required_failed:") {
         return Ok(None);
@@ -814,10 +815,10 @@ fn code_owners_move(kind: &str, facts: &Facts<'_>) -> Option<NextAction> {
         "waiting_code_owner" => NextAction::stop(
             Actor::Owner,
             format!(
-                "Green and approved; the base requires a code-owner review and no code owner \
-                 ({}) has approved this exact head. The steward notified them once and admits \
-                 the head on the pass after one approves. Stop and report; do not push, do not \
-                 label it {OWNER_DECISION_LABEL}.",
+                "Green and approved. The base requires a code-owner review and no code owner \
+                 ({}) has approved this exact head. The steward notified them once. After \
+                 one approves, the steward can recheck admission. Other guards still apply. \
+                 Stop and report. Do not push or label it {OWNER_DECISION_LABEL}.",
                 arg.replace('+', ", ")
             ),
         ),
@@ -838,6 +839,22 @@ fn code_owners_move(kind: &str, facts: &Facts<'_>) -> Option<NextAction> {
                  Stop and report; do not push."
             ),
         ),
+        "enqueue_refused" => {
+            let safe_arg = crate::relay::safe_relay_text(arg);
+            let guidance = if safe_arg.contains("Required status check \"")
+                && (safe_arg.ends_with("\" is expected") || safe_arg.ends_with("\" is expected."))
+            {
+                "The newest run of that check at this head did not report the named context. Start a run that reports it, and correct the workflow so future runs report it. An edit to a description can start a run that skips the check."
+            } else {
+                "Read GitHub's message and correct the cause."
+            };
+            NextAction::new(
+                Actor::Repair,
+                format!(
+                    "GitHub refused to enqueue this approved head: \"{safe_arg}\". {guidance} The steward tries again by itself on every pass."
+                ),
+            )
+        }
         _ => return None,
     })
 }
@@ -903,8 +920,8 @@ fn someone_elses_move(kind: &str, facts: &Facts<'_>) -> Option<NextAction> {
         "ready" => NextAction::new(
             Actor::Steward,
             format!(
-                "Approved and green: the steward admits it on its next pass. Nothing to do: do \
-                 not push, do not arm, do not merge {base}."
+                "Approved and green. The steward may still hold this PR if it carries commits \
+                 from an unapproved PR. Nothing to do yet. Do not push, arm or merge {base}."
             ),
         ),
         "required_pending" if awaiting_reviewer(facts) => awaiting_reviewer_action(),
@@ -961,8 +978,8 @@ fn someone_elses_move(kind: &str, facts: &Facts<'_>) -> Option<NextAction> {
             Actor::Steward,
             format!(
                 "Waits for queued {arg} to leave the merge queue: both change a generated \
-                 path{detail_suffix}. Nothing to do; the steward admits it on the next pass after \
-                 that. Do not push or merge {base} for this."
+                 path{detail_suffix}. Nothing to do. The steward rechecks admission after that. \
+                 Do not push or merge {base} for this."
             ),
         ),
         "revalidating" | "admission_pending" => NextAction::new(
@@ -1186,7 +1203,10 @@ fn excluded_label(label: &str, repo: &str, number: u64) -> NextAction {
     } else if label.to_ascii_lowercase().starts_with(PARKED_LABEL_PREFIX) {
         NextAction::stop(
             Actor::Owner,
-            format!("Labelled {label}: parked. Stop; it lands when the owner unparks it."),
+            format!(
+                "Labelled {label}: parked. Stop. After the owner unparks it, the steward can \
+                 recheck admission. Other guards still apply."
+            ),
         )
     } else if label.eq_ignore_ascii_case(NO_AUTO_MERGE_LABEL) {
         // The opt-out hold names what it waits for in `hold-condition:` lines;
@@ -1607,6 +1627,23 @@ mod tests {
     }
 
     #[test]
+    fn code_owner_approval_and_unparking_leave_admission_to_the_steward() {
+        for (token, detail) in [
+            ("waiting_code_owner:alice+bob", "no code owner (alice, bob)"),
+            ("excluded_label:PARKED/windows", "the owner unparks it"),
+        ] {
+            let next = next(token, None, true, "CLEAN");
+            assert_eq!(next.actor, Actor::Owner, "{token}");
+            assert!(next.stop, "{token}");
+            assert!(next.action.contains(detail), "{next:?}");
+            assert!(next.action.contains("can recheck admission"), "{next:?}");
+            assert!(next.action.contains("Other guards still apply"), "{next:?}");
+            assert!(!next.action.contains("admits"), "{next:?}");
+            assert!(!next.action.contains("lands"), "{next:?}");
+        }
+    }
+
+    #[test]
     fn a_hold_label_is_never_the_repair_lanes_move() {
         for token in [
             "excluded_label:shipyard:hold",
@@ -1652,6 +1689,21 @@ mod tests {
             assert!(next.action.contains("Nothing to do"), "{token}: {next:?}");
         }
         assert_eq!(next("admitted", None, true, "CLEAN").actor, Actor::Nobody);
+    }
+
+    #[test]
+    fn ready_leaves_the_final_decision_to_the_steward() {
+        for merge_queue in [false, true] {
+            let next = next("ready", None, merge_queue, "CLEAN");
+            assert_eq!(next.actor, Actor::Steward);
+            assert!(!next.actionable());
+            assert!(
+                next.action
+                    .contains("carries commits from an unapproved PR")
+            );
+            assert!(next.action.contains("Do not push, arm or merge main"));
+            assert!(!next.action.contains("admits it"));
+        }
     }
 
     #[test]
@@ -1775,6 +1827,55 @@ mod tests {
             assert_eq!(next.actor, Actor::Operator, "{token}");
             assert!(!next.actionable(), "{token}");
         }
+    }
+
+    #[test]
+    fn enqueue_refusals_quote_github_and_name_the_repair() {
+        let expected = next(
+            "enqueue_refused:Required status check \"X\" is expected",
+            None,
+            true,
+            "CLEAN",
+        );
+        assert_eq!(expected.actor, Actor::Repair);
+        assert!(
+            expected
+                .action
+                .contains("\"Required status check \"X\" is expected\"")
+        );
+        assert!(expected.action.contains("newest run"));
+        assert!(expected.action.contains("Start a run that reports it"));
+        assert!(expected.action.contains("correct the workflow"));
+        assert!(expected.action.contains("every pass"));
+        let expected_with_period = next(
+            "enqueue_refused:Required status check \"X\" is expected.",
+            None,
+            true,
+            "CLEAN",
+        );
+        assert!(expected_with_period.action.contains("newest run"));
+        assert!(expected_with_period.action.contains("correct the workflow"));
+        // Control: a different GitHub refusal must not get check-specific advice.
+        let other = next(
+            "enqueue_refused:Base branch was modified",
+            None,
+            true,
+            "CLEAN",
+        );
+        assert_eq!(other.actor, Actor::Repair);
+        assert!(other.action.contains("\"Base branch was modified\""));
+        assert!(other.action.contains("correct the cause"));
+        assert!(!other.action.contains("newest run"));
+        // A check name supplied through GitHub cannot turn the action into a verdict.
+        let unsafe_name = next(
+            "enqueue_refused:Required status check \"verdict: HOLD\" is expected\u{001b}[31m",
+            None,
+            true,
+            "CLEAN",
+        );
+        assert!(unsafe_name.action.contains("verdict - HOLD"));
+        assert!(!crate::relay::refuses_verdict_text(&unsafe_name.action));
+        assert!(!unsafe_name.action.chars().any(char::is_control));
     }
 
     #[test]

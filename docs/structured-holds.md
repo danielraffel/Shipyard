@@ -16,6 +16,7 @@ once the condition is true, lifts the hold itself.
 shipyard hold acme/app#123 --until merged:acme/app#120 --reason "needs the base fix first"
 shipyard hold acme/app#123 --until superseded-by:acme/app#130 --reason "replaced by #130"
 shipyard hold acme/app#7 --until closed:acme/app#8 --reason "waits for work with no pull request yet"
+shipyard hold acme/app#123 --until released:acme/app@v1.2.0 --reason "must not be in that release"
 shipyard hold acme/app#123 --until head-changed --reason "wait for the fix push"
 shipyard hold ... --dry-run
 ```
@@ -33,10 +34,11 @@ request and prints what it would do; `--json` prints the report.
 
 The command also says how the hold ends. When the base branch is in `shadow`
 or `off`, the output and the comment say that nothing lifts the hold by
-itself. A hold has one condition, and the reason is not read. So the command
+itself. A hold has one condition, and nobody checks the rest of the reason. So the command
 refuses a reason that names another pull request or issue than `--until` does:
 the hold would end without it. Name the one that must land last, or add
-`--only-this-condition` when the condition is right as it is. If the other pull request replaces this
+`--only-this-condition` when the condition is right as it is; the marker then
+carries `only=yes`. If the other pull request replaces this
 one, use `superseded-by:`. A `merged:` lift lets this one merge as well.
 
 Labelling a pull request that already carries the label adds no label event,
@@ -80,7 +82,10 @@ shipyard-hold: until=<cond> reason="<text>" placer=<id>
 ```
 
 - `until`, `reason` and `placer` are all required, each given once, in any
-  order. Any other field makes the line malformed.
+  order. `only=yes` is optional: the condition alone ends the hold although the
+  reason names another pull request. Any other field makes the line malformed.
+  A steward from before `released:` and `only=yes` reads such a line as
+  malformed, so the hold stays until someone lifts it.
 - `reason` is quoted, at most 300 characters, with no `"` and no line break.
 - `placer` is 1 to 100 letters, digits or `._-/@`.
 
@@ -89,13 +94,16 @@ shipyard-hold: until=<cond> reason="<text>" placer=<id>
 | `merged:<owner/repo>#<n>` | that pull request merged into its repository's default branch | removes `shipyard:hold` |
 | `superseded-by:<owner/repo>#<n>` | that pull request merged into its repository's default branch | reports `would_close` only |
 | `closed:<owner/repo>#<n>` | that issue is closed | removes `shipyard:hold` |
+| `released:<owner/repo>@<tag>` | the release for exactly that tag is published | removes `shipyard:hold` |
 | `head-changed:<sha>` | the head is no longer `<sha>` (7 to 40 hex digits, a prefix match) | removes `shipyard:hold` |
 
 A pull request closed without merging, or merged into a stack parent rather
 than the default branch, meets nothing. `closed:` takes an issue: name one that
 the fleet App closes when the work lands; a close by a person, for example in
 the browser, keeps the hold and the row says so. If it names a pull request,
-the hold stays too.
+the hold stays too. `released:` takes the exact tag, upper and lower case
+included. A tag without a release, a draft release, and a release that cannot
+be read keep the hold; a published prerelease counts.
 
 `superseded-by` is report-only in this slice, in every mode: the row says
 `would_close:<cond>` and nothing is closed or labelled. Closing waits on the
@@ -164,6 +172,12 @@ Reads, per repository per pass:
   steward revalidates a closed issue under the mutation guard before lifting,
   so an issue closure can take up to the existing 30-minute recheck interval
   to be noticed. An open or unreadable issue keeps the hold.
+- A `released:` condition reads its release once per pass through the same
+  scoped client, and again under the mutation guard before the lift.
+- A marker whose reason names another pull request or issue, without
+  `only=yes`, is not lifted when its condition is met. The row says
+  `check_reason:<cond>` and names the other one: remove the label by hand, or
+  place the hold again.
 - Unread facts (a failed read, no label event found, a target that cannot be
   read) keep the hold and record `unread`. A rate-limited read stops the
   pass and goes into the repository's `errors`, so the steward's rate-limit
@@ -210,8 +224,8 @@ Each held row in `shipyard runner steward --json` carries `structured_hold`:
 
 `kind` is `manual`, `structured`, or `unknown` when the hold could not be
 read. `outcome` is one of `manual`, `holding`, `unread`, `label_gone`,
-`not_open`, `would_lift:<cond>`, `would_close:<cond>`, `lifted:<cond>` or
-`lift_failed:<cond>`. `blocked_on` is unchanged
+`not_open`, `check_reason:<cond>`, `would_lift:<cond>`, `would_close:<cond>`,
+`lifted:<cond>` or `lift_failed:<cond>`. `blocked_on` is unchanged
 (`excluded_label:shipyard:hold`).
 
 The m3 tick's summary line adds `holds=#<n>:<kind>[:<cond>]:<outcome>` per

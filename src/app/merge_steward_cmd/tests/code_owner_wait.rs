@@ -179,6 +179,8 @@ fn a_missing_code_owner_approval_waits_without_a_mutation_and_notifies_once() {
         .expect("notice");
     assert!(notice.contains("@danielraffel"), "{notice}");
     assert!(notice.contains(HEAD), "{notice}");
+    assert!(notice.contains("rechecks admission"), "{notice}");
+    assert!(!notice.contains("admits it on its next pass"), "{notice}");
 }
 
 #[cfg(unix)]

@@ -178,8 +178,9 @@ An unreachable host produces one durable alert and is never treated as an empty
 tree.
 
 When a stalled response names `OWNER/REPO#NUMBER`, the relay re-reads that pull
-request at its current head. Terminal green checks, approval, or merge produce
-one notice that checks finished and the steward admits it. Checks still running
+request at its current head. Green checks or a recorded merge produce one
+notice to confirm the PR state. A green head can still carry commits from
+an unapproved PR and fail admission. Checks still running
 create one typed actionable wait for that host and surface. Shadow mode keeps
 the same classification and fingerprinting while suppressing delivery.
 

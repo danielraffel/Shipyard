@@ -75,6 +75,10 @@ A pull request labelled `superseded` may also close into an open, same-repositor
 successor that a `superseded by #N` comment names, holds its head and is
 approved at its own exact head
 ([superseded-close.md](superseded-close.md#closing-into-an-approved-open-successor-shipped-guard-only)).
+A pull request whose change reached the default branch by a direct commit may
+close when a `Content landed in commit <full sha>` comment points at that commit
+and the commit holds the whole change
+([superseded-close.md](superseded-close.md#closing-on-a-landed-commit-shipped-guard-only)).
 
 ## Install the plain `gh` wrapper
 

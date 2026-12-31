@@ -245,6 +245,7 @@ pub(crate) enum ClaimAct {
         owner: String,
         until: String,
         complete: bool,
+        proof: ClaimProof,
     },
     Pending {
         owner: String,
@@ -253,16 +254,54 @@ pub(crate) enum ClaimAct {
         reason: String,
         gate: String,
         complete: bool,
+        proof: ClaimProof,
     },
     /// `None`: a bare `repair-claim-released:`, which ends every earlier claim
     /// (as `repair_preclaim.py` reads it).
-    Release {
-        owner: Option<String>,
-    },
+    Release { owner: Option<String> },
     Take {
         owner: String,
         from: String,
+        proof: ClaimProof,
     },
+}
+
+/// The proof marker carried by a claim comment.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum ClaimProof {
+    Missing,
+    Digest(String),
+    Invalid,
+}
+
+const PROOF_PREFIX: &str = "<!-- repair-claim-proof:";
+
+/// Read the one proof marker belonging to a claim comment.
+pub(crate) fn claim_proof(body: &str) -> ClaimProof {
+    let markers: Vec<&str> = body
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("<!--") && line.contains("repair-claim-proof"))
+        .collect();
+    let [marker] = markers.as_slice() else {
+        return if markers.is_empty() {
+            ClaimProof::Missing
+        } else {
+            ClaimProof::Invalid
+        };
+    };
+    let Some(digest) = marker
+        .strip_prefix(PROOF_PREFIX)
+        .and_then(|text| text.strip_suffix(" -->"))
+        .and_then(|text| text.trim().strip_prefix("sha256:"))
+    else {
+        return ClaimProof::Invalid;
+    };
+    if digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        ClaimProof::Invalid
+    } else {
+        ClaimProof::Digest(digest.to_ascii_lowercase())
+    }
 }
 
 /// The claim acts in `body`, one per line at most, in line order.
@@ -298,6 +337,7 @@ pub(crate) fn claim_acts(body: &str) -> Vec<ClaimAct> {
                     reason: group(9)?,
                     gate: group(10)?,
                     complete: true,
+                    proof: claim_proof(body),
                 });
             }
             if let (Some(owner), Some(until)) = (group(1), group(2)) {
@@ -308,11 +348,13 @@ pub(crate) fn claim_acts(body: &str) -> Vec<ClaimAct> {
                     owner,
                     until,
                     complete,
+                    proof: claim_proof(body),
                 })
             } else if let Some(owner) = group(4) {
                 Some(ClaimAct::Take {
                     owner,
                     from: group(5)?,
+                    proof: claim_proof(body),
                 })
             } else {
                 Some(ClaimAct::Release { owner: group(3) })
@@ -329,6 +371,8 @@ pub(crate) struct HeldClaim {
     pub(crate) pending_head: Option<String>,
     pub(crate) pending_reason: Option<String>,
     pub(crate) pending_gate: Option<String>,
+    /// The pull request head the pending commit was made on, when the comment says so.
+    pub(crate) pending_base: Option<String>,
     /// The comment that put the claim in this owner's hands.
     pub(crate) comment_id: u64,
     /// Whether the current holder posted a whole claim line with no trailing text.
@@ -339,6 +383,7 @@ pub(crate) struct HeldClaim {
     pub(crate) seq: usize,
     /// Identity marker written by ghapp on the comment, when present.
     pub(crate) identity: Option<ClaimIdentity>,
+    pub(crate) proof: ClaimProof,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -426,6 +471,17 @@ impl HeldClaim {
     }
 }
 
+/// What `shipyard claim keep` writes before the head a kept repair was made on.
+pub(crate) const MADE_ON: &str = "It was made on head ";
+
+fn made_on(body: &str) -> Option<String> {
+    let (_, rest) = body.rsplit_once(MADE_ON)?;
+    let head = rest.get(..40)?;
+    head.bytes()
+        .all(|byte| byte.is_ascii_hexdigit())
+        .then(|| head.to_ascii_lowercase())
+}
+
 /// The pending commit to report at the current PR head.
 #[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub(crate) struct PendingHead {
@@ -434,6 +490,13 @@ pub(crate) struct PendingHead {
     pub(crate) until: String,
     claimed_at: String,
     pub(crate) live: bool,
+    #[serde(default)]
+    pub(crate) reason: String,
+    #[serde(default)]
+    pub(crate) gate: String,
+    /// The head it was made on, when that is no longer the PR head.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) overtaken_base: Option<String>,
 }
 
 impl PendingHead {
@@ -453,10 +516,29 @@ impl PendingHead {
         )
     }
 
-    pub(crate) fn recovery(&self) -> String {
+    /// What the next repairer does with a commit nobody holds any more.
+    pub(crate) fn recovery(&self, pr: u64) -> String {
+        let head = &self.head;
+        if let Some(base) = &self.overtaken_base {
+            return format!(
+                "Kept repair {head} was made on {base}, which is no longer the PR head. \
+                 Claim the PR and start from the current head; do not push the kept commit as it is."
+            );
+        }
+        let blocker = if self.reason.is_empty() {
+            String::new()
+        } else {
+            format!(" Blocker: {} ({}).", self.reason, self.gate)
+        };
+        if self.owner == crate::kept_repair::OWNER {
+            return format!(
+                "Finished repair {head} is kept and not pushed.{blocker} Claim the PR, then run \
+                 `shipyard claim resume --pr {pr}` in its worktree, on the host where \
+                 `shipyard claim kept --pr {pr}` lists it, before starting a new repair."
+            );
+        }
         format!(
-            "The claim on pending head {} expired. Claim the PR and recover that commit before starting a new repair.",
-            self.head
+            "The claim on pending head {head} expired.{blocker} Claim the PR and recover that commit before starting a new repair."
         )
     }
 }
@@ -487,6 +569,12 @@ pub(crate) fn pending_head(
         until: claim.until.clone(),
         claimed_at: claim.claimed_at.clone(),
         live: live.is_some(),
+        reason: claim.pending_reason.clone().unwrap_or_default(),
+        gate: claim.pending_gate.clone().unwrap_or_default(),
+        overtaken_base: claim
+            .pending_base
+            .clone()
+            .filter(|base| !base.eq_ignore_ascii_case(head)),
     })
 }
 
@@ -521,6 +609,9 @@ pub(crate) fn held_claims(comments: &[ClaimComment<'_>]) -> Vec<HeldClaim> {
     let mut held: BTreeMap<String, HeldClaim> = BTreeMap::new();
     let mut seq = 0;
     for comment in ordered {
+        let at = DateTime::parse_from_rfc3339(comment.at)
+            .ok()
+            .map(|time| time.with_timezone(&Utc));
         for act in claim_acts(comment.body) {
             seq += 1;
             match act {
@@ -528,7 +619,9 @@ pub(crate) fn held_claims(comments: &[ClaimComment<'_>]) -> Vec<HeldClaim> {
                     owner,
                     until,
                     complete,
+                    proof,
                 } => {
+                    let proof = successor_proof(&held, &owner, at, proof);
                     held.insert(
                         owner.clone(),
                         HeldClaim {
@@ -537,11 +630,13 @@ pub(crate) fn held_claims(comments: &[ClaimComment<'_>]) -> Vec<HeldClaim> {
                             pending_head: None,
                             pending_reason: None,
                             pending_gate: None,
+                            pending_base: None,
                             comment_id: comment.id,
                             direct: complete,
                             claimed_at: comment.at.to_owned(),
                             seq,
                             identity: claim_identity(comment),
+                            proof,
                         },
                     );
                 }
@@ -552,7 +647,9 @@ pub(crate) fn held_claims(comments: &[ClaimComment<'_>]) -> Vec<HeldClaim> {
                     reason,
                     gate,
                     complete,
+                    proof,
                 } => {
+                    let proof = successor_proof(&held, &owner, at, proof);
                     held.insert(
                         owner.clone(),
                         HeldClaim {
@@ -561,11 +658,13 @@ pub(crate) fn held_claims(comments: &[ClaimComment<'_>]) -> Vec<HeldClaim> {
                             pending_head: Some(head),
                             pending_reason: Some(reason),
                             pending_gate: Some(gate),
+                            pending_base: made_on(comment.body),
                             comment_id: comment.id,
                             direct: complete,
                             claimed_at: comment.at.to_owned(),
                             seq,
                             identity: claim_identity(comment),
+                            proof,
                         },
                     );
                 }
@@ -573,7 +672,8 @@ pub(crate) fn held_claims(comments: &[ClaimComment<'_>]) -> Vec<HeldClaim> {
                     held.remove(&owner);
                 }
                 ClaimAct::Release { owner: None } => held.clear(),
-                ClaimAct::Take { owner, from } => {
+                ClaimAct::Take { owner, from, proof } => {
+                    let proof = successor_proof(&held, &owner, at, proof);
                     if let Some(taken) = held.remove(&from) {
                         held.insert(
                             owner.clone(),
@@ -583,6 +683,7 @@ pub(crate) fn held_claims(comments: &[ClaimComment<'_>]) -> Vec<HeldClaim> {
                                 direct: false,
                                 seq,
                                 identity: claim_identity(comment),
+                                proof,
                                 ..taken
                             },
                         );
@@ -594,6 +695,29 @@ pub(crate) fn held_claims(comments: &[ClaimComment<'_>]) -> Vec<HeldClaim> {
     let mut held: Vec<HeldClaim> = held.into_values().collect();
     held.sort_by_key(|claim| claim.seq);
     held
+}
+
+fn successor_proof(
+    held: &BTreeMap<String, HeldClaim>,
+    owner: &str,
+    at: Option<DateTime<Utc>>,
+    proof: ClaimProof,
+) -> ClaimProof {
+    if proof != ClaimProof::Missing {
+        return proof;
+    }
+    held.get(owner)
+        .filter(|earlier| {
+            at.is_some_and(|time| {
+                earlier.live_at(
+                    time,
+                    Some(Duration::hours(
+                        crate::claim_fence::UNREADABLE_TIME_LIFETIME_HOURS,
+                    )),
+                )
+            })
+        })
+        .map_or(ClaimProof::Missing, |earlier| earlier.proof.clone())
 }
 
 /// The claims held in comment records shaped as `shipyard advance` reads
@@ -1028,5 +1152,85 @@ mod tests {
             fleet_bot: true,
         }];
         assert!(!held_claims(&comments)[0].live_at(Utc::now(), None));
+    }
+
+    #[test]
+    fn a_later_unproved_act_keeps_only_a_still_live_same_owner_proof() {
+        let digest = "a".repeat(64);
+        let first = format!(
+            "repair-claim: lane-a until 2026-11-11T12:10:00Z\n<!-- repair-claim-proof: sha256:{digest} -->"
+        );
+        let pending = "pending-head: lane-a 0123456789abcdef0123456789abcdef01234567 until 2026-11-11T12:20:00Z reason=needs-host gate=macos";
+        let comment = |id, at, body| ClaimComment {
+            id,
+            at,
+            body,
+            edited: false,
+            fleet_bot: true,
+        };
+        for later in ["repair-claim: lane-a until 2026-11-11T12:20:00Z", pending] {
+            let comments = [
+                comment(1, "2026-11-11T12:00:00Z", &first),
+                comment(2, "2026-11-11T12:05:00Z", later),
+            ];
+            assert_eq!(
+                held_claims(&comments)[0].proof,
+                ClaimProof::Digest(digest.clone())
+            );
+            let expired = [
+                comment(1, "2026-11-11T12:00:00Z", &first),
+                comment(2, "2026-11-11T12:10:00Z", later),
+            ];
+            assert_eq!(held_claims(&expired)[0].proof, ClaimProof::Missing);
+        }
+        for interruption in [
+            "repair-claim-released: lane-a",
+            "repair-claim-taken: lane-b from lane-a reason=gone",
+        ] {
+            let comments = [
+                comment(1, "2026-11-11T12:00:00Z", &first),
+                comment(2, "2026-11-11T12:03:00Z", interruption),
+                comment(
+                    3,
+                    "2026-11-11T12:05:00Z",
+                    "repair-claim: lane-a until 2026-11-11T12:20:00Z",
+                ),
+            ];
+            assert_eq!(
+                held_claims(&comments)
+                    .iter()
+                    .find(|c| c.owner == "lane-a")
+                    .unwrap()
+                    .proof,
+                ClaimProof::Missing
+            );
+        }
+        let comments = [
+            comment(1, "2026-11-11T12:00:00Z", &first),
+            comment(
+                2,
+                "2026-11-11T12:01:00Z",
+                "repair-claim: lane-b until 2026-11-11T12:20:00Z",
+            ),
+            comment(
+                3,
+                "2026-11-11T12:05:00Z",
+                "repair-claim-taken: lane-a from lane-b reason=gone",
+            ),
+        ];
+        assert_eq!(held_claims(&comments)[0].proof, ClaimProof::Digest(digest));
+        let unreadable = format!(
+            "repair-claim: lane-a until someday\n<!-- repair-claim-proof: sha256:{} -->",
+            "a".repeat(64)
+        );
+        let comments = [
+            comment(1, "2026-11-11T12:00:00Z", &unreadable),
+            comment(
+                2,
+                "2026-11-11T16:00:00Z",
+                "repair-claim: lane-a until 2026-11-11T20:00:00Z",
+            ),
+        ];
+        assert_eq!(held_claims(&comments)[0].proof, ClaimProof::Missing);
     }
 }

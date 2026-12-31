@@ -159,10 +159,11 @@ lower, never higher.
 
 ## Ready on event
 
-A `ready` head is enqueued by the next tick, which can be minutes away. When
-the event that made it ready arrives (its exact-head approval posts, or its
-last required check turns green), the steward's own admission can run for
-that one pull request at once:
+A `ready` head can be considered for admission at the next tick, which can
+be minutes away. The steward may still refuse a head that carries commits
+from an unapproved PR. When the current head receives approval or its last
+required check turns green, the steward can run admission for that pull
+request immediately.
 
 ```bash
 shipyard runner steward-admit-ready --repo OWNER/REPO --pr N --head SHA          # report

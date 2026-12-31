@@ -12,7 +12,8 @@
 //! the last 100 label events (added and removed). A `merged:` or
 //! `superseded-by:` condition reads its target once per pass, through a
 //! client scoped to the target's own repository; only a merge into that
-//! repository's default branch counts. A rate-limited read stops the pass
+//! repository's default branch counts. A `released:` condition reads its
+//! release the same way. A rate-limited read stops the pass
 //! and goes into the repository's `errors`, so the cooldown starts.
 //!
 //! `[auto_merge] structured_holds` picks the mode:
@@ -45,7 +46,8 @@ use crate::advance::Target;
 use crate::auto_arm::first_graphql_error;
 use crate::merge_steward::StewardPolicy;
 use crate::structured_hold::{
-    self as hold, Comment, HOLD_LABEL, Kind, LIFT, LabelEvents, Marker, Mode, TargetState, Verdict,
+    self as hold, Comment, Condition, HOLD_LABEL, Kind, LIFT, LabelEvents, Marker, Mode, Release,
+    TargetState, Verdict,
 };
 
 /// Held pull requests read per repository per pass.
@@ -65,6 +67,9 @@ pub(super) const HOLD_QUERY: &str = "query($owner:String!,$name:String!,$number:
 /// One read of a condition's target and the metadata needed to validate it.
 const TARGET_QUERY: &str = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){defaultBranchRef{name} pullRequest:issueOrPullRequest(number:$number){__typename ... on Issue{number issueState:state timelineItems(last:1,itemTypes:[CLOSED_EVENT]){nodes{... on ClosedEvent{actor{__typename login}}}}} ... on PullRequest{number state merged baseRefName}}}}";
 
+/// One read of the release a `released:` condition names.
+pub(super) const RELEASE_QUERY: &str = "query($owner:String!,$name:String!,$tag:String!){repository(owner:$owner,name:$name){release(tagName:$tag){tagName isDraft publishedAt}}}";
+
 /// What the row says about a hold.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) struct Row {
@@ -83,7 +88,7 @@ pub(super) struct Row {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub marker_comment: Option<u64>,
     /// `manual`, `holding`, `unread`, `label_gone`, `not_open`,
-    /// `would_lift:<cond>`, `would_close:<cond>`, `lifted:<cond>` or
+    /// `check_reason:<cond>`, `would_lift:<cond>`, `would_close:<cond>`, `lifted:<cond>` or
     /// `lift_failed:<cond>`.
     pub outcome: String,
     /// The facts behind the outcome.
@@ -157,6 +162,7 @@ pub(super) trait HoldIo {
     fn read_index(&self) -> Result<BTreeMap<u64, String>, String>;
     fn read_hold(&self, number: u64) -> Result<LiveHold, String>;
     fn read_target(&self, target: &Target) -> Result<TargetState, String>;
+    fn read_release(&self, release: &Release) -> Result<TargetState, String>;
     fn post_comment(&self, number: u64, body: &str) -> Result<(), String>;
     fn remove_label(&self, number: u64, label: &str) -> Result<(), String>;
 }
@@ -178,12 +184,37 @@ pub(super) struct Plan {
     pub audited: bool,
 }
 
-/// The cache of target reads for one pass, keyed `owner/repo#n` (lowercase).
+/// The cache of target reads for one pass, keyed `owner/repo#n` (lowercase)
+/// or `owner/repo@tag`.
 pub(super) type Targets = BTreeMap<String, Result<TargetState, String>>;
+
+/// The state `condition` waits on, read at most once per pass; `None` when
+/// it waits on the head alone.
+fn read_condition<'a>(
+    io: &dyn HoldIo,
+    condition: &Condition,
+    targets: &'a mut Targets,
+) -> Option<&'a Result<TargetState, String>> {
+    if let Condition::Released(release) = condition {
+        // A tag is case-sensitive, so its key is kept as written.
+        return Some(
+            targets
+                .entry(release.label())
+                .or_insert_with(|| io.read_release(release)),
+        );
+    }
+    let target = condition.target()?;
+    Some(
+        targets
+            .entry(target.label().to_ascii_lowercase())
+            .or_insert_with(|| io.read_target(target)),
+    )
+}
 
 /// Read pull request `number` and judge its hold. Writes nothing.
 pub(super) fn assess(
     io: &dyn HoldIo,
+    repo: &str,
     number: u64,
     mode: Mode,
     targets: &mut Targets,
@@ -239,10 +270,7 @@ pub(super) fn assess(
     row.reason = Some(marker.reason.clone());
     row.placer = Some(marker.placer.clone());
     row.marker_comment = Some(comment_id);
-    let target = marker.condition.target().map(|target| {
-        let key = target.label().to_ascii_lowercase();
-        &*targets.entry(key).or_insert_with(|| io.read_target(target))
-    });
+    let target = read_condition(io, &marker.condition, targets);
     let condition = marker.condition.to_string();
     match hold::evaluate(&marker.condition, &live.head, target) {
         Verdict::Holding(why) => {
@@ -259,6 +287,20 @@ pub(super) fn assess(
             Assessment { row, plan: None }
         }
         Verdict::Lift(evidence) => {
+            let held = Target {
+                repo: repo.to_owned(),
+                pr: number,
+            };
+            let others = hold::other_targets(&marker.reason, &held, &marker.condition);
+            if !marker.only && !others.is_empty() {
+                row.outcome = format!("check_reason:{condition}");
+                row.evidence = Some(format!(
+                    "{evidence}, but the reason also names {}, which nobody checks: remove the \
+                     label by hand, or place the hold again with --only-this-condition",
+                    others.join(", ")
+                ));
+                return Assessment { row, plan: None };
+            }
             row.outcome = format!("would_lift:{condition}");
             row.evidence = Some(evidence.clone());
             let audited = hold::audited(&live.comments, LIFT, comment_id);
@@ -440,7 +482,7 @@ pub(super) fn run_with(io: &dyn HoldIo, input: &PassInput<'_>, state: &mut State
             pass.rows.insert(number, row);
             continue;
         }
-        let Assessment { mut row, plan } = assess(io, number, input.mode, &mut targets);
+        let Assessment { mut row, plan } = assess(io, input.repo, number, input.mode, &mut targets);
         if row.outcome == "unread"
             && row
                 .evidence
@@ -611,28 +653,25 @@ fn guarded_perform(
     Acted::Done(outcome, error)
 }
 
+/// Read again what can become untrue after the assessment: an issue can be
+/// reopened, and a release deleted or turned back into a draft.
 fn revalidate_plan(io: &dyn HoldIo, head: &str, plan: &Plan) -> Result<Plan, String> {
-    if !matches!(plan.marker.condition, hold::Condition::Closed(_)) {
+    let condition = &plan.marker.condition;
+    if !matches!(condition, Condition::Closed(_) | Condition::Released(_)) {
         return Ok(plan.clone());
     }
-    let target = plan
-        .marker
-        .condition
-        .target()
-        .expect("closed condition has a target");
-    let state = io
-        .read_target(target)
-        .map_err(|error| format!("closed target unreadable during lift revalidation: {error}"))?;
-    match hold::evaluate(&plan.marker.condition, head, Some(&Ok(state))) {
+    let mut fresh = Targets::new();
+    let state = read_condition(io, condition, &mut fresh);
+    match hold::evaluate(condition, head, state) {
         Verdict::Lift(evidence) => Ok(Plan {
             evidence,
             ..plan.clone()
         }),
-        Verdict::Holding(reason) | Verdict::Unread(reason) => {
-            Err(format!("closed target no longer authorizes lift: {reason}"))
-        }
+        Verdict::Holding(reason) | Verdict::Unread(reason) => Err(format!(
+            "{condition} no longer authorizes the lift: {reason}"
+        )),
         Verdict::Superseded(reason) => Err(format!(
-            "closed target returned an unexpected superseded verdict: {reason}"
+            "{condition} returned an unexpected superseded verdict: {reason}"
         )),
     }
 }
@@ -668,6 +707,22 @@ fn graphql(
     repo: &str,
     number: Option<u64>,
 ) -> Result<Value, String> {
+    let number = number.map(|number| ["-F".to_owned(), format!("number={number}")]);
+    graphql_with(
+        actions,
+        query,
+        repo,
+        number.as_ref().map_or(&[], |args| args),
+    )
+}
+
+/// [`graphql`] with any extra arguments.
+fn graphql_with(
+    actions: &GitHubActions,
+    query: &str,
+    repo: &str,
+    extra: &[String],
+) -> Result<Value, String> {
     let (owner, name) = repo
         .split_once('/')
         .ok_or_else(|| format!("invalid repository slug {repo:?}"))?;
@@ -681,9 +736,7 @@ fn graphql(
         "-F".to_owned(),
         format!("name={name}"),
     ];
-    if let Some(number) = number {
-        args.extend(["-F".to_owned(), format!("number={number}")]);
-    }
+    args.extend_from_slice(extra);
     let raw = actions.run_gh(&args).map_err(|error| error.to_string())?;
     let value = serde_json::from_str::<Value>(&raw).map_err(|error| error.to_string())?;
     if value.get("errors").is_some_and(|errors| !errors.is_null()) {
@@ -941,6 +994,31 @@ pub(super) fn parse_target(repository: &Value, number: u64) -> Result<TargetStat
     }
 }
 
+/// Parse [`RELEASE_QUERY`]'s repository for the release of `tag`. Only an
+/// explicit `null` means that there is no release; anything missing or
+/// contradictory is an error, never "published".
+pub(super) fn parse_release(repository: &Value, tag: &str) -> Result<TargetState, String> {
+    let release = repository
+        .get("release")
+        .ok_or("no release field in the answer")?;
+    if release.is_null() {
+        return Ok(TargetState::NoRelease);
+    }
+    if release.get("tagName").and_then(Value::as_str) != Some(tag) {
+        return Err(format!("the answer names another release than {tag}"));
+    }
+    match release.get("isDraft").and_then(Value::as_bool) {
+        Some(true) => Ok(TargetState::ReleaseDraft),
+        Some(false) => release
+            .get("publishedAt")
+            .and_then(Value::as_str)
+            .and_then(parse_time)
+            .map(|_| TargetState::ReleasePublished)
+            .ok_or_else(|| "a release that is no draft has no publication time".to_owned()),
+        None => Err("the release does not say whether it is a draft".to_owned()),
+    }
+}
+
 fn parse_time(text: &str) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(text)
         .ok()
@@ -967,6 +1045,14 @@ impl HoldIo for GitHubHoldIo<'_> {
         let scoped = self.actions.clone().with_repo_override(&target.repo);
         graphql(&scoped, TARGET_QUERY, &target.repo, Some(target.pr))
             .and_then(|repository| parse_target(&repository, target.pr))
+    }
+
+    fn read_release(&self, release: &Release) -> Result<TargetState, String> {
+        let scoped = self.actions.clone().with_repo_override(&release.repo);
+        // `-f` keeps the tag a string: `-F` would turn a tag `2026` into a number.
+        let tag = ["-f".to_owned(), format!("tag={}", release.tag)];
+        graphql_with(&scoped, RELEASE_QUERY, &release.repo, &tag)
+            .and_then(|repository| parse_release(&repository, &release.tag))
     }
 
     fn post_comment(&self, number: u64, body: &str) -> Result<(), String> {

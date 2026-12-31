@@ -80,6 +80,37 @@ No commit is lost, because P's branch holds all of them, and the close can be
 undone. P still needs its own exact-head approval over the full diff. The
 admission guard is unchanged: it still refuses P while Q is open.
 
+## Closing on a landed commit (shipped, guard only)
+
+Some repositories take most work as direct commits, so no merged pull request
+can name the old one. `pr-close-guard` then allows `ghapp pr close Q` when every
+one of these holds, and refuses on any doubt or failed read:
+
+- Q's base is the repository's default branch;
+- a comment on Q from a repository member or an App has a line of its own that
+  says `Content landed in commit <sha>`, with all 40 characters;
+- that commit is on the live base, and is later than the commit Q started from;
+- at that commit, every path Q deletes is absent, and every path Q adds or
+  modifies has the same mode as Q's head and either the same content or all of
+  Q's change;
+- neither Q's head nor the base moved while the guard read them.
+
+"All of Q's change" is judged line by line. Each run of added lines is there as
+one unbroken block. Each added line occurs at least as often as in Q's head, so
+a line the file already had does not count for the added one. Each removed line
+occurs no more often than in Q's head. Blank lines are not counted. A file where
+Q adds no text needs identical content.
+
+Renames, copies, mode changes, 300 or more files, and changed files that are
+binary, over 1 MB or over 5,000 lines prove nothing. The comment only points at
+the commit: wrong words cannot close a pull request whose content is missing.
+This is proof by content, so it is not the "closing on text evidence" that stays
+with the owner (below).
+
+The proof says the change landed, not that it is still there. A later commit may
+have edited or reverted it, as with a merged successor. A pull request that newer
+work replaced with different text does not pass.
+
 ## Closing (proposed: owner approval required; not implemented)
 
 This is a new write capability, so it is not in this change. The proposal is
@@ -140,8 +171,8 @@ and enabling the capability per repository.
 
 `docs/ghapp-guards.md` lists the guard family. Closing a pull request is
 already governed by `pr-close-guard`, which allows a close only for a head
-contained by its live base, held by a merged successor that names it, or held by
-an approved open successor (above). close-superseded adds no guard bypass. It adds a
+contained by its live base, held by a merged successor that names it, held by
+an approved open successor, or held by a landed commit (above). close-superseded adds no guard bypass. It adds a
 steward write path that calls the same close, so the guard judges it like any
 other close. The rollup reconciler's `close_landed_members` already works this
 way for landed rollup members.

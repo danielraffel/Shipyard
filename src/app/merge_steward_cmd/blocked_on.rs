@@ -833,13 +833,7 @@ fn generated_path_wait(
     let (token, shared) = parts
         .iter()
         .find_map(|part| super::generated_paths::parse_token(part))?;
-    let detail = shared.map(|shared| {
-        format!(
-            "shares generated path(s) {shared} with that queued entry; admitted on the first \
-             pass after it leaves the queue"
-        )
-    });
-    Some(green(token, green_since(), detail))
+    Some(green(token, green_since(), shared))
 }
 
 fn admitted(mutation: Option<&str>) -> bool {
