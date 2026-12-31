@@ -304,7 +304,7 @@ pub(crate) fn pass(
             .collect::<Vec<_>>();
             match gh(&args).map(|raw| pr_disposition(&raw)) {
                 Ok(PrDisposition::Finished) => {
-                    action = "Checks finished; the steward admits it; nothing to do.";
+                    action = "Check the PR state before reporting a merge. Green checks alone do not confirm admission.";
                 }
                 Ok(PrDisposition::Pending) => {
                     let _ = waits::record_check_wait(

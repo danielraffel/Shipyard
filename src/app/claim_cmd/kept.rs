@@ -2,7 +2,7 @@
 //! work around [`crate::kept_repair`], which holds the decisions.
 
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
@@ -12,16 +12,17 @@ use super::super::CliFailure;
 use super::{WRITE_TIMEOUT, fleet_gh, git_here, git_ok, repo_or_origin, run_tool};
 use crate::claim_fence::{FenceIo, Read, Write as Post};
 use crate::kept_repair::{
-    Blocker, Git, KeepRequest, OWNER, Outcome, Record, Store, finish, finish_current,
-    keep_and_announce, over, read_pull, retry, sha256,
+    Blocker, Git, KEEP_SCRATCH, KeepRequest, OWNER, Outcome, Record, SCRATCH, Store, builds_on,
+    finish, finish_current, keep_and_announce, over, read_pull, retry, scratch_lock, sha256,
 };
+use crate::process::run_output_with_input_until;
 
 /// One git transfer may not hang longer than this.
 const GIT_TIMEOUT: Duration = Duration::from_mins(10);
+/// Longer than every git step of one `keep` together.
+const KEEP_SCRATCH_AGE: Duration = Duration::from_hours(2);
 /// How often `keep` tries a busy lock again, a second each time.
 const LOCK_TRIES: u32 = 60;
-/// Names the scratch repository of one push, so a later pass can remove it.
-const SCRATCH: &str = ".push-";
 /// Tracked hooks a push from a bare repository would not run.
 const PUSH_HOOKS: [&str; 2] = [".githooks/pre-push", ".husky/pre-push"];
 
@@ -46,15 +47,69 @@ fn git_until(command: &mut std::process::Command, what: &str) -> Result<String, 
 }
 
 impl Git for RealGit<'_> {
-    fn bundle(&self, worktree: &Path, base_head: &str, bundle: &Path) -> Result<(), String> {
-        git_until(
-            git_here(worktree)
-                .args(["bundle", "create", "--quiet"])
-                .arg(bundle)
-                .args(["HEAD", &format!("^{base_head}")]),
-            "git bundle create",
-        )
-        .map(drop)
+    /// A partial clone that merged the default branch lacks older files of it: they are fetched.
+    /// This works beside the clone: in it git took minutes, and its config is the lane's.
+    fn bundle(
+        &self,
+        worktree: &Path,
+        record: &Record,
+        scratch: &Path,
+        bundle: &Path,
+    ) -> Result<(), String> {
+        let objects = git_ok(git_here(worktree).args([
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "objects",
+        ]))?;
+        // The filter makes this one a partial clone too, so it is only a source of objects.
+        let live = beside(&scratch.join("live.git"), &[&objects])?;
+        let remote = (self.remote)(&record.repo);
+        let fetch = |refs: &str, what: &str| {
+            git_until(
+                git_here(&live)
+                    .args(["fetch", "--quiet", "--no-tags", "--filter=blob:none"])
+                    .args([&remote, refs]),
+                what,
+            )
+        };
+        let main = fetch("HEAD:refs/kept/main", "git fetch the default branch");
+        let live_objects = live.join("objects").to_string_lossy().into_owned();
+        let whole = beside(&scratch.join("whole.git"), &[&objects, &live_objects])?;
+        let git = |args: &[&str], what: &str| git_until(git_here(&whole).args(args), what);
+        git(
+            &["update-ref", "--no-deref", "HEAD", &record.commit],
+            "git update-ref",
+        )?;
+        // Only what the pull request had in common with the default branch stays out: that branch
+        // must refuse force pushes and deletion. The pull request's own history goes in, because
+        // its author can replace it, and so does what the repair merged. No answer: all goes in.
+        let known = main.as_ref().ok().and_then(|_| {
+            let args = ["merge-base", &record.base_head, "refs/kept/main"];
+            git_ok(git_here(&live).args(args)).ok()
+        });
+        let mut range = vec!["HEAD".to_owned()];
+        range.extend(known.map(|commit| format!("^{commit}")));
+        let range: Vec<&str> = range.iter().map(String::as_str).collect();
+        let path = bundle.to_string_lossy();
+        // Git refuses here when an object is missing: this repository fetches nothing by itself.
+        let write = || {
+            git(
+                &[&["bundle", "create", "--quiet", &path], &range[..]].concat(),
+                "git bundle create",
+            )
+        };
+        write()
+            .or_else(|error| {
+                if let Err(why) = &main {
+                    return Err(format!(
+                        "{error} (the default branch could not be read: {why})"
+                    ));
+                }
+                fetch_files(&whole, &range, &remote)?;
+                write()
+            })
+            .map(drop)
     }
 
     fn head(&self, worktree: &Path) -> Result<String, String> {
@@ -111,6 +166,7 @@ impl Git for RealGit<'_> {
                 record.base_head
             ));
         }
+        fetch_prerequisites(dir, bundle, "origin")?;
         git(
             &[
                 "fetch",
@@ -164,6 +220,88 @@ impl Git for RealGit<'_> {
     }
 }
 
+/// An empty repository at `dir` that reads the objects of others, with no config of theirs.
+fn beside(dir: &Path, objects: &[&str]) -> Result<PathBuf, String> {
+    let failed = |error: std::io::Error| format!("{}: {error}", dir.display());
+    std::fs::create_dir_all(dir).map_err(failed)?;
+    git_until(
+        git_here(dir).args(["init", "--quiet", "--bare"]),
+        "git init",
+    )?;
+    // Quoted, as git reads a path with special characters.
+    let quoted: Result<Vec<_>, _> = objects.iter().map(serde_json::to_string).collect();
+    let list = quoted.map_err(|error| error.to_string())?.join("\n") + "\n";
+    std::fs::write(dir.join("objects/info/alternates"), list).map_err(failed)?;
+    Ok(dir.to_path_buf())
+}
+
+/// Fetch from `remote` the commits that the bundle builds on and `dir` lacks. No filter: a
+/// full clone must stay full. Returns every commit the bundle builds on.
+fn fetch_prerequisites(dir: &Path, bundle: &Path, remote: &str) -> Result<Vec<String>, String> {
+    let bytes = std::fs::read(bundle).map_err(|error| format!("{}: {error}", bundle.display()))?;
+    let commits = builds_on(&bytes)
+        .ok_or_else(|| format!("{} has an unreadable header", bundle.display()))?;
+    for commit in &commits {
+        let has = git_until(
+            git_here(dir).env("GIT_NO_LAZY_FETCH", "1").args([
+                "cat-file",
+                "-e",
+                &format!("{commit}^{{commit}}"),
+            ]),
+            "git cat-file",
+        );
+        if has.is_err() {
+            git_until(
+                git_here(dir).args(["fetch", "--quiet", "--no-tags", remote, commit]),
+                "git fetch what the kept commit builds on",
+            )?;
+        }
+    }
+    Ok(commits)
+}
+
+/// Fetch from `remote` the files of the commits in `range` that `dir` lacks: the own remote of a
+/// partial clone may be a fork that does not have them. Each round can uncover a level of folders.
+fn fetch_files(dir: &Path, range: &[&str], remote: &str) -> Result<(), String> {
+    let mut before = String::new();
+    loop {
+        // `--quiet` leaves out what is there; git prints every missing object all the same.
+        let listed = git_until(
+            git_here(dir)
+                .env("GIT_NO_LAZY_FETCH", "1")
+                .args(["rev-list", "--objects", "--quiet", "--missing=print"])
+                .args(range),
+            "git rev-list",
+        )?;
+        let missing: Vec<_> = listed.lines().filter_map(|l| l.strip_prefix('?')).collect();
+        let missing = missing.join("\n");
+        if missing.is_empty() {
+            return Ok(());
+        }
+        if missing == before {
+            let commits = range.join(" ");
+            return Err(format!("{remote} does not send the files of {commits}"));
+        }
+        let until = Instant::now() + GIT_TIMEOUT;
+        let what = "git fetch the files the kept commit builds on".to_owned();
+        let output = run_output_with_input_until(
+            git_here(dir)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .args(["fetch", "--quiet", "--no-tags", "--no-write-fetch-head"])
+                .args(["--stdin", remote]),
+            missing.as_bytes(),
+            until,
+            what.clone(),
+        )
+        .map_err(|error| error.to_string())?;
+        if !output.status.success() {
+            let why = String::from_utf8_lossy(&output.stderr);
+            return Err(format!("{what}: {}", why.trim()));
+        }
+        before = missing;
+    }
+}
+
 fn check_bundle(record: &Record, bundle: &Path) -> Result<(), String> {
     let bytes = std::fs::read(bundle).map_err(|error| format!("{}: {error}", bundle.display()))?;
     if sha256(&bytes) == record.bundle_sha256 {
@@ -174,10 +312,12 @@ fn check_bundle(record: &Record, bundle: &Path) -> Result<(), String> {
 }
 
 fn is_ancestor(dir: &Path, base: &str, commit: &str) -> Result<bool, String> {
-    let output = git_here(dir)
-        .args(["merge-base", "--is-ancestor", base, commit])
-        .output()
-        .map_err(|error| format!("git could not run: {error}"))?;
+    let output = crate::process::run_output_until(
+        git_here(dir).args(["merge-base", "--is-ancestor", base, commit]),
+        Instant::now() + GIT_TIMEOUT,
+        "git merge-base".to_owned(),
+    )
+    .map_err(|error| error.to_string())?;
     match output.status.code() {
         Some(0) => Ok(true),
         Some(1) => Ok(false),
@@ -185,7 +325,7 @@ fn is_ancestor(dir: &Path, base: &str, commit: &str) -> Result<bool, String> {
     }
 }
 
-fn github_remote(repo: &str) -> String {
+pub(super) fn github_remote(repo: &str) -> String {
     format!("git@github.com:{repo}.git")
 }
 
@@ -239,8 +379,8 @@ pub(super) fn keep_command<W: Write>(
         blocker: Blocker::parse(&args.blocker).ok_or_else(|| usage("unknown --blocker"))?,
         gate: args.gate.trim(),
     };
-    let now = Utc::now();
-    let kept = keep_and_announce(&store, &git, &write_comment, cwd, &request, now, LOCK_TRIES)
+    let at = &Utc::now;
+    let kept = keep_and_announce(&store, &git, &write_comment, cwd, &request, at, LOCK_TRIES)
         .map_err(|error| failed(format!("claim keep refused: {error}")))?;
     let Some((record, announced)) = kept else {
         writeln!(
@@ -289,37 +429,30 @@ pub(super) fn kept_command<W: Write>(
         pr.is_none_or(|pr| record.pr == pr)
             && repo.is_none_or(|repo| record.repo.eq_ignore_ascii_case(repo))
     });
+    let listed: Vec<_> = records.iter().map(|record| record.kept_at).collect();
     let mut rows = Vec::new();
     for mut record in records {
         let label = format!("{}#{} {}", record.repo, record.pr, record.commit);
         let now = Utc::now();
-        match read_pull(read, &record.repo, record.pr)
-            .and_then(|pull| over(read, &record, &pull, now))
-        {
+        let pull = read_pull(read, &record.repo, record.pr);
+        let head = pull.as_ref().ok().map(|pull| pull.head.clone());
+        match pull.and_then(|pull| over(read, &record, &pull, now)) {
             Ok(Some(why)) => {
                 let ended = store
                     .lock()
                     .and_then(|_lock| finish_current(&store, write, &record, why));
-                let replaced = match ended {
-                    Ok(true) => {
-                        eprintln!("claim kept: {label} ended: {why}");
-                        false
-                    }
-                    Ok(false) => {
-                        let Some(current) = store.of(&record.repo, record.pr).into_iter().next()
-                        else {
-                            continue;
-                        };
-                        record = current;
-                        true
-                    }
+                match ended {
+                    Ok(true) => eprintln!("claim kept: {label} ended: {why}"),
+                    Ok(false) => {}
                     Err(error) => {
                         eprintln!("claim kept: {label} is over ({why}), but: {error}");
-                        false
                     }
-                };
-                if !replaced {
-                    continue;
+                }
+                // One that was kept meanwhile is not in the list yet.
+                let mut current = store.of(&record.repo, record.pr).into_iter();
+                match current.find(|record| !listed.contains(&record.kept_at)) {
+                    Some(newer) => record = newer,
+                    None => continue,
                 }
             }
             Ok(None) => {}
@@ -327,6 +460,10 @@ pub(super) fn kept_command<W: Write>(
         }
         let mut row = serde_json::to_value(&record).unwrap_or_default();
         row["bundle"] = store.bundle(&record).to_string_lossy().into_owned().into();
+        if let Some(head) = head {
+            row["overtaken"] = (head != record.base_head).into();
+            row["pull_request_head"] = head.into();
+        }
         rows.push(row);
     }
     let text = serde_json::to_string_pretty(&rows).map_err(failed)?;
@@ -348,6 +485,7 @@ pub(super) fn resume_command<W: Write>(
     repo: Option<String>,
     cwd: &Path,
     state_dir: &Path,
+    remote: &dyn Fn(&str) -> String,
     stdout: &mut W,
 ) -> Result<ExitCode, CliFailure> {
     let repo = repo_or_origin(cwd, repo)?;
@@ -360,6 +498,11 @@ pub(super) fn resume_command<W: Write>(
     let bundle = store.bundle(&record);
     let refused = |error: String| failed(format!("claim resume: {error}"));
     check_bundle(&record, &bundle).map_err(refused)?;
+    // From the repository of the pull request: `origin` may be a fork that lags behind it.
+    let remote = remote(&record.repo);
+    for commit in fetch_prerequisites(cwd, &bundle, &remote).map_err(refused)? {
+        fetch_files(cwd, &["--no-walk", &commit], &remote).map_err(refused)?;
+    }
     git_until(
         git_here(cwd)
             .args(["fetch", "--quiet", "--no-tags"])
@@ -404,7 +547,13 @@ pub(super) fn retry_command<W: Write>(
     };
     // What a killed pass left behind.
     for entry in std::fs::read_dir(store.root()).map_err(failed)?.flatten() {
-        if entry.file_name().to_string_lossy().starts_with(SCRATCH) {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let old = || {
+            let changed = entry.metadata().and_then(|data| data.modified()).ok();
+            changed.and_then(|at| at.elapsed().ok()) > Some(KEEP_SCRATCH_AGE)
+                && scratch_lock(&entry.path()).is_ok()
+        };
+        if name.starts_with(SCRATCH) || (name.starts_with(KEEP_SCRATCH) && old()) {
             let _ = std::fs::remove_dir_all(entry.path());
         }
     }

@@ -3,8 +3,62 @@
 All notable changes to Shipyard are documented here. Each published version links
 to its [GitHub Release](https://github.com/danielraffel/Shipyard/releases).
 
+<a id="v05600"></a>
+## 0.560.0 - 2026-12-31
+
+- release/version at land ([#2749](https://github.com/danielraffel/Shipyard/pull/2749))
+- lane/close guard landed commit ([#2748](https://github.com/danielraffel/Shipyard/pull/2748))
+- lane/sy kept repair advice ([#2746](https://github.com/danielraffel/Shipyard/pull/2746))
+- release/changelog sync ([#2733](https://github.com/danielraffel/Shipyard/pull/2733))
+
+<a id="v05590"></a>
+## [0.559.0] - 2026-12-29
+
+- release/version at land ([#2731](https://github.com/danielraffel/Shipyard/pull/2731))
+- fix/provisional admission guidance 20261230 ([#2729](https://github.com/danielraffel/Shipyard/pull/2729))
+- release/changelog sync ([#2725](https://github.com/danielraffel/Shipyard/pull/2725))
+
+<a id="v05580"></a>
+## [0.558.0] - 2026-12-29
+
+- release/version at land ([#2724](https://github.com/danielraffel/Shipyard/pull/2724))
+- release/changelog sync ([#2723](https://github.com/danielraffel/Shipyard/pull/2723))
+- lane/sy keep merged pr ([#2705](https://github.com/danielraffel/Shipyard/pull/2705))
+
+<a id="v05570"></a>
+## [0.557.0] - 2026-12-29
+
+- release/version at land ([#2722](https://github.com/danielraffel/Shipyard/pull/2722))
+- release/changelog sync ([#2721](https://github.com/danielraffel/Shipyard/pull/2721))
+- lane/sy hold release condition ([#2720](https://github.com/danielraffel/Shipyard/pull/2720))
+
+<a id="v05560"></a>
+## [0.556.0] - 2026-12-29
+
+- release/version at land ([#2719](https://github.com/danielraffel/Shipyard/pull/2719))
+- lane/sy claim live secret ([#2718](https://github.com/danielraffel/Shipyard/pull/2718))
+- release/changelog sync ([#2717](https://github.com/danielraffel/Shipyard/pull/2717))
+
+<a id="v05550"></a>
+## [0.555.0] - 2026-12-29
+
+- release/version at land ([#2715](https://github.com/danielraffel/Shipyard/pull/2715))
+- lane/sy claim proof write ([#2716](https://github.com/danielraffel/Shipyard/pull/2716))
+- lane/sy daemon git pr ([#2704](https://github.com/danielraffel/Shipyard/pull/2704))
+- lane/sy enqueue alarm pr ([#2707](https://github.com/danielraffel/Shipyard/pull/2707))
+- lane/sy claim proof read pr ([#2708](https://github.com/danielraffel/Shipyard/pull/2708))
+- release/changelog sync ([#2711](https://github.com/danielraffel/Shipyard/pull/2711))
+
+<a id="v05540"></a>
+## [0.554.0] - 2026-12-28
+
+- release/version at land ([#2709](https://github.com/danielraffel/Shipyard/pull/2709))
+- lane/sy hold targets pr ([#2700](https://github.com/danielraffel/Shipyard/pull/2700))
+- lane/sy relay holder pr ([#2703](https://github.com/danielraffel/Shipyard/pull/2703))
+- release/changelog sync ([#2699](https://github.com/danielraffel/Shipyard/pull/2699))
+
 <a id="v05531"></a>
-## 0.553.1 - 2026-12-28
+## [0.553.1] - 2026-12-28
 
 - release/version at land ([#2698](https://github.com/danielraffel/Shipyard/pull/2698))
 - release/changelog sync ([#2692](https://github.com/danielraffel/Shipyard/pull/2692))
@@ -4402,6 +4456,13 @@ to its [GitHub Release](https://github.com/danielraffel/Shipyard/releases).
 
 - feat/shipyard phases 1 4 ([#1](https://github.com/danielraffel/Shipyard/pull/1))
 
+[0.559.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.559.0
+[0.558.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.558.0
+[0.557.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.557.0
+[0.556.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.556.0
+[0.555.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.555.0
+[0.554.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.554.0
+[0.553.1]: https://github.com/danielraffel/Shipyard/releases/tag/v0.553.1
 [0.553.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.553.0
 [0.552.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.552.0
 [0.551.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.551.0

@@ -12,9 +12,14 @@ const RUNNING_WAIT: Duration = Duration::from_secs(30);
 /// The first wait of a waiting job. Each look that finds the same jobs doubles it.
 const FIRST_WAIT: Duration = Duration::from_mins(1);
 const LONGEST_WAIT: Duration = Duration::from_mins(10);
-/// A job may start on a look that is not older than this: one of this tick or the last. The
-/// provider's answer in it can be older by the time for which an observer reuses one.
-const FRESH: Duration = Duration::from_secs(5);
+/// A job may start on an answer that is not older than this. An observer reuses one for 30
+/// seconds, and a tick that reads many checkouts takes ten more.
+const FRESH: Duration = Duration::from_secs(45);
+/// For how long a job that could start waits for an answer. An outage of GitHub delays a start
+/// by this much and does not stop it.
+const HOLD_LIMIT: Duration = Duration::from_mins(2);
+/// For how long such a job keeps its place, so that no later one overtakes it during one look.
+const KEEP_PLACE: Duration = Duration::from_secs(30);
 
 /// What decides whether a look is out of date before its time: job id, running, cancel requested.
 pub(crate) type Jobs = BTreeSet<(String, bool, bool)>;
@@ -39,10 +44,11 @@ impl CheckoutSchedule {
         })
     }
 
-    /// Record a look, whatever it found. `cut_short`: there was no time left to ask the provider.
-    /// That look counts as well, or a slow checkout would never let its job start.
-    pub(crate) fn looked(&mut self, cwd: &Path, jobs: Jobs, now: Instant, cut_short: bool) {
-        let wait = if cut_short || jobs.iter().any(|(_, running, _)| *running) {
+    /// Record that the checkout was read, whatever came of it. This decides only when it is read
+    /// again; whether a job may start is up to [`StartFence`]. `again_soon`: there is no
+    /// answer from GitHub about a waiting job.
+    pub(crate) fn looked(&mut self, cwd: &Path, jobs: Jobs, now: Instant, again_soon: bool) {
+        let wait = if again_soon || jobs.iter().any(|(_, running, _)| *running) {
             RUNNING_WAIT
         } else {
             match self.0.get(cwd) {
@@ -59,13 +65,11 @@ impl CheckoutSchedule {
         self.0.insert(cwd.to_path_buf(), look);
     }
 
-    /// Whether a job of `cwd` may start. When the last look is too old, ask for a new one.
-    /// A checkout without a look is not this schedule's to refuse.
-    pub(crate) fn may_start(&mut self, cwd: &Path, now: Instant) -> bool {
-        self.0.get_mut(cwd).is_none_or(|look| {
-            look.wanted = now.duration_since(look.at) > FRESH;
-            !look.wanted
-        })
+    /// A job that could start has had no answer since `since`. Look on the next tick, once.
+    pub(crate) fn want(&mut self, cwd: &Path, since: Instant) {
+        if let Some(look) = self.0.get_mut(cwd) {
+            look.wanted |= look.at <= since;
+        }
     }
 
     /// Forget the checkouts that have no job any more.
@@ -83,6 +87,65 @@ impl CheckoutSchedule {
     pub(crate) fn age(&mut self, by: Duration) {
         for look in self.0.values_mut() {
             look.at = look.at.checked_sub(by).expect("an earlier instant");
+        }
+    }
+}
+
+/// Whether a waiting ship job may start.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Start {
+    Now,
+    /// Not before there is an answer about its pull request. `keep_place`: nothing else may take
+    /// what this job is about to use.
+    Held {
+        since: Instant,
+        keep_place: bool,
+    },
+}
+
+/// What is known about the pull requests of waiting ship jobs, by job and not by checkout: two
+/// jobs of one checkout can have different commits.
+#[derive(Default)]
+pub(crate) struct StartFence {
+    /// When GitHub answered for the job, and the answer was not that its commit is merged.
+    answered: BTreeMap<String, Instant>,
+    /// Since when a job that could start has no answer.
+    held: BTreeMap<String, Instant>,
+}
+
+impl StartFence {
+    /// GitHub answered for the job at `at`.
+    pub(crate) fn answered(&mut self, id: String, at: Instant) {
+        self.answered
+            .retain(|_, old| at.saturating_duration_since(*old) <= FRESH);
+        self.answered.insert(id, at);
+    }
+
+    /// Whether the job, which could start otherwise, may do so.
+    pub(crate) fn may_start(&mut self, id: &str, now: Instant) -> Start {
+        let old = |at: &Instant| now.saturating_duration_since(*at) > FRESH;
+        self.answered.retain(|_, at| !old(at));
+        let since = *self.held.entry(id.to_owned()).or_insert(now);
+        let held_for = now.saturating_duration_since(since);
+        if self.answered.contains_key(id) || held_for >= HOLD_LIMIT {
+            return Start::Now;
+        }
+        Start::Held {
+            since,
+            keep_place: held_for < KEEP_PLACE,
+        }
+    }
+
+    /// End the wait of every job but `held`: the others started, ended or cannot start now.
+    pub(crate) fn keep_held(&mut self, held: &BTreeSet<String>) {
+        self.held.retain(|id, _| held.contains(id));
+    }
+
+    /// Make every answer and every wait `by` older.
+    #[cfg(test)]
+    pub(crate) fn age(&mut self, by: Duration) {
+        for at in self.answered.values_mut().chain(self.held.values_mut()) {
+            *at = at.checked_sub(by).expect("an earlier instant");
         }
     }
 }
@@ -136,31 +199,46 @@ mod tests {
     }
 
     #[test]
-    fn a_look_that_ran_out_of_time_lets_the_job_start_and_is_repeated_soon() {
+    fn a_wanted_look_is_done_once() {
         let (cwd, now) = (Path::new("/checkout"), Instant::now());
         let mut schedule = CheckoutSchedule::default();
         let waiting = jobs("a", false, false);
-        for _ in 0..3 {
-            schedule.looked(cwd, waiting.clone(), now, true);
-        }
-        assert!(schedule.may_start(cwd, now));
-        assert!(schedule.due(cwd, &waiting, now + RUNNING_WAIT));
+        schedule.looked(cwd, waiting.clone(), now, false);
+        let since = now + Duration::from_secs(1);
+        assert!(!schedule.due(cwd, &waiting, since));
+        schedule.want(cwd, since);
+        assert!(schedule.due(cwd, &waiting, since));
+        let look = since + Duration::from_secs(1);
+        schedule.looked(cwd, waiting.clone(), look, false);
+        schedule.want(cwd, since);
+        assert!(!schedule.due(cwd, &waiting, look));
     }
 
     #[test]
-    fn a_job_starts_only_on_a_fresh_look() {
-        let (cwd, now) = (Path::new("/checkout"), Instant::now());
-        let mut schedule = CheckoutSchedule::default();
-        assert!(schedule.may_start(cwd, now), "never looked at");
-        let waiting = jobs("a", false, false);
-        schedule.looked(cwd, waiting.clone(), now, false);
-        schedule.looked(cwd, waiting.clone(), now, false);
-        assert!(schedule.may_start(cwd, now + FRESH));
-        let later = now + FRESH + Duration::from_secs(1);
-        assert!(!schedule.due(cwd, &waiting, later));
-        assert!(!schedule.may_start(cwd, later));
-        assert!(schedule.due(cwd, &waiting, later), "asked for");
-        schedule.looked(cwd, waiting, later, false);
-        assert!(schedule.may_start(cwd, later));
+    fn only_an_answer_about_the_job_itself_lets_it_start() {
+        let now = Instant::now();
+        let mut fence = StartFence::default();
+        fence.answered("other".to_owned(), now);
+        let held = |since, keep_place| Start::Held { since, keep_place };
+        assert_eq!(fence.may_start("a", now), held(now, true));
+        let later = now + KEEP_PLACE;
+        assert_eq!(fence.may_start("a", later), held(now, false));
+        fence.answered("a".to_owned(), later);
+        assert_eq!(fence.may_start("a", later + FRESH), Start::Now);
+    }
+
+    #[test]
+    fn an_old_answer_does_not_count_and_an_outage_delays_a_start_by_two_minutes() {
+        let now = Instant::now();
+        let mut fence = StartFence::default();
+        fence.answered("a".to_owned(), now);
+        let old = now + FRESH + Duration::from_secs(1);
+        assert_ne!(fence.may_start("a", old), Start::Now);
+        let last = old + Duration::from_secs(119);
+        assert_ne!(fence.may_start("a", last), Start::Now);
+        assert_eq!(fence.may_start("a", old + HOLD_LIMIT), Start::Now);
+        // A job that could not start meanwhile waits for its own answer from the beginning.
+        fence.keep_held(&BTreeSet::new());
+        assert_ne!(fence.may_start("a", old + HOLD_LIMIT), Start::Now);
     }
 }

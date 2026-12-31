@@ -33,7 +33,7 @@ use crate::queue_request::{
 };
 use crate::queue_scheduler::{AlreadyMergedCancellation, AlreadyMergedObserver};
 
-use crate::checkout_schedule::{CheckoutSchedule, Jobs};
+use crate::checkout_schedule::{CheckoutSchedule, Jobs, Start, StartFence};
 use crate::ship::persist_terminal_outcome;
 use crate::worker_process_custody::{
     ProcessLiveness, related_process_inventory, related_process_inventory_since,
@@ -198,6 +198,11 @@ pub struct ExecutionSupervisor {
     foreground_looks: CheckoutSchedule,
     /// Last inventory look that found a related process for a dead foreground job.
     foreground_inventory_looks: BTreeMap<String, Instant>,
+    start_fence: StartFence,
+    /// Merges that GitHub reported, of waiting and of running jobs, until the queue has recorded
+    /// them. Another process can hold its lock, and the next look may be minutes away.
+    merged_pending: Vec<AlreadyMergedCancellation>,
+    merged_running: Vec<AlreadyMergedCancellation>,
     next_queue_absent_recovery: std::time::Instant,
     queue_absent_recovery_in_flight: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// This host's current boot ([`crate::boot_identity::current`]).
@@ -245,6 +250,9 @@ impl ExecutionSupervisor {
             daemon_looks: CheckoutSchedule::default(),
             foreground_looks: CheckoutSchedule::default(),
             foreground_inventory_looks: BTreeMap::new(),
+            start_fence: StartFence::default(),
+            merged_pending: Vec::new(),
+            merged_running: Vec::new(),
             next_queue_absent_recovery: std::time::Instant::now(),
             queue_absent_recovery_in_flight: std::sync::Arc::new(
                 std::sync::atomic::AtomicBool::new(false),
@@ -423,11 +431,14 @@ impl ExecutionSupervisor {
     }
 
     fn observe_merged_ship_jobs(&mut self) -> Result<(), SupervisorError> {
-        let deadline = Instant::now() + MERGED_OBSERVATION_TICK_BUDGET;
+        self.look_for_merges(Instant::now() + MERGED_OBSERVATION_TICK_BUDGET)?;
+        self.record_merges()
+    }
+
+    fn look_for_merges(&mut self, deadline: Instant) -> Result<(), SupervisorError> {
         let request_store = QueueRequestStore::new(&self.state_dir)?;
-        let mut queue = Queue::new(&self.state_dir)?;
         let (mut jobs_by_cwd, mut foreground_jobs_by_cwd, collection_complete) =
-            Self::collect_merged_ship_jobs(&mut queue, &request_store, deadline)?;
+            Self::collect_merged_ship_jobs(&self.state_dir, &request_store, deadline)?;
         self.forget_checkouts_except(&jobs_by_cwd, &foreground_jobs_by_cwd, collection_complete);
         if jobs_by_cwd.is_empty() && foreground_jobs_by_cwd.is_empty() {
             return Ok(());
@@ -442,20 +453,20 @@ impl ExecutionSupervisor {
         {
             cwd_entries.rotate_left(index);
         }
-        let mut pending = Vec::new();
-        let mut running = Vec::new();
+        let (mut pending, mut running) = (Vec::new(), Vec::new());
         for (cwd, scoped_entries) in cwd_entries {
             if Instant::now() >= deadline {
                 break;
             }
             self.merge_observer_cwd_cursor = Some(cwd.clone());
             let jobs = looked_for(&scoped_entries);
+            let all: Vec<_> = scoped_entries.iter().map(|(job, _)| job.clone()).collect();
             let Ok(config) = crate::config::LoadedConfig::load_from_cwd_with_global_dir(
                 self.mode,
                 &cwd,
                 self.global_dir.clone(),
             ) else {
-                self.daemon_looks.looked(&cwd, jobs, Instant::now(), false);
+                self.daemon_looks.looked(&cwd, jobs, Instant::now(), true);
                 continue;
             };
             let Some(trusted_provenance) = scoped_entries.iter().find_map(|(_, provenance)| {
@@ -464,7 +475,7 @@ impl ExecutionSupervisor {
                     .ok()
                     .map(|()| provenance.clone())
             }) else {
-                self.daemon_looks.looked(&cwd, jobs, Instant::now(), false);
+                self.daemon_looks.looked(&cwd, jobs, Instant::now(), true);
                 continue;
             };
             let signature = trusted_provenance
@@ -494,6 +505,7 @@ impl ExecutionSupervisor {
                 .filter(|(_, provenance)| provenance == &trusted_provenance)
                 .map(|(job, _)| job)
                 .collect::<Vec<_>>();
+            let start = Instant::now();
             pending.extend(
                 observer.observe_pending_until(
                     &scoped_jobs,
@@ -505,6 +517,9 @@ impl ExecutionSupervisor {
                         .unwrap_or(deadline),
                 ),
             );
+            for (id, at) in observer.answers(&scoped_jobs, &request_store) {
+                self.start_fence.answered(id, at);
+            }
             running.extend(observer.observe_running_until(
                 &scoped_jobs,
                 &request_store,
@@ -512,9 +527,9 @@ impl ExecutionSupervisor {
                 None,
                 deadline,
             ));
-            let now = Instant::now();
+            let again_soon = !observer.knows_all(&all, &request_store, start);
             self.daemon_looks
-                .looked(&cwd, jobs, now, cut_short(now, deadline));
+                .looked(&cwd, jobs, Instant::now(), again_soon);
         }
         let (foreground_pending, foreground_running) = self.observe_foreground_merged_ship_jobs(
             foreground_jobs_by_cwd,
@@ -523,27 +538,44 @@ impl ExecutionSupervisor {
         );
         pending.extend(foreground_pending);
         running.extend(foreground_running);
-        self.apply_merge_cancellations(pending, running)
+        self.remember(pending, running);
+        Ok(())
+    }
+
+    fn remember(
+        &mut self,
+        pending: Vec<AlreadyMergedCancellation>,
+        running: Vec<AlreadyMergedCancellation>,
+    ) {
+        for (known, found) in [
+            (&mut self.merged_pending, pending),
+            (&mut self.merged_running, running),
+        ] {
+            for item in found {
+                known.retain(|old| old.job_id != item.job_id);
+                known.push(item);
+            }
+        }
     }
 
     /// Drop what was remembered about checkouts that have no job any more. When the time ran out
-    /// before every job was read, drop the looks at least: an old look at a checkout that was not
-    /// reached would keep its job from starting for as long as the reading stays slow.
+    /// before every job was read, a checkout that was not reached looks like one of those.
     fn forget_checkouts_except(
         &mut self,
         daemon: &MergedShipJobsByCwd,
         foreground: &ForegroundMergedShipJobsByCwd,
         complete: bool,
     ) {
+        if !complete {
+            return;
+        }
         self.daemon_looks.retain(|cwd| daemon.contains_key(cwd));
         self.foreground_looks
             .retain(|cwd| foreground.contains_key(cwd));
-        if complete {
-            self.merge_observers
-                .retain(|cwd, _| daemon.contains_key(cwd));
-            self.foreground_observers
-                .retain(|cwd, _| foreground.contains_key(cwd));
-        }
+        self.merge_observers
+            .retain(|cwd, _| daemon.contains_key(cwd));
+        self.foreground_observers
+            .retain(|cwd, _| foreground.contains_key(cwd));
     }
 
     fn observe_foreground_merged_ship_jobs(
@@ -563,6 +595,8 @@ impl ExecutionSupervisor {
                 break;
             }
             let look = looked_for(&jobs);
+            let all: Vec<_> = jobs.iter().map(|(job, _)| job.clone()).collect();
+            let start = Instant::now();
             let observed = self.observe_foreground_with(
                 ForegroundMergedShipJobsByCwd::from([(cwd.clone(), jobs)]),
                 request_store,
@@ -572,9 +606,11 @@ impl ExecutionSupervisor {
             );
             pending.extend(observed.0);
             running.extend(observed.1);
-            let now = Instant::now();
+            let known = self.foreground_observers.get(&cwd);
+            let again_soon =
+                known.is_none_or(|(seen, _)| !seen.knows_all(&all, request_store, start));
             self.foreground_looks
-                .looked(&cwd, look, now, cut_short(now, deadline));
+                .looked(&cwd, look, Instant::now(), again_soon);
         }
         (pending, running)
     }
@@ -680,11 +716,11 @@ impl ExecutionSupervisor {
     }
 
     fn collect_merged_ship_jobs(
-        queue: &mut Queue,
+        state_dir: &Path,
         request_store: &QueueRequestStore,
         deadline: Instant,
     ) -> Result<(MergedShipJobsByCwd, ForegroundMergedShipJobsByCwd, bool), SupervisorError> {
-        let all_jobs = queue.get_all()?;
+        let all_jobs = Queue::new(state_dir)?.get_all()?;
         if Instant::now() >= deadline {
             return Ok((BTreeMap::new(), BTreeMap::new(), false));
         }
@@ -709,25 +745,13 @@ impl ExecutionSupervisor {
             {
                 continue;
             }
-            let Some(provenance) = envelope.provenance.as_ref() else {
-                continue;
-            };
-            let QueuedExecutionRequest::Ship(request) = &envelope.request else {
-                continue;
-            };
             // Keep indexing free of Git/filesystem probes. The per-CWD pass
             // below validates checkout identity once before any provider
             // observation; probing once per job made one wedged checkout
             // consume the entire observer budget and starve every repository.
-            // Bind the durable queue row to the immutable request snapshot as
-            // well, so a mixed or tampered envelope cannot substitute its own
-            // PR head/repository for the job being observed.
-            if envelope.cwd != provenance.canonical_cwd
-                || job.sha != request.sha
-                || provenance.repo_slug.as_deref() != Some(request.repo.as_str())
-            {
+            let Some(provenance) = observable_ship(&job, &envelope) else {
                 continue;
-            }
+            };
             if provenance.config_signature.is_none() {
                 if foreground_cancelled {
                     foreground_jobs_by_cwd
@@ -745,46 +769,60 @@ impl ExecutionSupervisor {
         Ok((jobs_by_cwd, foreground_jobs_by_cwd, complete))
     }
 
-    fn apply_merge_cancellations(
-        &self,
-        pending: Vec<AlreadyMergedCancellation>,
-        running: Vec<AlreadyMergedCancellation>,
-    ) -> Result<(), SupervisorError> {
+    /// Write the merges that were found into the queue. What cannot be written stays for the next
+    /// tick, and [`Self::admit_pending`] starts none of those jobs meanwhile.
+    fn record_merges(&mut self) -> Result<(), SupervisorError> {
         // The drain lock is a file that is written to disk each time.
-        if pending.is_empty() && running.is_empty() {
+        if self.merged_pending.is_empty() && self.merged_running.is_empty() {
             return Ok(());
         }
+        let proof = |item: &AlreadyMergedCancellation| {
+            Some(CancellationProof {
+                cause: CancellationCause::AlreadyMerged,
+                repository: item.repository.clone(),
+                pull_request: item.pr,
+                head_sha: item.head_sha.clone(),
+            })
+        };
+        let reason = crate::queue::ALREADY_MERGED_CANCEL_REASON;
         let mut queue = Queue::new(&self.state_dir)?;
-        if let Some(lock) = queue.acquire_drain_lock()? {
-            let pending = pending
-                .into_iter()
+        let of_job = |jobs: &[Job], item: &AlreadyMergedCancellation| {
+            let mut jobs = jobs.iter();
+            jobs.any(|job| job.id == item.job_id && job.sha == item.head_sha)
+        };
+        if !self.merged_pending.is_empty()
+            && let Some(lock) = queue.acquire_drain_lock()?
+        {
+            // The answer is about a commit, and a tick or more may have passed since.
+            let jobs = queue.get_all()?;
+            self.merged_pending.retain(|item| of_job(&jobs, item));
+            let pending = self
+                .merged_pending
+                .iter()
                 .map(|item| QueuePendingCancellation {
-                    job_id: item.job_id,
-                    reason: crate::queue::ALREADY_MERGED_CANCEL_REASON.to_owned(),
-                    proof: Some(CancellationProof {
-                        cause: CancellationCause::AlreadyMerged,
-                        repository: item.repository,
-                        pull_request: item.pr,
-                        head_sha: item.head_sha,
-                    }),
+                    job_id: item.job_id.clone(),
+                    reason: reason.to_owned(),
+                    proof: proof(item),
                 })
                 .collect::<Vec<_>>();
             let cancelled = queue.cancel_pending_jobs_for_drain(&lock, &pending)?;
+            self.merged_running.append(&mut self.merged_pending); // Some may run by now.
             for job in &cancelled {
                 let _ = persist_terminal_outcome(job, &self.state_dir);
             }
         }
-        for item in running {
-            let _ = queue.request_cancel_with_proof(
+        let jobs = queue.get_all()?;
+        self.merged_running.retain(|item| of_job(&jobs, item));
+        while let Some(item) = self.merged_running.last() {
+            match queue.request_cancel_with_proof(
                 &item.job_id,
-                Some(crate::queue::ALREADY_MERGED_CANCEL_REASON.to_owned()),
-                Some(CancellationProof {
-                    cause: CancellationCause::AlreadyMerged,
-                    repository: item.repository,
-                    pull_request: item.pr,
-                    head_sha: item.head_sha,
-                }),
-            )?;
+                Some(reason.to_owned()),
+                proof(item),
+            ) {
+                // The job ended meanwhile, or it holds a proof already.
+                Ok(_) | Err(QueueError::StateConflict(_)) => self.merged_running.pop(),
+                Err(error) => return Err(error.into()),
+            };
         }
         Ok(())
     }
@@ -1163,6 +1201,7 @@ impl ExecutionSupervisor {
         let mut selected_native_count = 0usize;
         let mut selected_metadata_count = 0usize;
         let mut cancellations = Vec::new();
+        let mut held = BTreeSet::new();
         let now = Utc::now();
         for job in pending {
             if job
@@ -1234,18 +1273,23 @@ impl ExecutionSupervisor {
             if !admissible(&envelope, &occupied) {
                 continue;
             }
-            // The pull request may have merged since the last look; the next tick looks first.
-            if envelope.provenance.as_ref().is_some_and(|provenance| {
-                !self
-                    .daemon_looks
-                    .may_start(&provenance.canonical_cwd, Instant::now())
-            }) {
-                if metadata_controller {
-                    selected_metadata_count += 1;
-                } else {
+            // Its merge is known; only the queue does not have it yet.
+            let is_merged = |item: &AlreadyMergedCancellation| {
+                item.job_id == job.id && item.head_sha == job.sha
+            };
+            if self.merged_pending.iter().any(is_merged) {
+                continue;
+            }
+            // Or it merged since the last answer, so the next tick asks first.
+            if let Some(provenance) = observable_ship(&job, &envelope)
+                && let Start::Held { since, keep_place } =
+                    self.start_fence.may_start(&job.id, Instant::now())
+            {
+                self.daemon_looks.want(&provenance.canonical_cwd, since);
+                if keep_place && !metadata_controller {
                     selected_native_count += 1;
                 }
-                occupied.extend(resource_claims(&envelope));
+                held.insert(job.id);
                 continue;
             }
             if !metadata_controller {
@@ -1267,6 +1311,7 @@ impl ExecutionSupervisor {
             occupied.extend(resource_claims(&envelope));
             selected.push(job.id);
         }
+        self.start_fence.keep_held(&held);
         let cancelled = queue.cancel_pending_jobs_for_drain(&lock, &cancellations)?;
         for job in &cancelled {
             // A malformed envelope may not be convertible into a typed outcome;
@@ -1815,10 +1860,21 @@ fn looked_for(entries: &[(Job, crate::queue_request::ExecutionProvenance)]) -> J
     entries.iter().map(|(job, _)| key(job)).collect()
 }
 
-/// Whether a look that ended `now` may have left out a question to the provider: waiting jobs
-/// are asked about only until the time that is kept for running ones begins.
-fn cut_short(now: Instant, deadline: Instant) -> bool {
-    now + RUNNING_OBSERVATION_RESERVE >= deadline
+/// The provenance of a ship request whose pull request the supervisor asks GitHub about. The queue
+/// row is bound to the immutable request snapshot, so a mixed or tampered envelope cannot put its
+/// own pull request head or repository in the place of the job's.
+fn observable_ship<'a>(
+    job: &Job,
+    envelope: &'a crate::queue_request::QueuedExecutionEnvelope,
+) -> Option<&'a crate::queue_request::ExecutionProvenance> {
+    let QueuedExecutionRequest::Ship(request) = &envelope.request else {
+        return None;
+    };
+    envelope.provenance.as_ref().filter(|provenance| {
+        envelope.cwd == provenance.canonical_cwd
+            && job.sha == request.sha
+            && provenance.repo_slug.as_deref() == Some(request.repo.as_str())
+    })
 }
 
 fn requires_merged_ship_observation(job: &Job) -> bool {
@@ -2696,8 +2752,9 @@ mod tests {
         let cancellations =
             merged_cancellations(temp.path(), JobStatus::Running, Some("exact-head"));
         assert_eq!(cancellations.len(), 1);
+        supervisor.merged_running = cancellations;
         supervisor
-            .apply_merge_cancellations(Vec::new(), cancellations)
+            .record_merges()
             .expect("request exact-head cancellation");
         assert_eq!(
             Queue::new(temp.path())
@@ -3462,18 +3519,18 @@ mod tests {
         assert_eq!(calls, 0);
     }
 
-    /// A queue that waits behind a job which never ends: one checkout per waiting job, and
-    /// every second one is no longer at the submitted commit.
+    fn without_worker(root: &Path) -> ExecutionSupervisor {
+        let binary = PathBuf::from("/does/not/exist");
+        ExecutionSupervisor::new(binary, RuntimeMode::Isolated, root.into(), root.into())
+    }
+
+    /// A queue that waits behind a job which never ends: one checkout per waiting job.
     #[cfg(unix)]
     fn waiting_ships(root: &Path, count: usize) -> ExecutionSupervisor {
         let global = root.join("global");
         fs::create_dir_all(&global).expect("global");
-        let gh = root.join("gh");
-        let config = if gh.exists() {
-            format!("[github.auth]\nambient_gh_binary = \"{}\"\n", gh.display())
-        } else {
-            crate::test_support::refusing_gh_config()
-        };
+        let gh = gh_that_reads_a_file(root);
+        let config = format!("[github.auth]\nambient_gh_binary = \"{}\"\n", gh.display());
         fs::write(global.join("config.toml"), config).expect("config");
         let state = root.join("state");
         fs::create_dir_all(&state).expect("state");
@@ -3521,16 +3578,9 @@ mod tests {
             envelope.cwd.clone_from(&provenance.canonical_cwd);
             envelope.provenance = Some(provenance);
             store.save(&envelope).expect("save");
-            if index % 2 == 1 {
-                git(&["commit", "-q", "--allow-empty", "-m", "later"]);
-            }
         }
-        ExecutionSupervisor::new(
-            PathBuf::from("/does/not/exist"),
-            RuntimeMode::Isolated,
-            global,
-            state,
-        )
+        let binary = PathBuf::from("/does/not/exist");
+        ExecutionSupervisor::new(binary, RuntimeMode::Isolated, global, state)
     }
 
     /// Runs itself again with a `git` that counts its starts.
@@ -3538,6 +3588,7 @@ mod tests {
     #[test]
     fn an_idle_daemon_starts_no_git_for_jobs_that_only_wait() {
         const LOG: &str = "SHIPYARD_TEST_STARTS";
+        const GIT: &str = "SHIPYARD_TEST_GIT";
         const NAME: &str =
             "execution_supervisor::tests::an_idle_daemon_starts_no_git_for_jobs_that_only_wait";
         let temp = tempfile::tempdir().expect("tempdir");
@@ -3553,15 +3604,13 @@ mod tests {
             let log = temp.path().join("starts");
             crate::test_support::write_executable_script(
                 &temp.path().join("git"),
-                &format!(
-                    "#!/bin/sh\necho git >> \"${LOG}\"\nexec {} \"$@\"\n",
-                    git.trim()
-                ),
+                &format!("#!/bin/sh\necho git >> \"${LOG}\"\nexec \"${GIT}\" \"$@\"\n"),
             );
             let path = std::env::var("PATH").unwrap_or_default();
             let output = Command::new(std::env::current_exe().expect("test binary"))
                 .args(["--exact", NAME, "--nocapture"])
                 .env(LOG, &log)
+                .env(GIT, git.trim())
                 .env("PATH", format!("{}:{path}", temp.path().display()))
                 .output()
                 .expect("run");
@@ -3572,15 +3621,14 @@ mod tests {
             return;
         };
         let starts = || fs::read_to_string(&log).map_or(0, |text| text.lines().count());
+        fs::write(temp.path().join("merged"), "{\"state\":\"OPEN\"}").expect("open");
         let mut supervisor = waiting_ships(temp.path(), 6);
         let before = starts();
-        // A slow host may need several rounds.
         for _ in 0..20 {
             if supervisor.daemon_looks.len() < 6 {
                 supervisor.observe_merged_ship_jobs().expect("first look");
             }
         }
-        assert_eq!(supervisor.daemon_looks.len(), 6);
         let first = starts() - before;
         assert!(first >= 6, "{first}: every checkout is looked at once");
         let drain_lock = temp.path().join("state/queue.lock");
@@ -3605,39 +3653,40 @@ mod tests {
         let jobs = running_foreground_cancelled_ship(temp.path(), "fg", "exact-head");
         let (cwd, entries) = jobs.first_key_value().expect("one checkout");
         let (cwd, look) = (cwd.clone(), looked_for(entries));
-        let mut supervisor = ExecutionSupervisor::new(
-            PathBuf::from("/does/not/exist"),
-            RuntimeMode::Isolated,
-            temp.path().into(),
-            temp.path().into(),
-        );
+        let mut supervisor = without_worker(temp.path());
         let store = QueueRequestStore::new(temp.path()).expect("store");
         for (seconds, due) in [(0, true), (10, false)] {
             let deadline = Instant::now() + StdDuration::from_secs(seconds);
             supervisor.observe_foreground_merged_ship_jobs(jobs.clone(), &store, deadline);
-            let now = Instant::now();
-            assert_eq!(supervisor.foreground_looks.due(&cwd, &look, now), due);
+            let is_due = (supervisor.foreground_looks).due(&cwd, &look, Instant::now());
+            assert_eq!(is_due, due);
         }
     }
 
     /// A native `gh` that answers with the file `merged`, and fails without it.
     #[cfg(unix)]
-    fn gh_that_reads_a_file(root: &Path) {
+    fn gh_that_reads_a_file(root: &Path) -> PathBuf {
         let answer = root.join("merged");
         let source = format!(
             "fn main() {{ print!(\"{{}}\", std::fs::read_to_string({answer:?}).unwrap()); }}"
         );
-        crate::test_support::compile_native_test_program(root, "gh", &source);
+        crate::test_support::compile_native_test_program(root, "gh", &source)
+    }
+
+    #[cfg(unix)]
+    fn says_merged(root: &Path, head: &str) {
+        let answer = format!("{{\"state\":\"MERGED\",\"headRefOid\":\"{head}\"}}");
+        fs::write(root.join("merged"), answer).expect("merged");
     }
 
     /// A waiting job at the longest wait: its checkout was read again and again.
     #[cfg(unix)]
-    fn waits_longest(supervisor: &mut ExecutionSupervisor) {
-        for _ in 0..6 {
-            supervisor.observe_merged_ship_jobs().expect("look");
+    fn waits_longest(root: &Path, supervisor: &mut ExecutionSupervisor) {
+        fs::write(root.join("merged"), "{\"state\":\"OPEN\"}").expect("open");
+        for _ in 0..7 {
             supervisor.daemon_looks.age(StdDuration::from_mins(10));
+            supervisor.observe_merged_ship_jobs().expect("look");
         }
-        supervisor.observe_merged_ship_jobs().expect("look");
     }
 
     #[cfg(unix)]
@@ -3646,62 +3695,189 @@ mod tests {
         job.expect("read").expect("job")
     }
 
+    /// No worker is free here, so admission does not ask for a look at the waiting job.
     #[cfg(unix)]
     #[test]
-    fn a_merge_is_noticed_within_the_longest_wait() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        gh_that_reads_a_file(temp.path());
-        let mut supervisor = waiting_ships(temp.path(), 1);
-        waits_longest(&mut supervisor);
-        let job = job_named(temp.path(), "ship0");
-        assert_eq!(job.status, JobStatus::Pending);
-        let answer = format!("{{\"state\":\"MERGED\",\"headRefOid\":\"{}\"}}", job.sha);
-        fs::write(temp.path().join("merged"), answer).expect("merged");
-        // The observer reuses an answer for less than a minute.
-        supervisor.merge_observers.clear();
-        supervisor.daemon_looks.age(StdDuration::from_mins(9));
-        supervisor.observe_merged_ship_jobs().expect("too early");
-        assert_eq!(
-            job_named(temp.path(), "ship0").status,
-            JobStatus::Pending,
-            "this test needs the longest wait"
-        );
-        supervisor.daemon_looks.age(StdDuration::from_mins(1));
-        supervisor.observe_merged_ship_jobs().expect("look");
-        let job = job_named(temp.path(), "ship0");
-        assert_eq!(job.status, JobStatus::Cancelled);
+    fn a_merge_is_noticed_after_the_longest_wait_and_30_seconds_after_a_look_with_no_answer() {
+        for look in ["answer", "failure", "no time", "no checkout"] {
+            let wait = if look == "answer" { 600 } else { 30 };
+            let temp = tempfile::tempdir().expect("tempdir");
+            let mut supervisor = waiting_ships(temp.path(), 1);
+            waits_longest(temp.path(), &mut supervisor);
+            // The observer reuses an answer for less than a minute.
+            supervisor.merge_observers.clear();
+            supervisor.daemon_looks.age(StdDuration::from_mins(10));
+            let [repo, away] = ["repo0", "away"].map(|name| temp.path().join(name));
+            let mut time = MERGED_OBSERVATION_TICK_BUDGET;
+            match look {
+                "failure" => fs::remove_file(temp.path().join("merged")).expect("GitHub fails"),
+                "no checkout" => fs::rename(&repo, &away).expect("away"),
+                // Leaves less than a second for waiting jobs, which is too little for a question.
+                "no time" => time = RUNNING_OBSERVATION_RESERVE + StdDuration::from_millis(500),
+                _ => {}
+            }
+            (supervisor.look_for_merges(Instant::now() + time)).expect("not merged yet");
+            let _ = fs::rename(&away, &repo);
+            says_merged(temp.path(), &job_named(temp.path(), "ship0").sha);
+            supervisor.merge_observers.clear();
+            for (seconds, status) in [(wait - 10, JobStatus::Pending), (10, JobStatus::Cancelled)] {
+                supervisor.daemon_looks.age(StdDuration::from_secs(seconds));
+                supervisor.observe_merged_ship_jobs().expect("look");
+                assert_eq!(job_named(temp.path(), "ship0").status, status, "{look}");
+            }
+        }
     }
 
     #[cfg(unix)]
     #[test]
     fn a_checkout_deleted_while_its_job_waits_holds_nothing_up() {
         let temp = tempfile::tempdir().expect("tempdir");
-        gh_that_reads_a_file(temp.path());
         let mut supervisor = waiting_ships(temp.path(), 3);
-        waits_longest(&mut supervisor);
+        waits_longest(temp.path(), &mut supervisor);
         fs::remove_dir_all(temp.path().join("repo0")).expect("delete");
-        let merged = job_named(temp.path(), "ship2");
-        let answer = format!("{{\"state\":\"MERGED\",\"headRefOid\":\"{}\"}}", merged.sha);
-        fs::write(temp.path().join("merged"), answer).expect("merged");
+        says_merged(temp.path(), &job_named(temp.path(), "ship2").sha);
         supervisor.merge_observers.clear();
         supervisor.daemon_looks.age(StdDuration::from_mins(10));
         supervisor.observe_merged_ship_jobs().expect("look");
         let status = |id: &str| job_named(temp.path(), id).status;
-        assert_eq!(
-            status("ship0"),
-            JobStatus::Pending,
-            "nothing proves a merge"
-        );
+        assert_eq!(status("ship0"), JobStatus::Pending, "no proof");
         assert_eq!(status("ship2"), JobStatus::Cancelled, "the others go on");
         // The missing checkout keeps its wait: it is not read on every tick.
-        let store = QueueRequestStore::new(temp.path().join("state")).expect("store");
-        let request = store.load("ship0").expect("load").expect("request");
+        let cwd = temp.path().canonicalize().expect("root").join("repo0");
         let jobs = Jobs::from([("ship0".to_owned(), false, false)]);
-        assert!(
-            !supervisor
-                .daemon_looks
-                .due(&request.cwd, &jobs, Instant::now())
-        );
+        assert!(!(supervisor.daemon_looks).due(&cwd, &jobs, Instant::now()));
+    }
+
+    /// The start of a job was tried: the worker of these tests does not exist.
+    #[cfg(unix)]
+    fn start_was_tried(root: &Path, id: &str) -> bool {
+        job_named(root, id).scheduler_defer_until.is_some()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_merge_found_while_another_process_holds_the_queue_is_not_forgotten() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut supervisor = waiting_ships(temp.path(), 1);
+        says_merged(temp.path(), &job_named(temp.path(), "ship0").sha);
+        let status = || job_named(temp.path(), "ship0").status;
+        let other = Queue::new(temp.path().join("state")).expect("queue");
+        let lock = other.acquire_drain_lock().expect("lock").expect("free");
+        supervisor.observe_merged_ship_jobs().expect("look");
+        assert_eq!(status(), JobStatus::Pending, "the queue is not ours");
+        drop(lock);
+        // Even without an answer for longer than a start waits for one.
+        supervisor.start_fence.age(StdDuration::from_mins(5));
+        supervisor.admit_pending().expect("admit");
+        supervisor.start_fence.age(StdDuration::from_mins(5));
+        supervisor.admit_pending().expect("admit");
+        assert!(!start_was_tried(temp.path(), "ship0"), "it is merged");
+        supervisor.observe_merged_ship_jobs().expect("no look");
+        assert_eq!(status(), JobStatus::Cancelled);
+    }
+
+    #[test]
+    fn a_merge_proof_that_no_longer_fits_its_job_is_dropped() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut supervisor = without_worker(temp.path());
+        let proof = |id: &str| AlreadyMergedCancellation {
+            job_id: id.to_owned(),
+            pr: 438,
+            repository: "owner/repo".to_owned(),
+            head_sha: "merged".to_owned(),
+        };
+        let mut queue = Queue::new(temp.path()).expect("queue");
+        let ended = queued_ship_job(temp.path(), "ended", "merged").start();
+        let ended = ended.expect("start").complete().expect("complete");
+        queue.update(&ended).expect("completed");
+        queued_ship_job_on(temp.path(), "waits", "another", "waits");
+        for (id, sha) in [("runs", "another"), ("started", "merged")] {
+            let job = queued_ship_job_on(temp.path(), id, sha, id);
+            queue.update(&job.start().expect("start")).expect("running");
+        }
+        supervisor.merged_pending = vec![proof("waits"), proof("started")];
+        supervisor.merged_running = vec![proof("runs"), proof("ended"), proof("gone")];
+        supervisor.record_merges().expect("one of them ended");
+        assert!(supervisor.merged_pending.is_empty() && supervisor.merged_running.is_empty());
+        let job = |queue: &mut Queue, id| queue.get(id).expect("read").expect("job");
+        assert_eq!(job(&mut queue, "waits").status, JobStatus::Pending);
+        assert!(job(&mut queue, "runs").cancel_requested_at.is_none());
+        assert!(job(&mut queue, "started").cancel_requested_at.is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_look_is_no_answer_and_an_answer_counts_for_its_own_job_alone() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut supervisor = waiting_ships(temp.path(), 1);
+        let tried = || start_was_tried(temp.path(), "ship0");
+        for _ in 0..3 {
+            supervisor.observe_merged_ship_jobs().expect("look");
+            supervisor.admit_pending().expect("admit");
+            supervisor.daemon_looks.age(StdDuration::from_secs(30));
+        }
+        assert!(!tried(), "GitHub did not answer");
+        fs::write(temp.path().join("merged"), "{\"state\":\"OPEN\"}").expect("open");
+        supervisor.merge_observers.clear();
+        // A job with another commit of the same checkout, for another pull request.
+        let state = temp.path().join("state");
+        let store = QueueRequestStore::new(&state).expect("store");
+        let first = store.load("ship0").expect("load").expect("request");
+        queued_ship_job_on(&state, "ship1", "older", "older");
+        let mut second = store.load("ship1").expect("load").expect("request");
+        if let QueuedExecutionRequest::Ship(ship) = &mut second.request {
+            ship.pr += 1;
+        }
+        second.cwd.clone_from(&first.cwd);
+        second.provenance.clone_from(&first.provenance);
+        second.provenance.as_mut().expect("provenance").head_sha = "older".to_owned();
+        store.save(&second).expect("save");
+        supervisor.observe_merged_ship_jobs().expect("look");
+        let now = Instant::now();
+        assert_eq!(supervisor.start_fence.may_start("ship0", now), Start::Now);
+        assert_ne!(supervisor.start_fence.may_start("ship1", now), Start::Now);
+        // Nobody asked about the second one, so the next look comes soon.
+        supervisor.daemon_looks.age(StdDuration::from_secs(30));
+        let jobs = ["ship0", "ship1"].map(|id| (id.to_owned(), false, false));
+        assert!((supervisor.daemon_looks).due(&first.cwd, &Jobs::from(jobs), now));
+        supervisor.admit_pending().expect("admit");
+        assert!(tried());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_run_job_needs_no_answer_and_overtakes_a_held_ship_only_after_30_seconds() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut supervisor = waiting_ships(temp.path(), 1);
+        let state = temp.path().join("state");
+        queued_job(&state, "run");
+        let store = QueueRequestStore::new(&state).expect("store");
+        let ship = store.load("ship0").expect("load").expect("request");
+        let mut run = store.load("run").expect("load").expect("request");
+        run.cwd.clone_from(&ship.cwd);
+        run.provenance = ship.provenance;
+        store.save(&run).expect("save");
+        let tried = || ["ship0", "run"].map(|id| start_was_tried(temp.path(), id));
+        supervisor.observe_merged_ship_jobs().expect("look");
+        supervisor.admit_pending().expect("admit");
+        supervisor.start_fence.age(StdDuration::from_secs(29));
+        supervisor.admit_pending().expect("admit");
+        assert_eq!(tried(), [false, false], "the place is kept");
+        supervisor.start_fence.age(StdDuration::from_secs(1));
+        supervisor.admit_pending().expect("admit");
+        assert_eq!(tried(), [false, true]);
+    }
+
+    #[test]
+    fn admission_takes_no_drain_lock_for_an_empty_queue() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut supervisor = without_worker(temp.path());
+        let drain_lock = temp.path().join("queue.lock");
+        supervisor.admit_pending().expect("idle");
+        assert!(!drain_lock.exists());
+        queued_job(temp.path(), "waiting");
+        supervisor.admit_pending().expect("admit");
+        assert!(drain_lock.exists());
     }
 
     #[cfg(unix)]
@@ -3856,38 +4032,18 @@ mod tests {
     #[test]
     fn a_job_that_waited_long_is_looked_at_again_before_it_starts() {
         let temp = tempfile::tempdir().expect("tempdir");
-        // The checkout moved on, so the look asks no provider.
-        let mut supervisor = waiting_ships(temp.path(), 2);
-        let state = temp.path().join("state");
-        Queue::new(&state)
-            .expect("queue")
-            .request_cancel("ship0", None)
-            .expect("only the second one");
+        fs::write(temp.path().join("merged"), "{\"state\":\"OPEN\"}").expect("open");
+        let mut supervisor = waiting_ships(temp.path(), 1);
+        let tried = || start_was_tried(temp.path(), "ship0");
         supervisor.observe_merged_ship_jobs().expect("look");
-        supervisor.daemon_looks.age(StdDuration::from_secs(6));
-        let deferred = || {
-            let job = Queue::new(&state).expect("queue").get("ship1");
-            job.expect("read")
-                .expect("job")
-                .scheduler_defer_until
-                .is_some()
-        };
+        supervisor.daemon_looks.age(StdDuration::from_secs(50));
+        supervisor.start_fence.age(StdDuration::from_secs(50));
+        supervisor.merge_observers.clear();
         supervisor.admit_pending().expect("admit");
-        assert!(!deferred(), "not started on an old look");
-        // The reading of the queue ran out of time before it came to this job.
-        let none = (BTreeMap::new(), BTreeMap::new());
-        supervisor.forget_checkouts_except(&none.0, &none.1, false);
-        assert_eq!(
-            supervisor.daemon_looks.len(),
-            0,
-            "an old look holds no job back"
-        );
+        assert!(!tried(), "not started on an old answer");
         supervisor.observe_merged_ship_jobs().expect("look again");
         supervisor.admit_pending().expect("admit");
-        assert!(
-            deferred(),
-            "the start was tried: this worker does not exist"
-        );
+        assert!(tried());
     }
 
     #[cfg(unix)]
