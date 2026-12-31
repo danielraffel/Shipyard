@@ -780,9 +780,11 @@ known_flaky_tests = []                    # names or `*` globs; empty by default
   the 9 wasted group builds; turn it off per base if flakes dominate. The
   widened readings (a step-timeout, HTTP 5xx or rate-limit line, a
   `cancelled` conclusion) clear the head only when the same check passed on
-  the head itself. A ctest-level `***Timeout` is not an infrastructure line;
-  a step or job timeout is, deliberately, so a hang only the merged tree
-  exercises can still spend the head's one retry.
+  the head itself. When several steps of a job failed, each needs a signature.
+  An upload that found no file (`No files were found with the provided path`)
+  after an earlier failed step does not count. A ctest-level `***Timeout` is
+  not an infrastructure line; a step or job timeout is, deliberately, so a hang
+  only the merged tree exercises can still spend the head's one retry.
 
   **Known flakes** (`known_flaky_tests`): under the discipline, a failing
   required check also earns the one same-head retry when its name is listed,

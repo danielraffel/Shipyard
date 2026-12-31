@@ -9,6 +9,8 @@ use chrono::{DateTime, Duration as ChronoDuration};
 use super::*;
 use crate::kept_repair::{OWNER, prepare_keep, publish};
 
+mod finish;
+
 const REPO: &str = "danielraffel/fleet-handbook";
 const PR: u64 = 929;
 const NOT_PROTECTED: &str = "ghapp exited: gh: Branch not protected (HTTP 404)";

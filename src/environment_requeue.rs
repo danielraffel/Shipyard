@@ -126,6 +126,9 @@ pub const ENVIRONMENT_SIGNATURES: [&str; 13] = [
 /// was.
 pub const INTERRUPTION_SIGNATURES: [&str; 1] = ["Upload progress stalled"];
 
+/// The error of an upload step whose file an earlier step should have made.
+const NOTHING_TO_UPLOAD: &str = "##[error]No files were found with the provided path:";
+
 /// Failing-step lines that name an infrastructure failure, read only under
 /// the steward's retry discipline ([`assess_with`] `infra_only`): GitHub's own
 /// step-timeout line, an HTTP 5xx or rate-limit answer from a download, and
@@ -455,6 +458,10 @@ pub struct StepEvidence {
     /// tests FAILED:` block). Consulted only for `known_flaky_tests`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub failed_tests: Vec<String>,
+    /// An upload that found no file after an earlier step of the job failed.
+    /// It says nothing about the cause: the earlier step decides.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub follow_on: bool,
 }
 
 impl StepEvidence {
@@ -820,7 +827,8 @@ fn read_job(
     })?;
     Ok(failing
         .into_iter()
-        .map(|step| StepEvidence {
+        .enumerate()
+        .map(|(index, step)| StepEvidence {
             check: check.to_owned(),
             job_id,
             step: step
@@ -843,6 +851,13 @@ fn read_job(
                 .and_then(Value::as_str)
                 .map(|started| failed_tests_in_step(&log, started))
                 .unwrap_or_default(),
+            follow_on: index > 0
+                && step
+                    .get("started_at")
+                    .and_then(Value::as_str)
+                    .and_then(|started| failing_step_output(&log, started))
+                    .and_then(|output| output.last().copied())
+                    .is_some_and(|line| line.starts_with(NOTHING_TO_UPLOAD)),
         })
         .collect())
 }
@@ -1119,6 +1134,7 @@ fn read_signatures(
                     .map_or(StepReading::NoSignature, StepReading::Interruption),
                 infra: None,
                 failed_tests: Vec::new(),
+                follow_on: false,
             });
             continue;
         }
@@ -1155,23 +1171,29 @@ fn attribute(
             StepReading::Environment(_) | StepReading::Interruption(_)
         )
     };
+    // The first failing step of a job is never a follow-on, so one is always left.
+    let causes = steps
+        .iter()
+        .copied()
+        .filter(|step| !step.follow_on)
+        .collect::<Vec<_>>();
     // The discipline's wider readings (a step-timeout, HTTP 5xx or rate-limit
     // line, a `cancelled` conclusion) are also what a head-caused hang or a
     // test of HTTP error handling produces. They clear the head only when the
     // same check passed on the head itself; positive evidence, never absence.
     let widened = infra_only
-        && ((!steps.is_empty()
-            && steps
+        && ((!causes.is_empty()
+            && causes
                 .iter()
                 .all(|step| established(step) || step.infra.is_some())
-            && !steps.iter().all(established))
+            && !causes.iter().all(established))
             || check.conclusion == "cancelled");
     if widened {
-        return widened_attribution(run_gh, repo, head, check, &steps);
+        return widened_attribution(run_gh, repo, head, check, &causes);
     }
-    if !steps.is_empty() && steps.iter().all(established) {
+    if !causes.is_empty() && causes.iter().all(established) {
         return FailureAttribution::Infra(
-            steps
+            causes
                 .iter()
                 .map(|step| step.render())
                 .collect::<Vec<_>>()
