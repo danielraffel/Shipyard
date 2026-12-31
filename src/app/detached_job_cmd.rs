@@ -42,8 +42,12 @@ pub(super) fn run<W: Write>(
             let line = start(args, state_dir, global_dir, json)?;
             writeln!(stdout, "{line}").map_err(written)?;
         }
-        DetachedJobCommand::Wait { names, timeout } => {
-            return wait(&names, timeout, state_dir, json, stdout);
+        DetachedJobCommand::Wait {
+            names,
+            timeout,
+            any,
+        } => {
+            return wait(&names, timeout, any, state_dir, json, stdout);
         }
         DetachedJobCommand::Status => status(state_dir, json, stdout)?,
         DetachedJobCommand::Supervise { run } => supervise(&run, global_dir)?,
@@ -97,6 +101,14 @@ fn start(
         supervisor
     })
     .map_err(invalid)?;
+    if let Some(end) = jobs::load(&run).map_err(invalid)?.end
+        && ["not started", "supervisor error"]
+            .iter()
+            .any(|failed| end.reason.starts_with(failed))
+    {
+        let reason = format!("job {} {}", args.name, end.reason);
+        return Err(CliFailure::new(JOB_FAILED, reason));
+    }
     let log = run.join("log");
     Ok(if json {
         json!({"name": args.name, "log": log}).to_string()
@@ -220,11 +232,12 @@ fn summary(record: &Record, state: &State) -> String {
     }
 }
 
-/// Block until one of `names` is over. The runs are fixed at entry, so a later
+/// Block until the named jobs answer. The runs are fixed at entry, so a later
 /// run under the same name cannot answer for this one.
 fn wait<W: Write>(
     names: &[String],
     timeout: u64,
+    any: bool,
     state_dir: &Path,
     json: bool,
     mut stdout: W,
@@ -238,28 +251,39 @@ fn wait<W: Write>(
         .collect::<Result<Vec<PathBuf>, _>>()?;
     let started = Instant::now();
     loop {
+        let (mut over, mut running) = (Vec::new(), Vec::new());
         for run in &runs {
             let (record, state) = jobs::state(run).map_err(|e| CliFailure::new(2, e))?;
             let (code, lines) = match &state {
-                State::Running => continue,
+                State::Running => {
+                    running.push(record.name);
+                    continue;
+                }
                 State::Ended(end) => (
                     if end.rc == 0 { 0 } else { JOB_FAILED },
                     end.last_lines.clone(),
                 ),
                 State::Vanished { .. } => (JOB_FAILED, jobs::tail(&run.join("log"))),
             };
-            if json {
-                writeln!(stdout, "{}", view(run, &record, &state)).map_err(written)?;
-            } else {
-                let lines: String = lines.iter().flat_map(|l| ["\n  ", l]).collect();
-                writeln!(stdout, "{}{lines}", summary(&record, &state)).map_err(written)?;
+            over.push((run, record, state, code, lines));
+        }
+        let code = over.iter().map(|row| row.3).max();
+        let answered = code == Some(JOB_FAILED) || over.len() == runs.len() || any;
+        if let Some(code) = code.filter(|_| answered) {
+            for (run, record, state, _, lines) in over {
+                if json {
+                    writeln!(stdout, "{}", view(run, &record, &state)).map_err(written)?;
+                } else {
+                    let lines: String = lines.iter().flat_map(|l| ["\n  ", l]).collect();
+                    writeln!(stdout, "{}{lines}", summary(&record, &state)).map_err(written)?;
+                }
             }
             return Ok(ExitCode::from(code));
         }
         if started.elapsed() >= Duration::from_secs(timeout) {
-            let list = names.join(", ");
+            let list = running.join(", ");
             let line = if json {
-                json!({"state": "timeout", "names": names}).to_string()
+                json!({"state": "timeout", "names": running}).to_string()
             } else {
                 format!("timeout after {timeout}s; still running: {list}")
             };

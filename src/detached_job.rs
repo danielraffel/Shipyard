@@ -42,6 +42,8 @@ pub(crate) struct Record {
     pub(crate) supervisor_pid: Option<u32>,
     /// Also the job's process group.
     pub(crate) child_pid: Option<u32>,
+    /// When that process started, to tell it from a later one with its id.
+    pub(crate) child_start: Option<String>,
     pub(crate) end: Option<End>,
 }
 
@@ -134,6 +136,30 @@ fn group_alive(pgid: u32) -> bool {
     i32::try_from(pgid).is_ok_and(|pid| killpg(Pid::from_raw(pid), None).is_ok())
 }
 
+/// The start time of a live process, in a form that does not depend on the
+/// caller's time zone or locale.
+fn start_time(pid: u32) -> Option<String> {
+    let output = Command::new("/bin/ps")
+        .args(["-p", &pid.to_string(), "-o", "lstart="])
+        .env("LC_ALL", "C")
+        .env("TZ", "UTC0")
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    (!text.is_empty()).then_some(text)
+}
+
+/// Whether the command's process group still runs. A group id is not reused
+/// while the group lives, so only a leader that started at another time shows
+/// that the number now belongs to someone else.
+fn orphan_alive(pid: u32, started: Option<&String>) -> bool {
+    group_alive(pid)
+        && match (started, start_time(pid)) {
+            (Some(then), Some(now)) => *then == now,
+            _ => true,
+        }
+}
+
 pub(crate) fn state(run: &Path) -> Result<(Record, State), String> {
     let mut record = load(run)?;
     if record.end.is_none() {
@@ -147,9 +173,10 @@ pub(crate) fn state(run: &Path) -> Result<(Record, State), String> {
         return Ok((record, State::Ended(end)));
     }
     let same_boot = record.boot == crate::boot_identity::current();
+    let started = record.child_start.as_ref();
     let orphan = record
         .child_pid
-        .filter(|&pid| same_boot && group_alive(pid));
+        .filter(|&pid| same_boot && orphan_alive(pid, started));
     Ok((record, State::Vanished { orphan }))
 }
 
@@ -206,14 +233,24 @@ pub(crate) fn start(
             return Ok(run);
         }
         if exited || Instant::now() >= until {
-            let _ = child.kill();
-            return Err(format!(
-                "the job did not start; see {}",
-                run.join("log").display()
-            ));
+            return Err(give_up(&run, &mut child, exited));
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// Why `start` stops waiting. A supervisor that holds the run is left alone:
+/// killing it could leave its command running with no record.
+fn give_up(run: &Path, supervisor: &mut std::process::Child, exited: bool) -> String {
+    let log = run.join("log");
+    if !exited && supervised(run) {
+        return format!(
+            "the job is still starting; see `shipyard job status` and {}",
+            log.display()
+        );
+    }
+    let _ = supervisor.kill();
+    format!("the job did not start; see {}", log.display())
 }
 
 /// Run the job recorded in `run` and record its end. The caller is the
@@ -247,8 +284,7 @@ pub(crate) fn supervise(run: &Path) -> Result<(Record, LockedFile), String> {
         Err(error) => (127, format!("not started: {error}")),
         Ok(mut child) => {
             record.child_pid = Some(child.id());
-            write_json(&run.join("record.json"), &record)?;
-            await_end(&mut child, record.deadline_secs)?
+            watch(&mut child, run, &mut record)
         }
     };
     record.end = Some(End {
@@ -259,6 +295,24 @@ pub(crate) fn supervise(run: &Path) -> Result<(Record, LockedFile), String> {
     });
     write_json(&run.join("record.json"), &record)?;
     Ok((record, lock))
+}
+
+/// Publish the command and wait for it. Its id goes out before its start time,
+/// which takes another process to read. A supervisor that cannot do either
+/// must not leave the command running unrecorded, so it stops it.
+fn watch(child: &mut std::process::Child, run: &Path, record: &mut Record) -> (i32, String) {
+    let pgid = child.id();
+    let published = run.join("record.json");
+    write_json(&published, record)
+        .and_then(|()| {
+            record.child_start = start_time(pgid);
+            write_json(&published, record)
+        })
+        .and_then(|()| await_end(child, record.deadline_secs))
+        .unwrap_or_else(|error| {
+            stop_group(child, pgid);
+            (125, format!("supervisor error: {error}"))
+        })
 }
 
 fn await_end(
@@ -321,3 +375,6 @@ pub(crate) fn tail(log: &Path) -> Vec<String> {
         .map(|line| (*line).to_owned())
         .collect()
 }
+
+#[cfg(test)]
+mod tests;

@@ -116,7 +116,7 @@ fn every_way_of_ending_ends_the_wait_with_its_own_code() {
     assert!(text.contains("rc=7") && text.contains("HTTP 408"), "{text}");
     assert_eq!(sandbox.row("bad")["state"], "failed");
     let out = sandbox.job(&["start", "none", "--", "/no/such/program"]);
-    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.status.code(), Some(4), "{out:?}");
     let text = sandbox.ends("none", 4);
     assert!(text.contains("rc=127 (not started"), "{text}");
 
@@ -163,7 +163,7 @@ fn a_vanished_supervisor_ends_the_wait_and_guards_its_orphan() {
 }
 
 #[test]
-fn a_timeout_is_never_success_and_the_first_end_answers() {
+fn a_timeout_is_never_success_and_one_of_two_is_not_all() {
     let sandbox = Sandbox::new();
     sandbox.start("slow", "exec /bin/sleep 60");
     let (code, text) = sandbox.wait(&["slow", "--timeout", "1"]);
@@ -175,6 +175,15 @@ fn a_timeout_is_never_success_and_the_first_end_answers() {
     let out = sandbox.job(&["start", "j", "--json", "--", "/usr/bin/true"]);
     let line: Value = serde_json::from_slice(&out.stdout).expect("json");
     assert_eq!(line["name"], "j", "{out:?}");
+    sandbox.start("done", "true");
+    sandbox.ends("done", 0);
+    let (code, text) = sandbox.wait(&["slow", "done", "--timeout", "1"]);
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains("still running: slow"), "{text}");
+    assert!(!text.contains("done"), "{text}");
+    let (code, text) = sandbox.wait(&["slow", "done", "--any", "--timeout", "30"]);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.starts_with("done: ended rc=0"), "{text}");
     sandbox.start("quick", "exit 3");
     let (code, text) = sandbox.wait(&["slow", "quick", "--timeout", "30"]);
     assert_eq!(code, 4, "{text}");
