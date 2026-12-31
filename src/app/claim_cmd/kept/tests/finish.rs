@@ -110,9 +110,11 @@ fn a_kept_commit_is_checked_out_for_its_gates() {
     // What an earlier run left is in nobody's way.
     std::fs::write(clone.join("fix.txt"), "changed").expect("write");
     std::fs::write(clone.join("left"), "").expect("write");
+    std::fs::write(clone.join(".git/info/exclude"), "ignored\n").expect("write");
+    std::fs::write(clone.join("ignored"), "").expect("write");
     git(clone, &["update-ref", "refs/heads/old", "HEAD"]);
     host.is_ready();
-    assert_eq!(git(clone, &["status", "--porcelain"]), "");
+    assert_eq!(git(clone, &["status", "--porcelain", "--ignored"]), "");
     assert!(host.world.posted.borrow().is_empty());
     // Neither is a setting that sends a push elsewhere or past the hook.
     for setting in [

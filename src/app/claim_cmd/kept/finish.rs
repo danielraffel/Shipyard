@@ -301,7 +301,8 @@ impl Finisher<'_> {
             &["checkout", "--quiet", "--force", "--detach", commit],
             "git checkout",
         )?;
-        self.git(&["clean", "--quiet", "-ffd"], "git clean")?;
+        // Ignored files too: a build that an earlier commit left is not this one's.
+        self.git(&["clean", "--quiet", "-ffdx"], "git clean")?;
         // An old `fix` would be in the way of `fix/two`.
         let old = self.git(
             &["for-each-ref", "--format=%(refname)", "refs/heads"],
