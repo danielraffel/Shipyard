@@ -40,6 +40,8 @@ mod config_cmd;
 mod daemon_cmd;
 mod daemon_prune_cmd;
 mod dependency_cmd;
+#[cfg(unix)]
+mod detached_job_cmd;
 mod diagnose_cmd;
 mod doctor_cmd;
 mod dwell_cmd;
@@ -910,6 +912,14 @@ where
                 stdout,
             );
         }
+        #[cfg(unix)]
+        Command::Job(command) => {
+            return detached_job_cmd::run(command, &runtime_paths, cli.json, stdout);
+        }
+        #[cfg(not(unix))]
+        Command::Job(_) => {
+            return Err(CliFailure::new(2, "`shipyard job` needs a Unix host"));
+        }
         command @ (Command::WaitFor(_) | Command::Waits { .. } | Command::Agent { .. }) => {
             return wait_for_cmd::run(command, &runtime_paths.state_dir, cli.json, stdout);
         }
@@ -1398,6 +1408,7 @@ fn handle_operational_variant<W: Write>(
         | Command::FleetReport { .. }
         | Command::Session { .. }
         | Command::Owner { .. }
+        | Command::Job(_)
         | Command::WaitFor(_)
         | Command::Waits { .. }
         | Command::Agent { .. }

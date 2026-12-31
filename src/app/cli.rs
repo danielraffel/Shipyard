@@ -749,6 +749,9 @@ pub(super) enum Command {
         #[command(subcommand)]
         command: OwnerCommand,
     },
+    /// Run a command detached and record how it ends (not a queue job).
+    #[command(subcommand)]
+    Job(DetachedJobCommand),
     /// Register a dependency and return its wait ID.
     WaitFor(WaitForArgs),
     /// List open dependency waits and their age.
@@ -4305,6 +4308,43 @@ pub(super) enum DaemonLauncherCommand {
     /// Stop starting the daemon through launchd. The running daemon is left
     /// alone; the next refresh spawns it directly.
     Uninstall,
+}
+
+#[derive(Debug, Subcommand)]
+pub(super) enum DetachedJobCommand {
+    /// Start COMMAND detached; it outlives this shell. The command line is
+    /// stored: never put a secret on it.
+    Start(JobStart),
+    /// Block until a named job is over. Exit 0 success, 4 failed, 1 timeout.
+    Wait {
+        #[arg(required = true)]
+        names: Vec<String>,
+        /// Give up after this many seconds.
+        #[arg(long, default_value_t = 1800)]
+        timeout: u64,
+    },
+    /// Running, recently ended and vanished jobs.
+    Status,
+    /// The process `start` launches.
+    #[command(hide = true)]
+    Supervise {
+        #[arg(long)]
+        run: PathBuf,
+    },
+}
+
+#[derive(Debug, clap::Args)]
+pub(super) struct JobStart {
+    /// Letters, digits, '.', '_' or '-'. A running name is refused.
+    pub(super) name: String,
+    /// Stop the job after this many seconds.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    pub(super) deadline: Option<u64>,
+    /// Message this cmux surface (`[host/]surface`) when the job ends.
+    #[arg(long, value_name = "TARGET")]
+    pub(super) tell: Vec<String>,
+    #[arg(last = true, required = true, value_name = "COMMAND")]
+    pub(super) command: Vec<String>,
 }
 
 #[derive(Debug, clap::Args)]
