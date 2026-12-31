@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import base64
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
@@ -1000,6 +1002,227 @@ class OpenSuccessorCloseTests(unittest.TestCase):
                 self.comment.update(change)
                 self.assert_refused("no `superseded by #N` comment names a successor")
                 self.comment = original
+
+
+class LandedCommitCloseTests(unittest.TestCase):
+    """PR #7 whose change reached the default branch by a direct commit.
+
+    History, oldest first: OLD, FORK (the PR started here), LANDED (holds the
+    change), TIP (live base, where the text was edited again). OFF is on no
+    branch. GitHub's answers are computed from the file contents below.
+    """
+
+    OLD, FORK, LANDED, TIP, HEAD, OFF = (digit * 40 for digit in "123456")
+
+    def setUp(self) -> None:
+        before = b"title\nold rule\nshared line\nend\n"
+        after = b"title\nnew rule one\nshared line\nnew rule two\nshared line\nend\n"
+        self.trees: dict[str, dict[str, object]] = {
+            self.OLD: {"doc.md": after},
+            self.FORK: {"doc.md": before},
+            self.HEAD: {"doc.md": after},
+            self.LANDED: {"doc.md": after + b"a later note\n"},
+            self.TIP: {"doc.md": b"rewritten\n"},
+            self.OFF: {"doc.md": after},
+        }
+        self.status = {"doc.md": "modified"}
+        self.mode: dict[str, str] = {}
+        self.comment = {
+            "body": f"The work is on main.\nContent landed in commit {self.LANDED}",
+            "user": {"login": "shipyard-local[bot]", "type": "Bot"},
+            "author_association": "NONE",
+        }
+        self.default_branch = "main"
+        self.head = self.HEAD
+        self.head_after_proof = self.HEAD
+        self.blobs: dict[str, bytes] = {}
+        self.blob_answer: dict[str, object] = {}
+
+    def query(self, endpoint: str) -> dict[str, object]:
+        if endpoint.startswith("search/issues"):
+            return {"items": []}
+        rest = endpoint.removeprefix("repos/o/r/")
+        if rest == "pulls/7":
+            return {
+                "state": "open",
+                "labels": [],
+                "head": {"sha": self.head, "ref": "topic", "repo": {"full_name": "o/r"}},
+                "base": {
+                    "ref": "main",
+                    "repo": {"full_name": "o/r", "default_branch": self.default_branch},
+                },
+            }
+        if rest == "commits/main":
+            return {"sha": self.TIP}
+        if rest.startswith("compare/"):
+            return self.compare(*rest.removeprefix("compare/").split("..."))
+        if rest.startswith("git/trees/"):
+            commit = rest.removeprefix("git/trees/")
+            if commit == self.LANDED:
+                self.head = self.head_after_proof
+            return {"truncated": False, "tree": [
+                {"path": path, "type": "blob", "sha": self.blob(data),
+                 "mode": self.mode.get(commit, "100644")}
+                for path, data in self.trees[commit].items()
+            ]}
+        data = self.blobs[rest.removeprefix("git/blobs/")]
+        content = base64.encodebytes(data).decode("ascii")
+        return {"encoding": "base64", "size": len(data), "content": content, **self.blob_answer}
+
+    def blob(self, data: bytes) -> str:
+        sha = hashlib.sha1(data).hexdigest()
+        self.blobs[sha] = data
+        return sha
+
+    def compare(self, first: str, second: str) -> dict[str, object]:
+        if second == self.HEAD:
+            files = [{"filename": path, "status": status, "previous_filename": "doc.md",
+                      "sha": self.blob(self.trees[self.HEAD].get(path, b""))}
+                     for path, status in self.status.items()]
+            return {"status": "diverged", "ahead_by": 1, "behind_by": 2, "files": files,
+                    "merge_base_commit": {"sha": self.FORK}}
+        if self.OFF in (first, second):
+            return {"status": "diverged", "ahead_by": 1, "behind_by": 1}
+        line = [self.OLD, self.FORK, self.LANDED, self.TIP]
+        gap = line.index(second) - line.index(first)
+        status = "ahead" if gap > 0 else "behind" if gap < 0 else "identical"
+        return {"status": status, "ahead_by": max(gap, 0), "behind_by": max(-gap, 0)}
+
+    def close(self, *extra: str) -> tuple[int, str]:
+        judge = mock.Mock()
+        judge.verdict_listing.return_value = ([self.comment], [])
+        stderr = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch.object(guard, "load_review_guard", return_value=judge),
+            contextlib.redirect_stderr(stderr),
+        ):
+            code = guard.main(["pr", "close", "7", "-R", "o/r", *extra], api_json=self.query)
+        return code, stderr.getvalue()
+
+    def assert_refused(self, why: str) -> None:
+        code, message = self.close()
+        self.assertEqual(code, 1, message)
+        self.assertIn(why, message)
+
+    def test_commit_that_holds_the_change_allows_the_close(self) -> None:
+        code, message = self.close()
+        self.assertEqual(code, 0, message)
+        self.assertIn(f"the change of head {self.HEAD} landed in main commit {self.LANDED}", message)
+
+    def test_one_missing_line_is_refused(self) -> None:
+        self.trees[self.LANDED]["doc.md"] = (
+            b"title\nnew rule one\nshared line\nshared line\nend\n"
+        )
+        self.assert_refused("doc.md lacks an added line")
+
+    def test_line_the_fork_already_had_does_not_stand_in_for_the_added_one(self) -> None:
+        self.trees[self.FORK]["doc.md"] = b"title\nshared line\nend\n"
+        self.trees[self.HEAD]["doc.md"] = b"title\nshared line\nnew\nshared line\nend\n"
+        self.trees[self.LANDED]["doc.md"] = b"title\nnew\nshared line\nend\n"
+        self.assert_refused("doc.md lacks an added line")
+
+    def test_scattered_lines_are_refused(self) -> None:
+        self.trees[self.FORK]["doc.md"] = b"title\nend\n"
+        self.trees[self.HEAD]["doc.md"] = b"title\nfirst\nsecond\nend\n"
+        self.trees[self.LANDED]["doc.md"] = b"second\ntitle\nfirst\nend\n"
+        self.assert_refused("does not have the added lines as one block")
+
+    def test_removed_line_that_is_still_there_is_refused(self) -> None:
+        self.trees[self.LANDED]["doc.md"] += b"old rule\n"
+        self.assert_refused("doc.md still has a removed line")
+
+    def test_removal_only_change_needs_an_identical_file(self) -> None:
+        self.trees[self.HEAD]["doc.md"] = b"title\nshared line\nend\n"
+        self.trees[self.LANDED]["doc.md"] = b"something else\n"
+        self.assert_refused("only an identical file would prove it")
+        self.trees[self.LANDED]["doc.md"] = self.trees[self.HEAD]["doc.md"]
+        self.assertEqual(self.close()[0], 0)
+
+    def test_every_file_must_have_landed(self) -> None:
+        self.trees[self.HEAD]["more.md"] = b"second file\n"
+        self.status["more.md"] = "added"
+        self.assert_refused("more.md is not there")
+        self.trees[self.LANDED]["more.md"] = b"second file\n"
+        self.assertEqual(self.close()[0], 0)
+
+    def test_deleted_file_must_be_gone(self) -> None:
+        self.trees[self.FORK]["gone.md"] = self.trees[self.LANDED]["gone.md"] = b"x\n"
+        self.status["gone.md"] = "removed"
+        self.assert_refused("gone.md is not removed there")
+        del self.trees[self.LANDED]["gone.md"]
+        self.assertEqual(self.close()[0], 0)
+
+    def test_commit_older_than_the_pr_is_refused(self) -> None:
+        self.comment["body"] = f"Content landed in commit {self.OLD}"
+        self.assert_refused("not later than the commit the PR started from")
+
+    def test_commit_off_the_base_is_refused(self) -> None:
+        self.comment["body"] = f"Content landed in commit {self.OFF}"
+        self.assert_refused("it is not on the live base")
+
+    def test_base_other_than_the_default_branch_is_refused(self) -> None:
+        self.default_branch = "trunk"
+        self.assert_refused("its base main is not the default branch")
+
+    def test_comment_must_name_a_full_sha_and_come_from_member_or_app(self) -> None:
+        for change in (
+            {"body": f"Content landed in commit {self.LANDED[:12]}"},
+            {"body": f"Not sure the content landed in commit {self.LANDED}"},
+            {"body": f"see {self.LANDED}"},
+            {"user": {"login": "someone", "type": "User"}},
+        ):
+            with self.subTest(change=change):
+                original = dict(self.comment)
+                self.comment.update(change)
+                self.assert_refused("no `content landed in commit <sha>` comment")
+                self.comment = original
+
+    def test_unreadable_binary_or_large_content_is_refused(self) -> None:
+        for answer, why in (
+            ({"content": "%%%"}, "not valid base64"),
+            ({"encoding": "none"}, "no readable content"),
+            ({"size": 1}, "is truncated"),
+        ):
+            with self.subTest(why=why):
+                self.blob_answer = answer
+                self.assert_refused(why)
+        self.blob_answer = {}
+        for data, why in (
+            (b"new rule one\n\0", "binary or too large"),
+            (b"x" * (guard.MAX_LANDED_BLOB_BYTES + 1), "binary or too large"),
+            (b"x\n" * (guard.MAX_LANDED_LINES + 1), "too many lines"),
+        ):
+            with self.subTest(why=why, size=len(data)):
+                self.trees[self.LANDED]["doc.md"] = data
+                self.assert_refused(why)
+
+    def test_mode_change_and_rename_are_refused(self) -> None:
+        self.mode[self.LANDED] = "100755"
+        self.assert_refused("doc.md has another file mode or type")
+        self.mode.clear()
+        self.trees[self.HEAD]["new.md"] = self.trees[self.LANDED]["new.md"] = b"text\n"
+        self.status = {"new.md": "renamed"}
+        self.assert_refused("new.md is renamed")
+
+    def test_incomplete_file_list_is_refused(self) -> None:
+        self.status = {}
+        with mock.patch.object(guard, "containment_evidence", return_value=(
+            False, "status=diverged ahead_by=1 behind_by=2",
+        )):
+            self.assert_refused("list of changed files is empty or incomplete")
+            self.status = {f"file-{number}": "added" for number in range(300)}
+            self.assert_refused("list of changed files is empty or incomplete")
+
+    def test_head_moving_during_the_proof_is_refused(self) -> None:
+        self.head_after_proof = self.OFF
+        self.assert_refused("moved during landed-commit proof")
+
+    def test_enterprise_host_is_refused(self) -> None:
+        reason = guard.landed_commit_evidence(
+            guard.CloseRequest("o/r", 7, hostname="ghe.example"), self.query
+        )
+        self.assertEqual(reason, (None, "comments cannot be read on another host"))
 
 
 if __name__ == "__main__":

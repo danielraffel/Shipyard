@@ -218,6 +218,12 @@ is in the branch's history); otherwise it says why, and the branch drops those
 commits or passes `--not-stacked`. `--not-stacked` never waives a held or
 unapproved carried commit.
 
+A `ready` snapshot means checks and approval passed for that head. The
+steward still checks for commits from other open pull requests at admission.
+If it reports `carries_unapproved_commits`, follow the action for the named
+pull request. Confirm admission from the queue entry and landing from the
+merged commit. On repositories without a queue, verify the merge directly.
+
 `shipyard pr` pushes the branch before it asks `gh pr create` for the PR, so a
 failed creation leaves the branch on the remote and no PR. When `gh pr create`
 exits non-zero and prints nothing, the error reads `gh pr create failed: process
@@ -260,6 +266,13 @@ retarget; a forged, stale, closed, or unreadable parent is reported and never
 retargeted automatically.
 
 The steward clears a stale `stacked:<n>` label: when PR `<n>` is merged or closed and the labelled PR targets the steward's base, the pass removes the label and reports `stacked_label_cleared=#<pr>`; an unreadable parent or child keeps it. A retargeted head whose required checks never ran reads `required_never_ran` with actor `repair`: the repair lane merges `origin/<base>` once and pushes so they run (the steward does not push; the base change already voided the approval).
+
+## A queue entry may leave its proof to one behind it: `scripts/queue_cover.py`
+
+`queue_cover.decide` is the only place for the rule of when a slow merge-queue proof can wait under `HEADGREEN`. A workflow
+that wants it carries the file unchanged and asks it, instead of writing its own waiting rule. "Hold" means that the check stays
+pending. Never turn that into a pass by pointing at the covering run: the cover can still leave the queue. Nothing in this
+repository calls it. The rules are in `docs/automated-draining.md` ("One proof for a chain of queue entries").
 
 ## Autonomy mode: `[autonomy]` and `shipyard autonomy status`
 
@@ -340,6 +353,7 @@ sources are shown as unavailable, without failing the report. Older snapshots
 without full fleet rows are marked incomplete.
 
 Before guessing what to work on, read the steward's own answer:
+An `enqueue_refused:` next action quotes GitHub's refusal and names the repair; when a required status check is expected, make the newest run report that check and correct the workflow. Two consecutive refusals of an approved, green head raise one lead alert per message through the existing flow monitor relay, up to eight delivered messages per head, even if GitHub names a passing condition. The steward retries on each pass without changing who admits the pull request.
 `shipyard next [--repo R] [--json]` lists the five pull requests closest to
 mergeable (stack bases first, then approved green, approved pending, green
 needing review; a stack base must itself be approved to rank first), each
@@ -439,6 +453,14 @@ history (compare API), P is open in the same repository with its own head
 branch, and `queue-arm-guard` finds an APPROVE naming P's exact head; a carried
 approval does not count.
 
+When the change reached the default branch by a direct commit, comment
+`Content landed in commit <full 40-character sha>` on a line of its own, then
+`ghapp pr close N`. The guard allows it only while that commit is on the live
+base, is later than the commit the PR started from, and holds the PR's whole
+change: added lines as unbroken blocks, removed lines and deleted files gone. A
+PR that different newer text replaced does not pass. Rules:
+`docs/superseded-close.md`.
+
 An issue endpoint also aliases pull requests. A PATCH to
 `repos/<owner>/<repo>/issues/<number>` with `--input -` is therefore checked
 against the pull request endpoint first: plain issues are allowed, while a
@@ -464,12 +486,15 @@ reason="<text>" placer=<id>`, through the steward's GitHub client. Use it to
 stop a queued PR: converting to draft does not dequeue. It succeeds only after
 a new non-merge queue removal with the PR still open; exit 1 with `NOT
 stopped` means it may still merge, or did. `--until head-changed` fits a plain
-stop. A `manual` queue removal while `shipyard:hold` was on is not counted as an
+stop; `--until released:<owner/repo>@<tag>` waits for a published release (a
+tag or a draft does not count). A row with `check_reason:<cond>` has a met
+condition and a reason that names another PR: decide it by hand. A `manual` queue removal while `shipyard:hold` was on is not counted as an
 ejection. Hold label events are read in a window of their own, the PR's last
 100 label events; a removal with no hold label in that window still counts.
 Conditions:
 `merged:OWNER/REPO#M` (lift once #M merges into its default branch),
-`closed:OWNER/REPO#I` (lift once issue #I closes, for work with no PR yet),
+`closed:OWNER/REPO#I` (lift once the fleet App closes issue #I, for work with
+no PR yet; a person's close does not count),
 `head-changed[:SHA]` (lift once the head moves; no SHA means the live head,
 and a SHA that is not the live head is refused) and
 `superseded-by:OWNER/REPO#M` (report-only: `would_close`, nothing is
@@ -477,6 +502,10 @@ closed). Each steward pass lists the held pull requests once, rereads one
 only when its `updatedAt` moved or 30 minutes passed, and records
 `structured_hold` on the row (`kind` manual or structured, the condition,
 `outcome` such as `would_lift:<cond>`); the m3 summary line adds `holds=`.
+`shipyard hold` and its comment say whether anything lifts the hold in that
+repository: read that line, since under `shadow` you remove the label by hand.
+It refuses a reason that names another PR than `--until`, because only `--until`
+is checked; `--only-this-condition` confirms the condition.
 `[auto_merge] structured_holds` is `shadow` by default and `enforce` lifts
 (audit comment, then label removal, under the mutation guard, at most 5 per
 pass, terminal after 3 failed attempts). Only a trusted comment outside a
@@ -605,6 +634,18 @@ time. The queue's locked mutation helpers save the file only when the serialized
 job list changes. An empty pending cancellation request skips the queue read.
 A nonempty request can still save the file if it trims terminal jobs, even when
 no pending job matches.
+
+The supervisor reads the git state of a waiting job's checkout one minute after
+the last look, then after twice that wait, up to ten minutes. When it has no answer
+from GitHub about each waiting job, and for a running job, it looks after 30 seconds.
+A job that is added, changed or about to start gets a new look at once, so a merged
+pull request can stay in the list for ten minutes, and its job still does not start.
+
+A ship job starts only when GitHub answered for that job within the last 45
+seconds. Without an answer it is asked again every 30 seconds, and after two
+minutes the job starts all the same, so an outage of GitHub delays a start and
+does not stop it. A merge that was found while another process held the queue is
+kept, and its job does not start. Run jobs do not wait for an answer.
 
 ## Local commands that cannot start are deferred
 
@@ -1051,7 +1092,7 @@ the push fence instead of repeating a successful write. The pre-push hook is
 hard-fail by default; `SHIPYARD_ENFORCE_PREPUSH=0` is an explicit diagnostic
 escape only.
 
-The hook diffs the version and skill gates against the merge-base of `origin/main` and `HEAD` (`scripts/resolve_diff_base.py --event pre_push`), not two-dot `origin/main`; a branch cut before main gained a version-at-land bump would otherwise be blamed for that bump. `SHIPYARD_PREPUSH_BASE` overrides the base, and the PR size gate keeps measuring against `origin/main`.
+The hook diffs the version and skill gates against the merge-base of `origin/main` and `HEAD` (`scripts/resolve_diff_base.py --event pre_push`), not two-dot `origin/main`; a branch cut before main gained a version-at-land bump would otherwise be blamed for that bump. `shipyard pr` gives both gates one merge base; it matches the hook when both use the same base ref. `SHIPYARD_PREPUSH_BASE` overrides the base, and the PR size gate keeps measuring against `origin/main`.
 
 The Rust pre-push gate resolves `cargo`, `rustc`, and `rustup` together from
 `$HOME/.cargo/bin` first, then from the directory containing `cargo` on `PATH`.
@@ -1236,15 +1277,20 @@ and any pre-push hook that runs `shipyard claim check-push "$1" "$2"`
 (Shipyard's own does) refuse a push when an open pull request for the branch
 has another owner's live `repair-claim: <owner> [(<note>)] until <time>`.
 To claim a pull request for this session, run `shipyard claim post --pr <n>
---owner <id> --until 2h` (posts `repair-claim: <id> until <T>` and records that
-comment in this worktree's own git config); the fence then counts that one
-claim as yours in this worktree, and `shipyard claim release --pr <n>` ends it.
+--owner <id> --until 2h` (posts the claim plus a private worktree proof and
+records that comment in this worktree's own git config); the matching
+worktree proof counts for a proof-bearing claim even if the record is missing
+or stale, and `shipyard claim release
+--pr <n>` ends it.
 `ghapp` refuses a comment whose `repair-claim:` line has no owner or time.
 A record for another comment, pull request or worktree, or for an expired,
 released or taken claim, counts for nothing. The fleet runner's
 `SHIPYARD_CLAIM_OWNER` still names its own claims. On a refusal, take the claim:
 `shipyard claim take --from <owner> --reason "..."`, with the owner exactly as
-written; it posts `repair-claim-taken: <you> from <owner> reason=...`.
+written; it posts `repair-claim-taken: <you> from <owner> reason=...` with a
+proof and stores the new proof and record in the taker's worktree. A failed
+post or take preserves earlier claim files, and one refused before posting stores
+no secret. The last confirmed claim's secret is never dropped for newer ones.
 When a committed repair waits for a host or receipt, set `SHIPYARD_CLAIM_OWNER`
 to the repair claim owner and run `shipyard claim pending --pr <n> --head <sha>
 --reason needs-host --gate <gate> --until 3h`. Use `needs-receipt` for a missing
@@ -1257,9 +1303,9 @@ needs-receipt|needs-host> --gate "<what passed or is missing>"`. Use
 `push-check` only when every gate and the receipt passed at that commit.
 Check `shipyard claim kept --pr
 <n> --repo <r>` before you start a repair or ask an owner: exit 0 means a commit
-is kept, and `shipyard claim resume --pr <n>` brings it into your worktree. If the
-PR head is not its `base_head`, the commit is based on an older head: start from the
-PR head, and do not push the commit as it is.
+is kept, and `shipyard claim resume --pr <n>` brings it into your worktree. If it
+is listed with `overtaken: true`, it was made on an older head than the PR has now:
+start from the PR head, and do not push the commit as it is.
 Plain `shipyard claim kept` only reads: it never ends a record, removes its stored
 copy, or posts a comment. A commit already on the PR is not counted as kept;
 stderr says how many records `shipyard claim kept --apply` would end.
@@ -1273,8 +1319,7 @@ It is announced on the PR as `repair-lane/kept`, and released once the PR contai
 it; `shipyard claim drop --pr <n>` ends and releases it by hand. See
 `docs/claim-fence.md`, "Keeping a repair that cannot be pushed".
 `claim keep` works in a partial clone and after a merge of the base branch: it
-fetches the pull request's own files that the clone lacks, reads the stored copy
-back, and refuses the commit when that copy is not complete.
+fetches the files that the clone lacks, and refuses the commit when it cannot.
 
 `repair-claim-released: <owner>` ends a claim (a bare one ends all). An
 unreadable time ends 4h after its comment, with a warning. The whole check has
@@ -1987,6 +2032,10 @@ The resulting marker remains valid only while the installed hash, exact
 mutation-probe path, absent lease, daemon PID, and live process start identity
 still match at both workflow checkpoints. Never treat the deferral as a test
 failure, rerun the production work, or accept a missing/null receipt field.
+
+The check for a relay from an older version names the process that holds
+`relay.lock` from `lsof -FpR`. A child that the relay just started has the file open
+too, so a process whose parent is also listed is not the holder.
 
 On macOS, advisory-lock contention can briefly appear before `lsof` reports its
 holder, and a corrected daemon can briefly be the sole reported holder while it
@@ -4808,7 +4857,8 @@ and push; dispatching the workflow is not offered.
   `HOLD_LABELS` (`shipyard:hold`, `shipyard:no-auto-merge`) deny admission:
   `classify_pr` returns `ExcludedLabel` (after the opt-out label, before queue
   position) so no enqueue, exact-head merge, native arm or backstop arm happens
-  while one is attached, and removing the label admits the PR on the next pass.
+  while one is attached. After label removal, the steward can recheck admission.
+  Other guards still apply.
   The set lives in `excluded_admission_label` in `src/merge_steward.rs`, which
   the `blocked_on` report reads too. A held PR reads `excluded_label:<label>`,
   never `merge_state:DIRTY` or `required_failed`, so the steward never routes
@@ -5478,16 +5528,20 @@ and `invalid_merge_commit` is never re-enqueued on the same head. Refusals
 read `ejected_same_head:<cause>:needs_new_head`: push a fix, or for
 `invalid_merge_commit`/`merge_conflict` merge the base once and push once. The
 same `[auto_merge]` table holds `generated_paths` (globs) and
-`generated_path_batch_guard`: a head that changes a generated path a queued entry
-also changes waits as `generated_path_batch:#<n>` (no error, nothing to do; it
-arms on the next pass after `#<n>` leaves), and `red_check_outranks_pending`,
-under which a red required check reports `blocked_on=required_failed` while others still run (admission and recovery still wait for a settled head).
+`generated_path_batch_guard`. If a head and queued entry `#<n>` change the same
+generated path, the head waits as `generated_path_batch:#<n>` (no error, nothing to do).
+After `#<n>` leaves the queue, the steward can recheck admission. Other guards
+still apply. With `[auto_merge] red_check_outranks_pending`, a red required check
+reports `blocked_on=required_failed` while others still run (admission and
+recovery still wait for a settled head).
 `[auto_merge] must_not_be_red` (check names, default none): an approved head on
 which a named check that is not required is red is not enqueued. It reads
 `must_not_be_red:<checks>` for the repair lane, with the job's link in
 `next_action`; fix it, or rerun it, since a pass clears it. An unfinished one
 reads `must_not_be_red_running:<checks>` for at most
-`must_not_be_red_wait_minutes` (default 30), then the head is enqueued with
+`must_not_be_red_wait_minutes` (default 30) per run. Once all unfinished named
+checks reach the limit, the steward can recheck admission. Other guards still apply.
+If the steward enqueues the head despite those unfinished checks, it reports
 `unfinished_not_waited_for:<checks>`. A failure stands until a rerun has
 passed, however long the rerun is pending. An absent check has no effect.
 The pass's JSON report shows the setting it read as `repos[].must_not_be_red`.
@@ -5513,11 +5567,11 @@ queue with a head that contains the base tip; otherwise it waits as
 rebuilds it; do not push to it). When an entry lands ahead of it the steward
 removes only its own entry (`dequeued_solo_entry:<k>_ahead`); an entry behind
 it is reported as `solo_entry_shared_batch_risk` and never touched. Nothing to
-do for a held row: it is admitted once the solo pull request merges or the
-hold ends (a solo entry the queue ejects ends it on the next pass), and the
-`solo_entry` line of the report says which
-(`HOLD RELEASED`, `RELEASE WINDOW EXPIRED`). The named fix for a confirmed red
-base is not held. See `docs/automated-draining.md` "Solo entry".
+do for a held row. Once the solo pull request merges or the hold otherwise
+ends, the steward can recheck admission. Other guards still apply. If the
+queue ejects the solo entry, the hold ends on the next pass. The `solo_entry`
+line reports `HOLD RELEASED` or `RELEASE WINDOW EXPIRED`. The named fix for a
+confirmed red base is not held. See `docs/automated-draining.md` "Solo entry".
 
 **A flake that ejected several approved pull requests is re-enqueued once.**
 When the same failing test signature (each failing required check with the

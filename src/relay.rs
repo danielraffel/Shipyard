@@ -565,6 +565,36 @@ pub(crate) fn quotable(text: &str) -> Option<&str> {
         .then_some(text)
 }
 
+static RELAY_MARKER: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+static RELAY_SESSION: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+
+/// Keep contributor-controlled text readable in a relay message without
+/// letting it look like a verdict or carry terminal control characters.
+pub(crate) fn safe_relay_text(text: &str) -> String {
+    let mut safe: String = crate::diagnostics::strip_ansi_and_groups(text)
+        .chars()
+        .map(|character| {
+            let code = character as u32;
+            if code <= 0x1f
+                || (0x7f..=0x9f).contains(&code)
+                || (0x202a..=0x202e).contains(&code)
+                || (0x2066..=0x2069).contains(&code)
+            {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect();
+    let marker = RELAY_MARKER.get_or_init(|| {
+        Regex::new(r"(?i)(verdict|reviewed|post-merge)\s*:").expect("relay marker regex")
+    });
+    safe = marker.replace_all(&safe, "$1 -").into_owned();
+    let session = RELAY_SESSION
+        .get_or_init(|| Regex::new(r"(?i)<!--\s*session\s*:").expect("relay session regex"));
+    session.replace_all(&safe, "session -").into_owned()
+}
+
 /// A comment author whose verdict or claim the relay repeats: a repository
 /// owner, member or collaborator, or a GitHub App (the fleet's reviewers and
 /// lanes post through one). Outside contributors are not.
@@ -811,6 +841,23 @@ pub(crate) fn summarize(
     }
 }
 
+// GitHub locks the queued head even when a live blocker needs attention.
+fn queued_blocker(digest: &PrDigest) -> Option<String> {
+    if !digest.in_queue {
+        return None;
+    }
+    let reason = match (digest.verdict.as_deref(), digest.merge.as_str()) {
+        (Some("HOLD"), "DIRTY") => format!("HOLD at your head and conflicts with {}", digest.base),
+        (Some("HOLD"), _) => "HOLD at your head".to_owned(),
+        (_, "DIRTY") => format!("conflicts with {}", digest.base),
+        _ => return None,
+    };
+    Some(format!(
+        "{reason}. Still in the merge queue. Do not push or merge the base while queued. \
+         Recheck the head and blocker after queue exit."
+    ))
+}
+
 /// The next step for the owner, in the register `pr_relay.py` established.
 pub(crate) fn next_step(digest: &PrDigest, pr: u64) -> String {
     if digest.state == "MERGED" {
@@ -819,8 +866,14 @@ pub(crate) fn next_step(digest: &PrDigest, pr: u64) -> String {
     if digest.state == "CLOSED" {
         return "closed without merging; check whether it was superseded".to_owned();
     }
-    if let Some(next) = pending_step(digest) {
+    if let Some(next) = pending_step(digest, pr) {
         return next;
+    }
+    // The queue judges the group. A red head check matters only after ejection.
+    if digest.in_queue {
+        return queued_blocker(digest).unwrap_or_else(|| {
+            "already in the merge queue. The relay will report any change.".to_owned()
+        });
     }
     if digest.merge == "DIRTY" {
         return format!(
@@ -847,7 +900,9 @@ pub(crate) fn next_step(digest: &PrDigest, pr: u64) -> String {
         );
     }
     if digest.verdict.as_deref() == Some("APPROVE") && digest.checks == Checks::Success {
-        return "approved and green: the steward will enqueue it; nothing to do".to_owned();
+        return "Approved and green. The steward may still hold this PR if it carries commits \
+                from an unapproved PR. Nothing to do yet."
+            .to_owned();
     }
     if digest.verdict.is_none() && digest.checks == Checks::Success {
         return "green, waiting for the standing reviewer; nothing to do unless it stays \
@@ -859,7 +914,7 @@ pub(crate) fn next_step(digest: &PrDigest, pr: u64) -> String {
         .to_owned()
 }
 
-fn pending_step(digest: &PrDigest) -> Option<String> {
+fn pending_step(digest: &PrDigest, pr: u64) -> Option<String> {
     let pending = digest
         .pending_head
         .as_ref()
@@ -867,7 +922,16 @@ fn pending_step(digest: &PrDigest) -> Option<String> {
     if pending.live {
         return Some(pending.waiting(Utc::now()));
     }
-    (!actionable_now(digest).is_empty()).then(|| pending.recovery())
+    // Expiry cannot unlock a queued head. Return a step here so a cached
+    // recovery instruction cannot take precedence in render_message.
+    if digest.in_queue {
+        return Some(queued_blocker(digest).unwrap_or_else(|| {
+            "The pending claim expired in the merge queue. Do not push while queued. \
+             Recheck the head and claim after queue exit."
+                .to_owned()
+        }));
+    }
+    (!actionable_now(digest).is_empty()).then(|| pending.recovery(pr))
 }
 
 /// The one line delivered for a batch of `events`. `steward_next` is the
@@ -884,7 +948,7 @@ pub(crate) fn render_message(
         .map(RelayEvent::describe)
         .collect::<Vec<_>>()
         .join("; ");
-    let next = pending_step(digest).unwrap_or_else(|| {
+    let next = pending_step(digest, pr).unwrap_or_else(|| {
         steward_next.map_or_else(
             || next_step(digest, pr),
             |text| format!("(steward) {}", text.trim()),

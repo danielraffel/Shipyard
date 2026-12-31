@@ -1,7 +1,6 @@
 //! `shipyard claim keep`, `kept`, `resume`, `retry` and `drop`: the process and git
 //! work around [`crate::kept_repair`], which holds the decisions.
 
-use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -13,8 +12,8 @@ use super::super::CliFailure;
 use super::{WRITE_TIMEOUT, fleet_gh, git_here, git_ok, repo_or_origin, run_tool};
 use crate::claim_fence::{FenceIo, Read, Write as Post};
 use crate::kept_repair::{
-    Blocker, Git, KEEP_SCRATCH, KeepRequest, OWNER, Outcome, Record, SCRATCH, Store, finish,
-    finish_current, keep_and_announce, over, read_pull, retry, sha256,
+    Blocker, Git, KEEP_SCRATCH, KeepRequest, OWNER, Outcome, Record, SCRATCH, Store, builds_on,
+    finish, finish_current, keep_and_announce, over, read_pull, retry, scratch_lock, sha256,
 };
 use crate::process::run_output_with_input_until;
 
@@ -48,11 +47,8 @@ fn git_until(command: &mut std::process::Command, what: &str) -> Result<String, 
 }
 
 impl Git for RealGit<'_> {
-    /// A repair that merged the default branch, in a partial clone: the clone lacks older
-    /// file versions of that branch. So those commits stay out of the bundle, and only
-    /// because the live branch has them: anyone who restores it can fetch them.
-    /// The work is done beside the clone. In it, git searched every pack for each missing
-    /// file, for minutes in a large repository, and its config is the lane's.
+    /// A partial clone that merged the default branch lacks older files of it: they are fetched.
+    /// This works beside the clone: in it git took minutes, and its config is the lane's.
     fn bundle(
         &self,
         worktree: &Path,
@@ -85,50 +81,35 @@ impl Git for RealGit<'_> {
             &["update-ref", "--no-deref", "HEAD", &record.commit],
             "git update-ref",
         )?;
-        // Without an answer only a repair that merged nothing the clone lacks can be kept.
+        // Only what the pull request had in common with the default branch stays out: that branch
+        // must refuse force pushes and deletion. The pull request's own history goes in, because
+        // its author can replace it, and so does what the repair merged. No answer: all goes in.
+        let known = main.as_ref().ok().and_then(|_| {
+            let args = ["merge-base", &record.base_head, "refs/kept/main"];
+            git_ok(git_here(&live).args(args)).ok()
+        });
         let mut range = vec!["HEAD".to_owned()];
-        if main.is_ok() {
-            range.push(format!(
-                "^{}",
-                git_ok(git_here(&live).args(["rev-parse", "refs/kept/main"]))?
-            ));
-        }
+        range.extend(known.map(|commit| format!("^{commit}")));
+        let range: Vec<&str> = range.iter().map(String::as_str).collect();
         let path = bundle.to_string_lossy();
-        let write = |range: &[String]| {
-            let range: Vec<&str> = range.iter().map(String::as_str).collect();
+        // Git refuses here when an object is missing: this repository fetches nothing by itself.
+        let write = || {
             git(
                 &[&["bundle", "create", "--quiet", &path], &range[..]].concat(),
                 "git bundle create",
-            )?;
-            git(
-                &[&["rev-list", "--objects"], &range[..]].concat(),
-                "git rev-list",
             )
         };
-        let needed = if let Err(why) = &main {
-            // GitHub gives no answer, so nothing more can be fetched. Start at the head, unless
-            // the pull request is known to have another one by now.
-            let refs = format!("refs/pull/{}/head:refs/kept/pull", record.pr);
-            if fetch(&refs, "git fetch the pull request").is_err()
-                || is_ancestor(&live, &record.base_head, "refs/kept/pull")?
-            {
-                range.push(format!("^{}", record.base_head));
-            }
-            write(&range)
-                .map_err(|error| format!("{error} (the default branch could not be read: {why})"))?
-        } else {
-            // With the pull request's own commits, and the files of them that the clone lacks:
-            // its author may replace them, and GitHub may drop them then.
-            write(&range).or_else(|_| {
-                let commits: Vec<&str> = range.iter().map(String::as_str).collect();
-                fetch_files(&whole, &commits, &remote)?;
-                write(&range)
-            })?
-        };
-        let held = objects_in(&whole, bundle)?;
-        first_missing(&needed, &held).map_or(Ok(()), |object| {
-            Err(format!("the bundle does not hold {object}"))
-        })
+        write()
+            .or_else(|error| {
+                if let Err(why) = &main {
+                    return Err(format!(
+                        "{error} (the default branch could not be read: {why})"
+                    ));
+                }
+                fetch_files(&whole, &range, &remote)?;
+                write()
+            })
+            .map(drop)
     }
 
     fn head(&self, worktree: &Path) -> Result<String, String> {
@@ -254,67 +235,13 @@ fn beside(dir: &Path, objects: &[&str]) -> Result<PathBuf, String> {
     Ok(dir.to_path_buf())
 }
 
-/// The first object of `git rev-list --objects` output that is not in `held`.
-fn first_missing<'a>(needed: &'a str, held: &BTreeSet<String>) -> Option<&'a str> {
-    needed
-        .lines()
-        .filter_map(|line| line.split(' ').next())
-        .find(|object| !held.contains(*object))
-}
-
-/// The objects a bundle really holds, read back from its pack in the repository `dir`.
-fn objects_in(dir: &Path, bundle: &Path) -> Result<BTreeSet<String>, String> {
-    let bytes = std::fs::read(bundle).map_err(|error| format!("{}: {error}", bundle.display()))?;
-    let header = bytes.windows(2).position(|pair| pair == b"\n\n");
-    let header = header.ok_or_else(|| format!("{} has no pack", bundle.display()))?;
-    let feed = |args: &[&str], input: &[u8]| {
-        let until = Instant::now() + GIT_TIMEOUT;
-        let what = format!("git {}", args[0]);
-        run_output_with_input_until(git_here(dir).args(args), input, until, what.clone())
-            .map_err(|error| error.to_string())
-            .and_then(|output| {
-                if output.status.success() {
-                    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
-                } else {
-                    let why = String::from_utf8_lossy(&output.stderr);
-                    Err(format!("{what}: {}", why.trim()))
-                }
-            })
-    };
-    let pack = feed(
-        &["index-pack", "--stdin", "--fix-thin"],
-        &bytes[header + 2..],
-    )?;
-    let name = pack.rsplit('\t').next().unwrap_or_default();
-    let index = dir.join(format!("objects/pack/pack-{name}.idx"));
-    let index = std::fs::read(&index).map_err(|error| format!("{}: {error}", index.display()))?;
-    Ok(feed(&["show-index"], &index)?
-        .lines()
-        .filter_map(|line| line.split(' ').nth(1).map(str::to_owned))
-        .collect())
-}
-
 /// Fetch from `remote` the commits that the bundle builds on and `dir` lacks. No filter: a
 /// full clone must stay full. Returns every commit the bundle builds on.
 fn fetch_prerequisites(dir: &Path, bundle: &Path, remote: &str) -> Result<Vec<String>, String> {
     let bytes = std::fs::read(bundle).map_err(|error| format!("{}: {error}", bundle.display()))?;
-    let mut commits = Vec::new();
-    // The header is text and ends at the first empty line; `-<commit> <subject>` is one of these.
-    for line in bytes.split(|byte| *byte == b'\n') {
-        if line.is_empty() {
-            break;
-        }
-        let Some(commit) = line.strip_prefix(b"-") else {
-            continue;
-        };
-        let commit = commit
-            .split(|byte| *byte == b' ')
-            .next()
-            .unwrap_or_default();
-        if !matches!(commit.len(), 40 | 64) || !commit.iter().all(u8::is_ascii_hexdigit) {
-            return Err(format!("{} has an unreadable header", bundle.display()));
-        }
-        let commit = String::from_utf8_lossy(commit).into_owned();
+    let commits = builds_on(&bytes)
+        .ok_or_else(|| format!("{} has an unreadable header", bundle.display()))?;
+    for commit in &commits {
         let has = git_until(
             git_here(dir).env("GIT_NO_LAZY_FETCH", "1").args([
                 "cat-file",
@@ -325,11 +252,10 @@ fn fetch_prerequisites(dir: &Path, bundle: &Path, remote: &str) -> Result<Vec<St
         );
         if has.is_err() {
             git_until(
-                git_here(dir).args(["fetch", "--quiet", "--no-tags", remote, &commit]),
+                git_here(dir).args(["fetch", "--quiet", "--no-tags", remote, commit]),
                 "git fetch what the kept commit builds on",
             )?;
         }
-        commits.push(commit);
     }
     Ok(commits)
 }
@@ -339,10 +265,11 @@ fn fetch_prerequisites(dir: &Path, bundle: &Path, remote: &str) -> Result<Vec<St
 fn fetch_files(dir: &Path, range: &[&str], remote: &str) -> Result<(), String> {
     let mut before = String::new();
     loop {
+        // `--quiet` leaves out what is there; git prints every missing object all the same.
         let listed = git_until(
             git_here(dir)
                 .env("GIT_NO_LAZY_FETCH", "1")
-                .args(["rev-list", "--objects", "--missing=print"])
+                .args(["rev-list", "--objects", "--quiet", "--missing=print"])
                 .args(range),
             "git rev-list",
         )?;
@@ -352,10 +279,8 @@ fn fetch_files(dir: &Path, range: &[&str], remote: &str) -> Result<(), String> {
             return Ok(());
         }
         if missing == before {
-            return Err(format!(
-                "{remote} does not send the files of {}",
-                range.join(" ")
-            ));
+            let commits = range.join(" ");
+            return Err(format!("{remote} does not send the files of {commits}"));
         }
         let until = Instant::now() + GIT_TIMEOUT;
         let what = "git fetch the files the kept commit builds on".to_owned();
@@ -454,8 +379,8 @@ pub(super) fn keep_command<W: Write>(
         blocker: Blocker::parse(&args.blocker).ok_or_else(|| usage("unknown --blocker"))?,
         gate: args.gate.trim(),
     };
-    let now = Utc::now();
-    let kept = keep_and_announce(&store, &git, &write_comment, cwd, &request, now, LOCK_TRIES)
+    let at = &Utc::now;
+    let kept = keep_and_announce(&store, &git, &write_comment, cwd, &request, at, LOCK_TRIES)
         .map_err(|error| failed(format!("claim keep refused: {error}")))?;
     let Some((record, announced)) = kept else {
         writeln!(
@@ -505,14 +430,15 @@ pub(super) fn kept_command<W: Write>(
         pr.is_none_or(|pr| record.pr == pr)
             && repo.is_none_or(|repo| record.repo.eq_ignore_ascii_case(repo))
     });
+    let listed: Vec<_> = records.iter().map(|record| record.kept_at).collect();
     let mut rows = Vec::new();
     let mut could_end = 0;
     for mut record in records {
         let label = format!("{}#{} {}", record.repo, record.pr, record.commit);
         let now = Utc::now();
-        match read_pull(read, &record.repo, record.pr)
-            .and_then(|pull| over(read, &record, &pull, now))
-        {
+        let pull = read_pull(read, &record.repo, record.pr);
+        let head = pull.as_ref().ok().map(|pull| pull.head.clone());
+        match pull.and_then(|pull| over(read, &record, &pull, now)) {
             Ok(Some(why)) => {
                 if !apply {
                     could_end += 1;
@@ -521,26 +447,18 @@ pub(super) fn kept_command<W: Write>(
                 let ended = store
                     .lock()
                     .and_then(|_lock| finish_current(&store, write, &record, why));
-                let replaced = match ended {
-                    Ok(true) => {
-                        eprintln!("claim kept: {label} ended: {why}");
-                        false
-                    }
-                    Ok(false) => {
-                        let Some(current) = store.of(&record.repo, record.pr).into_iter().next()
-                        else {
-                            continue;
-                        };
-                        record = current;
-                        true
-                    }
+                match ended {
+                    Ok(true) => eprintln!("claim kept: {label} ended: {why}"),
+                    Ok(false) => {}
                     Err(error) => {
                         eprintln!("claim kept: {label} is over ({why}), but: {error}");
-                        false
                     }
-                };
-                if !replaced {
-                    continue;
+                }
+                // One that was kept meanwhile is not in the list yet.
+                let mut current = store.of(&record.repo, record.pr).into_iter();
+                match current.find(|record| !listed.contains(&record.kept_at)) {
+                    Some(newer) => record = newer,
+                    None => continue,
                 }
             }
             Ok(None) => {}
@@ -548,6 +466,10 @@ pub(super) fn kept_command<W: Write>(
         }
         let mut row = serde_json::to_value(&record).unwrap_or_default();
         row["bundle"] = store.bundle(&record).to_string_lossy().into_owned().into();
+        if let Some(head) = head {
+            row["overtaken"] = (head != record.base_head).into();
+            row["pull_request_head"] = head.into();
+        }
         rows.push(row);
     }
     if could_end > 0 {
@@ -638,6 +560,7 @@ pub(super) fn retry_command<W: Write>(
         let old = || {
             let changed = entry.metadata().and_then(|data| data.modified()).ok();
             changed.and_then(|at| at.elapsed().ok()) > Some(KEEP_SCRATCH_AGE)
+                && scratch_lock(&entry.path()).is_ok()
         };
         if name.starts_with(SCRATCH) || (name.starts_with(KEEP_SCRATCH) && old()) {
             let _ = std::fs::remove_dir_all(entry.path());

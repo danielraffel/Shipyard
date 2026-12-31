@@ -161,9 +161,9 @@ fn notice_body(pr: &ObservedPr, owners: &[String], files: &[String]) -> String {
         .collect::<Vec<_>>()
         .join(", ");
     format!(
-        "Shipyard steward: head `{head}` passed every admission check and waits only on a \
-         code-owner review from {mentions} (CODEOWNERS on the base owns {listed}). Approve \
-         this exact head and the steward admits it on its next pass; nothing else is needed. \
+        "Shipyard steward: head `{head}` needs a code-owner review from {mentions} \
+         (CODEOWNERS on the base owns {listed}). After approval of this exact head, \
+         the steward rechecks admission. Other guards still apply. \
          This notice is posted once per head.",
         head = pr.fact.head_sha,
     )

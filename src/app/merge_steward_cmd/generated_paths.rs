@@ -12,9 +12,9 @@
 //! So before an enqueue the steward reads the queue live and, when another
 //! entry is queued, the candidate's changed files; when it changes a
 //! generated path and another queued entry changes that same path, the
-//! candidate waits (`generated_path_batch:#<n>`) and is admitted on the first
-//! pass after `#<n>` leaves the queue. The steward re-reads the
-//! queue live for this, so a pull request it enqueued earlier in the same
+//! candidate waits (`generated_path_batch:#<n>`). The steward rechecks
+//! admission after `#<n>` leaves the queue. It reads the queue live,
+//! so a pull request it enqueued earlier in the same
 //! pass counts.
 //!
 //! Cost: one GraphQL `files(first:100)` page per pull request, cached for the

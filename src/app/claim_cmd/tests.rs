@@ -1,4 +1,6 @@
 use super::*;
+use chrono::TimeZone;
+use serde_json::json;
 
 fn script(dir: &Path, name: &str, body: &str) -> String {
     let path = dir.join(name);
@@ -177,6 +179,297 @@ fn a_claim_record_stays_in_the_worktree_that_wrote_it() {
     remove_record(&lane, "Generous-Corp/vellum", 462).expect("remove");
     assert!(read_records(&lane).is_empty());
     assert_eq!(read_records(&main), vec![record(463)]);
+}
+
+#[test]
+#[cfg(unix)]
+fn claim_proof_is_private_to_the_worktree_and_replaced_on_renewal() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = temp.path().join("repo");
+    std::fs::create_dir_all(&repo).expect("repo");
+    git_must(&repo, &["init", "-q", "-b", "main"]);
+    git_must(&repo, &["commit", "-q", "--allow-empty", "-m", "x"]);
+    let path = claim_proof_path(&repo, "Owner/Repo", 42).expect("proof path");
+    let first = [7_u8; 32];
+    write_claim_proof(&path, &[first]).expect("first proof");
+    assert_eq!(std::fs::read(&path).expect("read first"), first);
+    assert_eq!(
+        std::fs::metadata(&path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    let second = [9_u8; 32];
+    write_claim_proof(&path, &[second]).expect("renew proof");
+    assert_eq!(std::fs::read(&path).expect("read second"), second);
+    remove_claim_proof(&repo, "Owner/Repo", 42).expect("release proof");
+    assert!(!path.exists());
+}
+
+#[test]
+fn proof_read_for_the_judged_pull_request_needs_no_record() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = temp.path().join("repo");
+    std::fs::create_dir_all(&repo).expect("repo");
+    git_must(&repo, &["init", "-q", "-b", "main"]);
+    let secret = [3_u8; 32];
+    let path = claim_proof_path(&repo, "example/repo", 42).expect("path");
+    write_claim_proof(&path, &[secret]).expect("proof");
+    assert!(read_records(&repo).is_empty());
+    assert_eq!(
+        read_claim_proofs(&repo, "example/repo", 42)[0].digest,
+        hex::encode(Sha256::digest(secret))
+    );
+    assert!(read_claim_proofs(&repo, "example/repo", 43).is_empty());
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn failed_post_and_take_keep_the_earlier_worktree_files() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let cwd = temp.path().join("repo");
+    std::fs::create_dir_all(&cwd).expect("repo");
+    git_must(&cwd, &["init", "-q", "-b", "main"]);
+    let repo = "example/repo";
+    let pr = 42;
+    let old = ClaimRecord {
+        repo: repo.to_owned(),
+        pr,
+        owner: "lane-a".to_owned(),
+        until: "2026-12-28T22:00:00Z".to_owned(),
+        comment_id: 7,
+    };
+    write_record(&cwd, &old).expect("old record");
+    let path = claim_proof_path(&cwd, repo, pr).expect("path");
+    let secret = [5_u8; 32];
+    write_claim_proof(&path, &[secret]).expect("old proof");
+    let now = Utc.with_ymd_and_hms(2026, 12, 28, 20, 0, 0).unwrap();
+    let comments = [
+        json!({"id": 7, "type": "User", "login": "tester", "association": "OWNER", "at": "2026-12-28T19:00:00Z", "edited": false, "body": "repair-claim: lane-a until 2026-12-28T22:00:00Z"}),
+        json!({"id": 8, "type": "User", "login": "tester", "association": "OWNER", "at": "2026-12-28T19:01:00Z", "edited": false, "body": "repair-claim: lane-b until 2026-12-28T22:00:00Z"}),
+    ];
+    let read_post = |_: &str, _: &[String], _: Duration| Ok(comments[0].to_string());
+    let io = FenceIo {
+        read: &read_post,
+        sleep: &|_| {},
+        elapsed: &|| Duration::ZERO,
+        now,
+    };
+    let failed_write = |_: &str, _: &[String]| Err("injected post failure".to_owned());
+    let error = post_proven_claim(
+        &cwd,
+        &io,
+        &failed_write,
+        repo,
+        pr,
+        "lane-a",
+        now + chrono::Duration::hours(1),
+    )
+    .expect_err("failed post");
+    assert!(
+        error.message().contains("injected post failure"),
+        "{error:?}"
+    );
+    assert_eq!(read_records(&cwd), vec![old.clone()]);
+    assert_eq!(read_secrets(&path).last(), Some(&secret));
+    let read_take = |_: &str, _: &[String], _: Duration| Ok(comments[1].to_string());
+    let io = FenceIo {
+        read: &read_take,
+        sleep: &|_| {},
+        elapsed: &|| Duration::ZERO,
+        now,
+    };
+    let env = FenceEnv {
+        owner: Some("lane-c".to_owned()),
+        enabled: true,
+        records: Vec::new(),
+        proofs: Vec::new(),
+    };
+    let error = take_proven_claim(
+        &cwd,
+        &io,
+        &failed_write,
+        &env,
+        repo,
+        pr,
+        "lane-b",
+        "holder gone",
+    )
+    .expect_err("failed take");
+    assert!(
+        error.message().contains("injected post failure"),
+        "{error:?}"
+    );
+    assert_eq!(read_records(&cwd), vec![old.clone()]);
+    assert_eq!(read_secrets(&path).last(), Some(&secret));
+    let posted = std::cell::RefCell::new(String::new());
+    let write = |_: &str, args: &[String]| {
+        let body = args[3].strip_prefix("body=").unwrap();
+        *posted.borrow_mut() = body.to_owned();
+        Ok(
+            json!({"id": 9, "body": body, "html_url": "https://example.test/comment/9"})
+                .to_string(),
+        )
+    };
+    // A secret that cannot be stored posts nothing.
+    let blocked_temp = path.with_extension(format!("tmp-{}", std::process::id()));
+    std::fs::write(&blocked_temp, b"occupied").expect("block proof write");
+    let error = take_proven_claim(&cwd, &io, &write, &env, repo, pr, "lane-b", "holder gone")
+        .expect_err("proof write fails");
+    assert!(
+        error.message().contains("the proof could not be stored"),
+        "{error:?}"
+    );
+    assert_eq!(*posted.borrow(), "");
+    take_proven_claim(&cwd, &io, &write, &env, repo, pr, "lane-b", "holder gone").expect("take");
+    let record = read_records(&cwd).pop().expect("take record");
+    assert_eq!((record.owner.as_str(), record.comment_id), ("lane-c", 9));
+    let digest = &read_claim_proofs(&cwd, repo, pr)[0].digest;
+    assert!(
+        posted
+            .borrow()
+            .contains(&format!("<!-- repair-claim-proof: sha256:{digest} -->"))
+    );
+    // Confirmed: only the new secret stays.
+    let kept = read_secrets(&path);
+    assert_eq!(kept.len(), 1);
+    assert_ne!(kept[0], secret);
+}
+
+/// The comment reached GitHub, and then everything went wrong.
+#[test]
+fn a_posted_claim_is_provable_even_when_the_post_reports_a_failure() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let cwd = temp.path().join("repo");
+    std::fs::create_dir_all(&cwd).expect("repo");
+    git_must(&cwd, &["init", "-q", "-b", "main"]);
+    let read = |_: &str, _: &[String], _: Duration| Ok(String::new());
+    let now = Utc.with_ymd_and_hms(2026, 12, 28, 20, 0, 0).unwrap();
+    let io = FenceIo {
+        read: &read,
+        sleep: &|_| {},
+        elapsed: &|| Duration::ZERO,
+        now,
+    };
+    let posted = std::cell::RefCell::new(Vec::new());
+    let lost_answer = |_: &str, args: &[String]| {
+        posted.borrow_mut().push(args[3].clone());
+        Err("timed out".to_owned())
+    };
+    let until = now + chrono::Duration::hours(1);
+    for _ in 0..2 {
+        post_proven_claim(&cwd, &io, &lost_answer, "o/r", 42, "lane-a", until)
+            .expect_err("no answer");
+    }
+    let held = read_claim_proofs(&cwd, "o/r", 42);
+    let posted = posted.borrow();
+    assert_eq!(posted.len(), 2);
+    for body in posted.iter() {
+        assert!(
+            held.iter().any(|proof| body.contains(&proof.digest)),
+            "{body} cannot be proven"
+        );
+    }
+}
+
+/// Attempts that fail must not push out the secret of the claim that is live.
+#[test]
+fn many_failed_attempts_keep_the_live_claims_secret() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let cwd = temp.path().join("repo");
+    std::fs::create_dir_all(&cwd).expect("repo");
+    git_must(&cwd, &["init", "-q", "-b", "main"]);
+    let now = Utc.with_ymd_and_hms(2026, 12, 28, 20, 0, 0).unwrap();
+    let until = now + chrono::Duration::hours(1);
+    let path = claim_proof_path(&cwd, "o/r", 42).expect("path");
+    let live = [5_u8; 32];
+    write_claim_proof(&path, &[live]).expect("live proof");
+    let io = |read| FenceIo {
+        read,
+        sleep: &|_| {},
+        elapsed: &|| Duration::ZERO,
+        now,
+    };
+    // Refused before anything is posted: nothing is stored.
+    let held_by_other = |_: &str, _: &[String], _: Duration| {
+        Ok(json!({"id": 1, "type": "User", "login": "tester", "association": "OWNER", "at": "2026-12-28T19:00:00Z", "edited": false, "body": "repair-claim: lane-b until 2026-12-28T22:00:00Z"}).to_string())
+    };
+    let never = |_: &str, _: &[String]| panic!("a refused claim must not post");
+    post_proven_claim(
+        &cwd,
+        &io(&held_by_other),
+        &never,
+        "o/r",
+        42,
+        "lane-a",
+        until,
+    )
+    .expect_err("held by another lane");
+    assert_eq!(read_secrets(&path), vec![live]);
+    // Posts without an answer are stored, up to the limit.
+    let free = |_: &str, _: &[String], _: Duration| Ok(String::new());
+    let digests = std::cell::RefCell::new(Vec::new());
+    let lost = |_: &str, args: &[String]| {
+        digests.borrow_mut().push(args[3].clone());
+        Err("timed out".to_owned())
+    };
+    for _ in 0..MAX_SECRETS + 2 {
+        post_proven_claim(&cwd, &io(&free), &lost, "o/r", 42, "lane-a", until)
+            .expect_err("no answer");
+    }
+    let kept = read_secrets(&path);
+    assert_eq!(kept.len(), MAX_SECRETS);
+    assert_eq!(kept.last(), Some(&live));
+    let newest = &read_claim_proofs(&cwd, "o/r", 42)[0].digest;
+    assert!(digests.borrow().last().unwrap().contains(newest));
+}
+
+/// `claim post` under the holder's name must not replace the holder's proof.
+#[test]
+fn a_post_under_the_name_of_another_worktrees_claim_is_refused() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (holder, other) = (temp.path().join("holder"), temp.path().join("other"));
+    for dir in [&holder, &other] {
+        std::fs::create_dir_all(dir).expect("dir");
+        git_must(dir, &["init", "-q", "-b", "main"]);
+    }
+    let now = Utc.with_ymd_and_hms(2026, 12, 28, 20, 0, 0).unwrap();
+    let until = now + chrono::Duration::hours(1);
+    let comments = std::cell::RefCell::new(Vec::<serde_json::Value>::new());
+    let read = |_: &str, _: &[String], _: Duration| {
+        Ok(comments
+            .borrow()
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n"))
+    };
+    let write = |_: &str, args: &[String]| {
+        let body = args[3].strip_prefix("body=").unwrap();
+        let id = comments.borrow().len() + 1;
+        comments.borrow_mut().push(json!({"id": id, "type": "User", "login": "tester",
+            "association": "OWNER", "at": format!("2026-12-28T19:0{id}:00Z"), "edited": false, "body": body}));
+        Ok(json!({"id": id, "body": body, "html_url": "https://example.test/c"}).to_string())
+    };
+    let io = FenceIo {
+        read: &read,
+        sleep: &|_| {},
+        elapsed: &|| Duration::ZERO,
+        now,
+    };
+    let post = |dir: &Path| post_proven_claim(dir, &io, &write, "o/r", 42, "lane-a", until);
+    post(&holder).expect("first claim");
+    let error = post(&other).expect_err("the name alone");
+    assert!(
+        error.message().contains("another worktree holds the claim"),
+        "{error:?}"
+    );
+    assert_eq!(comments.borrow().len(), 1);
+    post(&holder).expect("the holder renews");
 }
 
 fn git_out(dir: &Path, args: &[&str]) -> std::process::Output {
@@ -400,6 +693,7 @@ fn lane_env(owner: Option<&str>) -> FenceEnv {
         owner: owner.map(str::to_owned),
         enabled: false,
         records: Vec::new(),
+        proofs: Vec::new(),
     }
 }
 
