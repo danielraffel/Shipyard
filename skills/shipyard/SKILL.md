@@ -453,6 +453,14 @@ history (compare API), P is open in the same repository with its own head
 branch, and `queue-arm-guard` finds an APPROVE naming P's exact head; a carried
 approval does not count.
 
+When the change reached the default branch by a direct commit, comment
+`Content landed in commit <full 40-character sha>` on a line of its own, then
+`ghapp pr close N`. The guard allows it only while that commit is on the live
+base, is later than the commit the PR started from, and holds the PR's whole
+change: added lines as unbroken blocks, removed lines and deleted files gone. A
+PR that different newer text replaced does not pass. Rules:
+`docs/superseded-close.md`.
+
 An issue endpoint also aliases pull requests. A PATCH to
 `repos/<owner>/<repo>/issues/<number>` with `--input -` is therefore checked
 against the pull request endpoint first: plain issues are allowed, while a
