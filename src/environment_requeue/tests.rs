@@ -1048,6 +1048,69 @@ fn the_discipline_reads_real_infrastructure_lines_at_the_failure() {
     }
 }
 
+/// A checkout that hung for 5 minutes, and the upload that then found no report: the lines of a real
+/// merge-group job. The checkout decides, because the upload only repeats that something failed.
+#[test]
+fn an_upload_with_nothing_to_upload_does_not_hide_an_earlier_step_timeout() {
+    const HUNG: &str =
+        "##[error]The action 'Check out the exact source tree' has timed out after 5 minutes.";
+    const NO_FILE: &str = "##[error]No files were found with the provided path: /home/runner/work/_temp/report.json. No artifacts will be uploaded.";
+    let attempt = |first: &str, second: &str, on_head: &str| {
+        let log = format!(
+            "2026-12-29T05:15:48.1000000Z ##[group]Run actions/checkout@0123456\n\
+             2026-12-29T05:15:48.2000000Z ##[endgroup]\n\
+             2026-12-29T05:20:48.5308196Z {first}\n\
+             2026-12-29T05:20:48.5445716Z ##[group]Run actions/upload-artifact@0123456\n\
+             2026-12-29T05:20:48.5447335Z ##[endgroup]\n\
+             2026-12-29T05:20:48.6488567Z {second}\n"
+        );
+        let job = json!({
+            "id": 7, "status": "completed", "conclusion": "failure",
+            "created_at": "2026-12-29T05:15:00Z", "completed_at": "2026-12-29T05:20:51Z",
+            "runner_name": "a-runner",
+            "steps": [
+                {"name": "Check out", "conclusion": "failure", "started_at": "2026-12-29T05:15:48Z"},
+                {"name": "Test", "conclusion": "skipped", "started_at": "2026-12-29T05:20:48Z"},
+                {"name": "Retain evidence", "conclusion": "failure", "started_at": "2026-12-29T05:20:48Z"}
+            ]
+        });
+        let mut answers = interrupted_group("failure", &job, &log);
+        compare(&mut answers, Some("success"), Some(on_head));
+        assess_strict(&answers, 1)
+    };
+    let hung = attempt(HUNG, NO_FILE, "success");
+    assert!(hung.allowed, "{}", hung.reason);
+    assert!(
+        matches!(only_cause(&hung), FailureAttribution::Infra(detail)
+            if detail.contains("timed out after 5 minutes") && !detail.contains("No files"))
+    );
+    let failed = "##[error]Process completed with exit code 1.";
+    for (first, second, on_head, why) in [
+        (
+            HUNG,
+            NO_FILE,
+            "failure",
+            "the check did not pass on the head",
+        ),
+        (HUNG, failed, "success", "a later step failed by itself"),
+        (
+            failed,
+            NO_FILE,
+            "success",
+            "the earlier step has no outside cause",
+        ),
+        (
+            NO_FILE,
+            HUNG,
+            "success",
+            "the first failure is the missing file",
+        ),
+    ] {
+        let refused = attempt(first, second, on_head);
+        assert!(!refused.allowed, "{why}: {}", refused.reason);
+    }
+}
+
 #[test]
 fn generic_cmake_http_error_requires_a_transient_status() {
     let ambiguous = step_log(&[
