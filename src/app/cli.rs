@@ -4315,13 +4315,17 @@ pub(super) enum DetachedJobCommand {
     /// Start COMMAND detached; it outlives this shell. The command line is
     /// stored: never put a secret on it.
     Start(JobStart),
-    /// Block until a named job is over. Exit 0 success, 4 failed, 1 timeout.
+    /// Block until every named job succeeded (exit 0) or one failed (4); 1 is
+    /// a timeout.
     Wait {
         #[arg(required = true)]
         names: Vec<String>,
         /// Give up after this many seconds.
         #[arg(long, default_value_t = 1800)]
         timeout: u64,
+        /// Return at the first job that is over, with its result.
+        #[arg(long)]
+        any: bool,
     },
     /// Running, recently ended and vanished jobs.
     Status,

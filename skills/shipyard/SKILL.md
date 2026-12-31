@@ -50,8 +50,9 @@ destination when a crash cannot be attributed to a live session.
 
 Start every long script with it, not `nohup` or a bare background command:
 `job start NAME [--deadline SECS] [--tell host/surface] -- CMD`, then
-`job wait NAME... [--timeout SECS]` or `job status [--json]`. `wait` exits 0 on
-success, 4 on failure, deadline (rc 124) or a vanished supervisor, 1 on timeout.
+`job wait NAME... [--timeout SECS]` or `job status [--json]`. `start` exits 4 when the command could not be started.
+`wait` exits 0 when every named job succeeded (`--any`: the first one over), 4 on a failure,
+deadline (rc 124) or vanished supervisor, 1 on timeout.
 `--tell` messages a cmux surface at the end and starts nothing; it sends in
 shadow mode too, but not with `relay.enabled = false`, and another host needs a
 `[relay.hosts.<name>]` entry. A killed supervisor or restarted host sends nothing
