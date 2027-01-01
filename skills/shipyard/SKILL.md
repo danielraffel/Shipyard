@@ -352,6 +352,8 @@ The off switch is a host clamp, on the steward host: `shipyard autonomy off --re
 code-scanning alerts, broken or stale scan configurations, and OSV results for
 the pins in `tools/deps/manifest.json` (`docs/security-report.md`).
 
+- A saved result (`<state>/security/`, owner-readable only) holds the full
+  report. Nothing runs the gather that writes it yet.
 - The output is private. Never paste it into a public issue, PR, comment or
   commit message, and do not add a path that posts it to GitHub.
 - Exit 10 means something is open, 9 means it could not check everything, 0
