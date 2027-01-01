@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use super::clean;
 
@@ -44,6 +45,21 @@ pub struct ScanConfig {
     pub error: Option<String>,
     /// Its warning, when any.
     pub warning: Option<String>,
+    /// Hash of the configuration's values as GitHub sent them. The strings
+    /// above are cut and redacted for display, so they cannot tell two long
+    /// configurations apart. Not printed.
+    #[serde(skip)]
+    pub identity: String,
+}
+
+/// A fixed-length name for one configuration.
+fn identity(values: [&str; 4]) -> String {
+    let mut digest = Sha256::new();
+    for value in values {
+        digest.update(value.len().to_le_bytes());
+        digest.update(value);
+    }
+    hex::encode(digest.finalize())
 }
 
 /// Judge the analyses of one branch. Returns the configurations and the number
@@ -61,7 +77,7 @@ pub fn classify(
             .map(clean)
             .unwrap_or_default()
     };
-    let mut newest: BTreeMap<[String; 4], ScanConfig> = BTreeMap::new();
+    let mut newest: BTreeMap<[&str; 4], ScanConfig> = BTreeMap::new();
     let mut unreadable = 0;
     for record in records {
         let created = record
@@ -73,6 +89,13 @@ pub fn classify(
             unreadable += 1;
             continue;
         };
+        let raw = |key: &str| record.get(key).and_then(Value::as_str).unwrap_or_default();
+        let key = [
+            tool,
+            raw("analysis_key"),
+            raw("category"),
+            raw("environment"),
+        ];
         let scan = ScanConfig {
             tool: clean(tool),
             analysis_key: text(record, "analysis_key"),
@@ -83,13 +106,8 @@ pub fn classify(
             commit_sha: text(record, "commit_sha"),
             error: Some(text(record, "error")).filter(|value| !value.is_empty()),
             warning: Some(text(record, "warning")).filter(|value| !value.is_empty()),
+            identity: identity(key),
         };
-        let key = [
-            scan.tool.clone(),
-            scan.analysis_key.clone(),
-            scan.category.clone(),
-            scan.environment.clone(),
-        ];
         match newest.get(&key) {
             Some(kept) if kept.last_result_at >= scan.last_result_at => {}
             _ => {
