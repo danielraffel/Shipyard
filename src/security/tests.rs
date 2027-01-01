@@ -799,3 +799,40 @@ fn the_page_prints_each_dependabot_alert_with_its_fix_or_none() {
         assert!(page.contains(row), "{row:?} missing from {page}");
     }
 }
+
+#[test]
+fn lookups_stop_after_three_failures_in_a_row() {
+    let rows: Vec<Value> = (0..6)
+        .map(|n| {
+            row(
+                &format!("lib{n}"),
+                "https://github.com/other/c",
+                &json!({"kind": "git-commit", "ref": COMMIT}),
+            )
+        })
+        .collect();
+    let down = FakeOsv::new(|_| Err("timed out".to_owned()));
+    let report = report(read(&manifest(&json!(rows)), &down));
+    assert_eq!(down.asked.borrow().len(), 3);
+    let pins = report.repos[0]
+        .known_vulnerabilities
+        .items
+        .as_ref()
+        .expect("read");
+    assert!(pins.iter().all(|pin| pin.status == PinStatus::LookupFailed));
+    let last = pins[5].note.as_deref().expect("note");
+    assert!(last.contains("not asked"), "{last}");
+
+    // An answer starts the count again.
+    let calls = std::cell::Cell::new(0);
+    let flaky = FakeOsv::new(|_| {
+        calls.set(calls.get() + 1);
+        if calls.get() % 3 == 0 {
+            Ok(json!({}))
+        } else {
+            Err("timed out".to_owned())
+        }
+    });
+    read(&manifest(&json!(rows)), &flaky);
+    assert_eq!(flaky.asked.borrow().len(), 6);
+}
