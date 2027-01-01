@@ -647,3 +647,13 @@ fn the_json_names_what_is_and_is_not_covered() {
     );
     assert_eq!(json["not_covered"], json!([]));
 }
+
+#[test]
+fn remote_text_loses_every_directional_mark() {
+    let marks = [
+        '\u{061c}', '\u{200e}', '\u{200f}', '\u{202a}', '\u{202e}', '\u{2066}', '\u{2069}',
+    ];
+    for mark in marks {
+        assert_eq!(super::clean(&format!("a{mark}b")), "a b", "{mark:?}");
+    }
+}

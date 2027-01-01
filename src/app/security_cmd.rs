@@ -146,6 +146,16 @@ mod tests {
     }
 
     #[test]
+    fn a_page_limit_of_zero_is_refused() {
+        for flag in ["--max-alert-pages", "--max-analysis-pages"] {
+            let parse =
+                |value| crate::app::cli::Cli::try_parse_from(["shipyard", "security", flag, value]);
+            assert!(parse("0").is_err(), "{flag}");
+            assert!(parse("1").is_ok(), "{flag}");
+        }
+    }
+
+    #[test]
     fn the_history_window_must_exceed_the_stale_age() {
         let mut args = args(&[], false);
         assert!(check_window(&args).is_ok());
