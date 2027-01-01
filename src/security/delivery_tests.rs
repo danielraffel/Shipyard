@@ -559,6 +559,7 @@ fn a_preview_names_the_lead_or_why_nothing_goes() {
         let route = Route {
             relay: config,
             owner,
+            remind: Duration::zero(),
         };
         let text = preview(dir.path(), &route, &report(1), start()).expect("preview");
         text.lines().next().expect("line").to_owned()
@@ -583,4 +584,21 @@ fn a_preview_names_the_lead_or_why_nothing_goes() {
             format!("Example/Widget: would not send: {reason}")
         );
     }
+}
+
+#[test]
+fn a_preview_shows_a_reminder_that_is_due() {
+    let host = told();
+    let config = sending();
+    let route = Route {
+        relay: &config,
+        owner: true,
+        remind: Duration::days(7),
+    };
+    let later = host.now + Duration::days(7);
+    let text = preview(host.dir.path(), &route, &report(2), later).expect("preview");
+    assert!(
+        text.contains("reminder, still open: Dependabot 2."),
+        "{text}"
+    );
 }

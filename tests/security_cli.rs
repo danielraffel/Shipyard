@@ -68,40 +68,43 @@ printf 'HTTP/2.0 404 Not Found\r\n\r\n{"message":"Not Found"}'
 exit 1
 "#;
 
+/// Run `--deliver --dry-run` against [`FAKE_GH`] and expect success.
 #[cfg(unix)]
-#[test]
-fn a_dry_run_previews_the_configured_repositories_and_writes_nothing() {
+fn dry_run(root: &Path, config: &str) -> String {
     use std::os::unix::fs::PermissionsExt;
 
-    let root = tempfile::tempdir().expect("dir");
-    let bin = root.path().join("bin");
+    let bin = root.join("bin");
     std::fs::create_dir_all(&bin).expect("dir");
     std::fs::write(bin.join("gh"), FAKE_GH).expect("write");
     std::fs::set_permissions(bin.join("gh"), std::fs::Permissions::from_mode(0o755)).expect("mode");
-    std::fs::create_dir_all(root.path().join("global")).expect("dir");
-    std::fs::write(
-        root.path().join("global/config.toml"),
-        "[security.delivery]\nrepos = [\"o/r\"]\n",
-    )
-    .expect("write");
+    std::fs::create_dir_all(root.join("global")).expect("dir");
+    std::fs::write(root.join("global/config.toml"), config).expect("write");
     let output = Command::new(env!("CARGO_BIN_EXE_shipyard"))
         .arg("--global-dir")
-        .arg(root.path().join("global"))
+        .arg(root.join("global"))
         .arg("--state-dir")
-        .arg(root.path().join("state"))
+        .arg(root.join("state"))
         .args(["security", "--deliver", "--dry-run"])
         .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
-        .env("HOME", root.path())
+        .env("HOME", root)
         .env("SHIPYARD_GITHUB_READS", "gh")
-        .current_dir(root.path())
+        .current_dir(root)
         .output()
         .expect("run");
-    let text = String::from_utf8_lossy(&output.stdout);
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
     let errors = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(0), "{text}{errors}");
+    text
+}
+
+#[cfg(unix)]
+#[test]
+fn a_dry_run_previews_the_configured_repositories_and_writes_nothing() {
+    let root = tempfile::tempdir().expect("dir");
+    let text = dry_run(root.path(), "[security.delivery]\nrepos = [\"o/r\"]\n");
     assert!(
         text.starts_with("o/r: would not send: this host is not [merge_queue] mutation_machine\n"),
-        "{text}{errors}"
+        "{text}"
     );
     assert!(
         text.contains("new open findings: Dependabot 1, code scanning 1"),
@@ -112,4 +115,42 @@ fn a_dry_run_previews_the_configured_repositories_and_writes_nothing() {
         "{text}"
     );
     assert!(!root.path().join("state/security").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_dry_run_shows_a_reminder_that_is_due_unless_reminders_are_off() {
+    let root = tempfile::tempdir().expect("dir");
+    let saved = root.path().join("state/security");
+    std::fs::create_dir_all(&saved).expect("dir");
+    // Told long ago of everything the fake still reports.
+    let told = serde_json::json!({
+        "schema": "shipyard-security-saved/v1",
+        "repo": "o/r",
+        "cycle": 0,
+        "attempts": 1,
+        "last_attempt_at": "2020-01-01T00:00:00Z",
+        "observation": null,
+        "report": null,
+        "delivery": {
+            "delivered": [
+                {"kind": "dependabot", "number": 7},
+                {"kind": "code", "number": 3},
+            ],
+            "announced": {"scans": "not_set_up"},
+            "not_read": {},
+            "last_send_at": null,
+            "last_taken_at": "2020-01-01T00:00:00Z",
+            "last_error": null,
+        },
+    });
+    std::fs::write(saved.join("o__r.json"), told.to_string()).expect("write");
+    let repos = "[security.delivery]\nrepos = [\"o/r\"]\n";
+    let text = dry_run(root.path(), repos);
+    assert!(
+        text.contains("reminder, still open: Dependabot 1, code scanning 1."),
+        "{text}"
+    );
+    let text = dry_run(root.path(), &format!("{repos}remind_days = 0\n"));
+    assert!(text.starts_with("o/r: nothing to send\n"), "{text}");
 }
