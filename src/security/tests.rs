@@ -274,6 +274,9 @@ fn a_failed_later_page_keeps_what_was_read_as_partial() {
     let source = &report.repos[0].dependabot;
     assert_eq!(source.state, SourceState::Partial);
     assert_eq!(source.items.as_ref().map(Vec::len), Some(1));
+    // The open finding wins the exit code, and the report is still not whole.
+    assert_eq!(report.exit_code(), EXIT_SECURITY_OPEN);
+    assert!(!report.complete);
 }
 
 #[test]
@@ -682,4 +685,32 @@ fn legs_that_differ_past_the_display_limit_stay_apart() {
     assert_ne!(configs[0].identity, configs[1].identity);
     let printed = serde_json::to_value(&configs).expect("json");
     assert!(printed[0].get("identity").is_none(), "{printed}");
+}
+
+#[test]
+fn the_page_prints_each_dependabot_alert_with_its_fix_or_none() {
+    let alert = |number: u64, package: &str, fix: Value| {
+        json!({
+            "number": number,
+            "dependency": {"package": {"name": package}, "manifest_path": "web/package.json"},
+            "security_advisory": {"severity": "high"},
+            "security_vulnerability": {"first_patched_version": fix},
+            "html_url": format!("https://example.invalid/{number}"),
+        })
+    };
+    let github = quiet().ok(
+        DEPENDABOT,
+        &json!([
+            alert(4, "leftpad", json!({"identifier": "2.0.0"})),
+            alert(5, "rightpad", Value::Null),
+        ]),
+    );
+    let page = human(&report(read(&github, &silent_osv())));
+    for row in [
+        "    2 open\n",
+        "    #4 high leftpad (web/package.json); fixed in 2.0.0\n      https://example.invalid/4\n",
+        "    #5 high rightpad (web/package.json); fixed in no release\n      https://example.invalid/5\n",
+    ] {
+        assert!(page.contains(row), "{row:?} missing from {page}");
+    }
 }
