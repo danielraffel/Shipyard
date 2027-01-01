@@ -6,6 +6,8 @@ pages.
 **The output is private.** It lists unfixed problems and some repositories are
 public. Do not paste it into a public issue, pull request, comment or commit
 message. The command prints to standard output and writes nothing to GitHub.
+The only file it ever keeps is the [scheduled gather](#scheduled-gather)'s, on
+a host that opts in.
 
 ```bash
 shipyard security                                  # the origin repository
@@ -75,7 +77,8 @@ which is empty.
 Each source of each repository is `ok`, `partial` or `unavailable`, with the
 reason. An unavailable source has `items: null`, never an empty list.
 Dependabot or code scanning being disabled, a missing App permission and "no
-analysis found" are all `unavailable`. A missing manifest is `ok` with a note.
+analysis found" are all `unavailable` here (the saved result tells the disabled
+cases apart). A missing manifest is `ok` with a note.
 
 | Exit | Meaning |
 |---|---|
@@ -83,3 +86,29 @@ analysis found" are all `unavailable`. A missing manifest is `ok` with a note.
 | 10 | something is open (`complete` says whether everything was read) |
 | 9 | nothing open was found, but a source was unavailable or partial |
 | 1 | the command could not run (no repository, bad slug, no fleet list, window not longer than the stale age) |
+
+## Scheduled gather
+
+A host can keep its own recent result, so it can be read without waiting and
+without the network. Machine-global config, off by default:
+
+```toml
+[security.delivery]
+enabled = true
+repos = ["OWNER/REPO"]     # default: the repositories the daemon serves
+interval_hours = 24        # 1 to 168
+```
+
+The running daemon asks every five minutes whether a repository is due. Each
+host gathers for itself. Intervals begin at an offset taken from the host name,
+so hosts do not all read at once. When a source was partial or unavailable the
+repository is read again after an hour, at most three times in one interval.
+
+Results are kept in `<state>/security/<owner>__<repo>.json`, readable by the
+owner only. They hold the full report, so treat them as private. Nothing is
+sent anywhere.
+
+A feature that GitHub says is off (Dependabot alerts disabled, code scanning
+not enabled, no analysis found) is saved as **not set up**, which is not an
+outage and is not retried. A plain "Not Found" or a refused permission is
+`unavailable`.
