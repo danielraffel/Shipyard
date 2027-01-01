@@ -53,7 +53,8 @@ the window is covered, the source is `partial` and says how far back it read.
 A commit pin is looked up by commit; a `git-tag` or `github_release` pin by tag
 and repository (and by commit too when the row has one). A `git-branch` row is
 looked up when its `version` is a full commit. Other floating refs, URL
-snapshots and `kind: none` rows are **not checked**. Repositories owned by
+snapshots and `kind: none` rows are **not checked**. A lookup requires a
+recognized HTTPS repository URL. Repositories owned by
 `Generous-Corp` or `danielraffel` are skipped and never sent to OSV.
 
 OSV coverage is incomplete, including for some versions known to lack security

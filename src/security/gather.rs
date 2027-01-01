@@ -264,8 +264,31 @@ fn full_commit(value: Option<&str>) -> Option<&str> {
     value.filter(|sha| sha.len() == 40 && sha.bytes().all(|byte| byte.is_ascii_hexdigit()))
 }
 
+fn safe_url_part(part: &str) -> bool {
+    !matches!(part, "" | "." | "..")
+        && part
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+}
+
 /// The OSV queries that cover one manifest row, or why there are none.
 fn queries(row: &Value) -> Result<Vec<Value>, String> {
+    let repository = row
+        .get("repository")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let valid = repository
+        .strip_prefix("https://")
+        .and_then(|url| url.split_once('/'));
+    if !valid.is_some_and(|(host, path)| {
+        host.contains('.')
+            && !host.ends_with('.')
+            && safe_url_part(host)
+            && path.trim_end_matches('/').contains('/')
+            && path.trim_end_matches('/').split('/').all(safe_url_part)
+    }) {
+        return Err("repository is missing or is not a supported HTTPS repository URL".to_owned());
+    }
     let upstream = |key: &str| {
         row.get("upstream")
             .and_then(|upstream| upstream.get(key))
@@ -294,10 +317,7 @@ fn queries(row: &Value) -> Result<Vec<Value>, String> {
     if let Some(commit) = commit {
         queries.push(json!({"commit": commit}));
     }
-    let repository = row.get("repository").and_then(Value::as_str);
-    if let (Some(tag), Some(repository)) = (tag, repository)
-        && repository.starts_with("https://")
-    {
+    if let Some(tag) = tag {
         let name = repository.trim_end_matches('/').trim_end_matches(".git");
         queries.push(json!({
             "version": tag,
@@ -321,7 +341,8 @@ fn osv_all(osv: &dyn OsvQuery, query: &Value, found: &mut Vec<Value>) -> Result<
         if !answer.is_object() {
             return Err("OSV answer is not an object".to_owned());
         }
-        if let Some(vulns) = answer.get("vulns").and_then(Value::as_array) {
+        if let Some(vulns) = answer.get("vulns") {
+            let vulns = vulns.as_array().ok_or("OSV vulns is not an array")?;
             found.extend(vulns.iter().cloned());
         }
         match answer.get("next_page_token").and_then(Value::as_str) {
