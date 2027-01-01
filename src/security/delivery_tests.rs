@@ -10,7 +10,7 @@ use super::saved;
 use super::saved_tests::{config, report, start};
 use super::scans::{ScanConfig, ScanStatus};
 use super::schedule::gather_due;
-use super::{RepoReport, Source};
+use super::{Advisory, CodeAlert, PinResult, PinStatus, RepoReport, RuleGroup, Source};
 use crate::relay::config::RelayConfig;
 
 const REPO: &str = "Example/Widget";
@@ -487,4 +487,100 @@ fn a_healthy_leg_does_not_clear_a_broken_one_it_looks_like() {
     let path = saved::path(host.dir.path(), REPO).expect("path");
     let kept = std::fs::read_to_string(path).expect("saved");
     assert!(!kept.contains("macos"), "a raw value was saved");
+}
+
+#[test]
+fn code_alerts_and_advisories_are_counted_and_told_once() {
+    let alert = |number| CodeAlert {
+        number,
+        path: "a.rs:1".to_owned(),
+        age_days: None,
+        url: String::new(),
+    };
+    let advisory = |id: &str| Advisory {
+        id: id.to_owned(),
+        aliases: Vec::new(),
+        summary: String::new(),
+        reviewed_reason: None,
+    };
+    let answer = |numbers: &[u64], ids: &[&str]| RepoReport {
+        code_scanning: Source::read(
+            vec![RuleGroup {
+                tool: "CodeQL".to_owned(),
+                rule: "r".to_owned(),
+                severity: "high".to_owned(),
+                alerts: numbers.iter().copied().map(alert).collect(),
+            }],
+            None,
+        ),
+        known_vulnerabilities: Source::read(
+            vec![PinResult {
+                name: "zed".to_owned(),
+                version: "1".to_owned(),
+                repository: String::new(),
+                status: PinStatus::AdvisoryFound,
+                note: None,
+                open: ids.iter().map(|id| advisory(id)).collect(),
+                reviewed: Vec::new(),
+            }],
+            None,
+        ),
+        ..report(0)
+    };
+    let mut host = Host::new();
+    let message = host.day(&answer(&[1, 2], &["X-1"])).expect("message");
+    assert!(
+        message.contains("new open findings: code scanning 2, pinned sources 1."),
+        "{message}"
+    );
+    assert_eq!(host.day(&answer(&[1, 2], &["X-1"])), None);
+    let message = host.day(&answer(&[1, 3], &["X-1"])).expect("message");
+    assert!(message.contains("code scanning 1."), "{message}");
+    let message = host
+        .day(&answer(&[1, 3], &["X-1", "X-2"]))
+        .expect("message");
+    assert!(message.contains("pinned sources 1."), "{message}");
+}
+
+#[test]
+fn an_old_send_error_is_dropped_when_nothing_is_waiting() {
+    let mut host = Host::new();
+    host.refuse = true;
+    assert_eq!(host.day(&report(1)), None);
+    assert_eq!(host.state().last_error.as_deref(), Some("no route"));
+    assert_eq!(host.day(&report(0)), None);
+    assert_eq!(host.state().last_error, None);
+}
+
+#[test]
+fn a_preview_names_the_lead_or_why_nothing_goes() {
+    let dir = tempfile::tempdir().expect("dir");
+    let say = |config: &RelayConfig, owner| {
+        let route = Route {
+            relay: config,
+            owner,
+        };
+        let text = preview(dir.path(), &route, &report(1), start()).expect("preview");
+        text.lines().next().expect("line").to_owned()
+    };
+    let no_lead = crate::relay::config::parse(&"[relay]\nmode = \"send\"".parse().expect("toml"))
+        .expect("relay");
+    assert_eq!(
+        say(&sending(), true),
+        "Example/Widget: would send to host-b/surface:1"
+    );
+    for (config, owner, reason) in [
+        (
+            sending(),
+            false,
+            "this host is not [merge_queue] mutation_machine",
+        ),
+        (relay("enabled = false"), true, "the relay is disabled"),
+        (no_lead, true, "no [relay.repo] lead is configured"),
+    ] {
+        assert_eq!(
+            say(&config, owner),
+            format!("Example/Widget: would not send: {reason}")
+        );
+    }
 }

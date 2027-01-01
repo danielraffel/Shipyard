@@ -593,3 +593,29 @@ fn the_daemon_pass_sends_only_from_the_owner_and_to_daemon_repositories() {
     assert_eq!(run(start() + Duration::minutes(5), &mut said).sent, 1);
     assert_eq!(said, ["host-a host-b/surface:1"]);
 }
+
+#[test]
+fn the_daemon_pass_gathers_but_sends_nothing_without_a_usable_relay() {
+    for relay in ["mode = \"bogus\"", "enabled = false\nmode = \"send\""] {
+        let global = tempfile::tempdir().expect("dir");
+        let state = tempfile::tempdir().expect("dir");
+        std::fs::write(
+            global.path().join("config.toml"),
+            format!(
+                "[security.delivery]\nenabled = true\n[merge_queue]\nmutation_machine = \"owner\"\n\
+                 [relay]\n{relay}\n[relay.repo.\"Example/Widget\"]\nlead = \"host-b/surface:1\"\n"
+            ),
+        )
+        .expect("write");
+        std::fs::write(state.path().join("machine-tag"), "owner\n").expect("tag");
+        let pass = pass_with(
+            global.path(),
+            state.path(),
+            &[REPO.to_owned()],
+            start(),
+            &mut |_, _| report(1),
+            &mut |_, _, _, _| panic!("sent"),
+        );
+        assert_eq!((pass.gathered, pass.sent), (1, 0), "{relay}");
+    }
+}
