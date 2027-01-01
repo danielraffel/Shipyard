@@ -267,10 +267,7 @@ fn a_leg_that_failed_minutes_before_its_sibling_is_broken_not_retired() {
 fn no_analysis_is_unavailable() {
     let empty = read(&quiet().ok(ANALYSES, &json!([])));
     assert_eq!(empty.scans.state, SourceState::Unavailable);
-    let missing = read(
-        &quiet().fail(ANALYSES, 404, "no analysis found"),
-        &silent_osv(),
-    );
+    let missing = read(&quiet().fail(ANALYSES, 404, "no analysis found"));
     assert_eq!(missing.scans.state, SourceState::Unavailable);
 }
 
@@ -386,4 +383,14 @@ fn sources_not_covered_are_said() {
         "{page}"
     );
     assert!(page.contains("every covered source was read"), "{page}");
+}
+
+#[test]
+fn remote_text_loses_every_directional_mark() {
+    let marks = [
+        '\u{061c}', '\u{200e}', '\u{200f}', '\u{202a}', '\u{202e}', '\u{2066}', '\u{2069}',
+    ];
+    for mark in marks {
+        assert_eq!(super::clean(&format!("a{mark}b")), "a b", "{mark:?}");
+    }
 }

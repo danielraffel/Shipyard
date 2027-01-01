@@ -213,7 +213,7 @@ fn scan_history(
 /// Read every source of `repo`.
 pub fn repository(github: &dyn GitHubRead, repo: &str, options: &Options) -> RepoReport {
     let branch = github
-        .get(&format!("repos/{repo}"), false)
+        .get(&format!("repos/{repo}"))
         .map_err(|error| error.to_string())
         .and_then(|page| {
             serde_json::from_str::<Value>(&page.body)

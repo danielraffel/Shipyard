@@ -223,7 +223,11 @@ pub(crate) fn clean(text: &str) -> String {
     crate::gh::redact_token_like_text(text)
         .chars()
         .map(|c| {
-            if c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') {
+            let bidi = matches!(
+                c,
+                '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+            );
+            if c.is_control() || bidi {
                 ' '
             } else {
                 c

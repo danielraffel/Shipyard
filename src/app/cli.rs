@@ -686,8 +686,9 @@ pub(super) enum Command {
               value_parser = clap::value_parser!(u32).range(1..=3650))]
         stale_days: u32,
         /// Pages of 100 read per alert list before reporting it partial.
-        #[arg(long = "max-alert-pages", value_name = "COUNT", default_value_t = 20)]
-        max_alert_pages: usize,
+        #[arg(long = "max-alert-pages", value_name = "COUNT", default_value_t = 20,
+              value_parser = clap::value_parser!(u32).range(1..=10_000))]
+        max_alert_pages: u32,
         /// Days of scan history to read; must exceed --stale-days. A
         /// configuration silent for longer than this is not listed.
         #[arg(long = "history-days", value_name = "DAYS", default_value_t = 14,
@@ -695,12 +696,9 @@ pub(super) enum Command {
         history_days: u32,
         /// Pages of 100 of scan history at most; scan health is partial when
         /// they run out before --history-days is covered.
-        #[arg(
-            long = "max-analysis-pages",
-            value_name = "COUNT",
-            default_value_t = 30
-        )]
-        max_analysis_pages: usize,
+        #[arg(long = "max-analysis-pages", value_name = "COUNT", default_value_t = 30,
+              value_parser = clap::value_parser!(u32).range(1..=10_000))]
+        max_analysis_pages: u32,
     },
     /// Pull requests that have sat in one blocked state past its dwell
     /// limit, with the next action, owner and any act taken. Read-only.
