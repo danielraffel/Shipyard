@@ -164,13 +164,13 @@ pub fn gather_due(
     pass
 }
 
-/// The daemon's pass: live config, live reads.
-#[must_use]
-pub fn daemon_pass(
+/// The daemon's pass with its reads supplied: live config and host state.
+pub(crate) fn pass_with(
     global_dir: &Path,
     state_dir: &Path,
     daemon_repos: &[String],
     now: DateTime<Utc>,
+    gather: &mut dyn FnMut(&LoadedConfig, &str) -> RepoReport,
 ) -> GatherPass {
     let config = match LoadedConfig::load_machine_global_from_dir(global_dir.to_path_buf()) {
         Ok(config) => config,
@@ -183,26 +183,43 @@ pub fn daemon_pass(
         }
     };
     let delivery = DeliveryConfig::from_config(&config);
-    if !delivery.enabled {
-        return GatherPass::default();
-    }
     let relay_host = crate::relay::config::parse(&config.data)
         .ok()
         .and_then(|relay| relay.host_name);
     let host = crate::owner_registry::resolve_host_name(relay_host.as_deref(), &|name| {
         std::env::var(name).ok()
     });
-    let actions = crate::cloud::GitHubActions::from_loaded_config(std::env::temp_dir(), &config);
-    let options = super::gather::Options::standard(now);
     gather_due(
         state_dir,
         &delivery,
         daemon_repos,
         &host,
         now,
-        &mut |repo| {
+        &mut |repo| gather(&config, repo),
+    )
+}
+
+/// The daemon's pass: [`pass_with`] reading GitHub and OSV.
+#[must_use]
+pub fn daemon_pass(
+    global_dir: &Path,
+    state_dir: &Path,
+    daemon_repos: &[String],
+    now: DateTime<Utc>,
+) -> GatherPass {
+    let options = super::gather::Options::standard(now);
+    pass_with(
+        global_dir,
+        state_dir,
+        daemon_repos,
+        now,
+        &mut |config, repo| {
             let reader = super::transport::GhReader {
-                actions: actions.clone().with_repo_override(repo),
+                actions: crate::cloud::GitHubActions::from_loaded_config(
+                    std::env::temp_dir(),
+                    config,
+                )
+                .with_repo_override(repo),
             };
             super::gather::repository(&reader, &super::transport::OsvHttp, repo, &options)
         },
