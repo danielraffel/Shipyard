@@ -179,7 +179,7 @@ pub(crate) fn pass_with(
     daemon_repos: &[String],
     now: DateTime<Utc>,
     gather: &mut dyn FnMut(&LoadedConfig, &str) -> RepoReport,
-    send: &mut Send<'_>,
+    send: &mut Deliver<'_>,
 ) -> GatherPass {
     let config = match LoadedConfig::load_machine_global_from_dir(global_dir.to_path_buf()) {
         Ok(config) => config,
@@ -230,7 +230,8 @@ pub(crate) fn pass_with(
 }
 
 /// Hand one message to the relay.
-pub(crate) type Send<'a> = dyn FnMut(&RelayConfig, &str, &Address, &str) -> Result<(), String> + 'a;
+pub(crate) type Deliver<'a> =
+    dyn FnMut(&RelayConfig, &str, &Address, &str) -> Result<(), String> + 'a;
 
 /// The daemon's pass: [`pass_with`] reading GitHub and OSV and sending over
 /// the relay.
