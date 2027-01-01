@@ -65,12 +65,7 @@ pub struct GhReader {
 
 impl GitHubRead for GhReader {
     fn get(&self, path: &str, raw: bool) -> Result<Page, ReadError> {
-        let mut args = vec!["api".to_owned(), "-i".to_owned()];
-        if raw {
-            args.push("-H".to_owned());
-            args.push("Accept: application/vnd.github.raw+json".to_owned());
-        }
-        args.push(path.to_owned());
+        let args = github_read_args(path, raw);
         let transport = |message: String| ReadError {
             status: None,
             message,
@@ -82,6 +77,16 @@ impl GitHubRead for GhReader {
         let failure = (!output.success()).then(|| output.command_error(&args).to_string());
         parse_response(&String::from_utf8_lossy(output.stdout()), failure)
     }
+}
+
+pub(super) fn github_read_args(path: &str, raw: bool) -> Vec<String> {
+    let mut args = vec!["api".to_owned(), "-i".to_owned()];
+    if raw {
+        args.push("-H".to_owned());
+        args.push("Accept: application/vnd.github.raw+json".to_owned());
+    }
+    args.push(path.to_owned());
+    args
 }
 
 /// Split `gh api -i` output into status, `Link` and body. `failure` is the
