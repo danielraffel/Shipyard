@@ -106,6 +106,7 @@ mod runner_cmd;
 mod runner_kill_cmd;
 mod runner_provision_cmd;
 mod sandbox_audit_cmd;
+mod security_cmd;
 mod session_cmd;
 mod ship_cmd;
 mod ship_state_cmd;
@@ -825,6 +826,21 @@ where
                 stdout,
             );
         }
+        Command::Security {
+            repos,
+            max_alert_pages,
+        } => {
+            return security_cmd::security_command(
+                cli.mode.into(),
+                &cwd,
+                &security_cmd::SecurityArgs {
+                    repos,
+                    max_alert_pages,
+                    json: cli.json,
+                },
+                stdout,
+            );
+        }
         Command::Overdue { repo } => {
             return dwell_cmd::dwell_view_command(
                 dwell_cmd::View::Overdue,
@@ -1403,6 +1419,7 @@ fn handle_operational_variant<W: Write>(
         | Command::ReviewerDispatch { .. }
         | Command::ReviewerClaim { .. }
         | Command::Who { .. }
+        | Command::Security { .. }
         | Command::Overdue { .. }
         | Command::Next { .. }
         | Command::FleetReport { .. }

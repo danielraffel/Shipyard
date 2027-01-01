@@ -659,6 +659,26 @@ pub(super) enum Command {
         #[command(subcommand)]
         command: ReviewerClaimCommand,
     },
+    /// Open security findings, printed locally. Read-only.
+    ///
+    /// For each repository: open code-scanning alerts. Scan health, Dependabot
+    /// alerts and pinned sources are NOT checked.
+    ///
+    /// The results are unfixed problems. Do not paste them into a public
+    /// issue, pull request, comment or commit message. Nothing is posted to
+    /// GitHub.
+    ///
+    /// Exit 0 nothing open and every covered source read, 10 something open,
+    /// 9 nothing open was found but a covered source was unavailable or only
+    /// partly read.
+    Security {
+        /// OWNER/REPO; repeat for several. Defaults to the `origin` remote.
+        #[arg(long = "repo", value_name = "OWNER/REPO")]
+        repos: Vec<String>,
+        /// Pages of 100 read per alert list before reporting it partial.
+        #[arg(long = "max-alert-pages", value_name = "COUNT", default_value_t = 20)]
+        max_alert_pages: usize,
+    },
     /// Pull requests that have sat in one blocked state past its dwell
     /// limit, with the next action, owner and any act taken. Read-only.
     ///

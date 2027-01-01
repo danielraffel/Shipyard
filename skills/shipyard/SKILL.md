@@ -346,6 +346,17 @@ The overdue feed (`dwell/overdue.jsonl`) is append-only, so a crash between the 
 
 The off switch is a host clamp, on the steward host: `shipyard autonomy off --repo OWNER/REPO --reason "..."` (or `--all`, which also writes the fleet clamp `_all` so repositories added later start clamped) writes `<state>/autonomy/<owner>__<repo>.clamp.json` and a row in `switch.jsonl`, with no GitHub read. From each repository's next steward pass, every group C act is forced to shadow, report, dry-run or off, explicit base keys included (`flake_requeue = "apply"` reads as shadow, `environment_requeue` as off, `--infra-rerun` as shadow); groups A, B and D are untouched, so the sweep, the disarm, holds, landing and signals keep running. The steward re-reads the clamp before each dwell act and each removal, cancel and re-enqueue write (including the `--arm-unqueued` re-arm of an ejected head); infra and transient re-runs keep the pass-start read, and reads that settle an unknown outcome always run. `off` and `resume` run only on the host `[merge_queue] mutation_machine` names and exit 1 elsewhere. Deleting the file does not lift it (the steward binds it at the highest base epoch it has read, never on a pass that read no epoch, and reports `autonomy_clamp_missing`); `shipyard autonomy resume --repo OWNER/REPO --reason "..."` (`--all --yes`; alias `clear`) lifts every manual clamp in that scope, and a higher base `[autonomy] epoch` lifts any. `off` and `resume` hold an exclusive `switch.lock` in that directory, so they never interleave: an `off` sent during a `resume` waits for it and stays in force. A malformed clamp means off. For a repository whose base mode is not off, an open issue labelled `autonomy:off` clamps the pass too. Never use `fleet-repos.txt`, `merge-queue hold` or booting out the tick as an off switch: they stop the sweep and the reviewer. Release workflows and tartci host agents are outside the clamp.
 
+## Open security findings: `shipyard security`
+
+`shipyard security [--repo O/R]... [--json]` reads code-scanning alerts
+(`docs/security-report.md`). It does NOT check scan health, Dependabot alerts and pinned sources.
+
+- The output is private. Never paste it into a public issue, PR, comment or
+  commit message, and do not add a path that posts it to GitHub.
+- Exit 10 means something is open, 9 means it could not check everything it
+  covers, 0 means every covered source was read and nothing is open.
+- `unavailable` is not zero.
+
 ## Overdue pull requests and what lands next: `shipyard overdue`, `shipyard next`
 
 On a base without a required `review-verdict` check, a green head can still
