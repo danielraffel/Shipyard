@@ -6,10 +6,13 @@ use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 
 use super::gather::{Options, repository};
+use super::scans::{ScanStatus, classify};
 use super::transport::{GitHubRead, Page, ReadError, parse_response};
 use super::{EXIT_SECURITY_OPEN, EXIT_SECURITY_UNKNOWN, RepoReport, Report, SourceState, render};
 
 const REPO: &str = "example/widget";
+const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+
 fn now() -> DateTime<Utc> {
     "2030-06-30T12:00:00Z".parse().expect("timestamp")
 }
@@ -17,7 +20,10 @@ fn now() -> DateTime<Utc> {
 fn options() -> Options {
     Options {
         now: now(),
+        stale_days: 7,
+        history_days: 14,
         max_alert_pages: 3,
+        max_analysis_pages: 2,
     }
 }
 
@@ -71,10 +77,31 @@ impl GitHubRead for FakeGitHub {
     }
 }
 
+const META: &str = "repos/example/widget";
 const ALERTS: &str = "repos/example/widget/code-scanning/alerts?state=open&per_page=100";
+const ANALYSES: &str = "repos/example/widget/code-scanning/analyses?ref=refs%2Fheads%2Fmain&sort=created&direction=desc&per_page=100";
+fn analysis(category: &str, created_at: &str, error: &str) -> Value {
+    json!({
+        "tool": {"name": "Scanner"},
+        "analysis_key": "scan.yml:analyze",
+        "category": category,
+        "environment": "{}",
+        "created_at": created_at,
+        "commit_sha": COMMIT,
+        "error": error,
+        "warning": "",
+    })
+}
+
 /// A repository with every covered source readable and nothing open.
 fn quiet() -> FakeGitHub {
-    FakeGitHub::default().ok(ALERTS, &json!([]))
+    FakeGitHub::default()
+        .ok(META, &json!({"default_branch": "main"}))
+        .ok(ALERTS, &json!([]))
+        .ok(
+            ANALYSES,
+            &json!([analysis("/language:a", "2030-06-30T00:00:00Z", "")]),
+        )
 }
 
 fn read(github: &FakeGitHub) -> RepoReport {
@@ -82,7 +109,7 @@ fn read(github: &FakeGitHub) -> RepoReport {
 }
 
 fn report(repo: RepoReport) -> Report {
-    Report::new(now(), vec![repo])
+    Report::new(now(), 7, vec![repo])
 }
 
 fn human(report: &Report) -> String {
@@ -126,10 +153,7 @@ fn an_unreadable_source_is_not_reported_as_zero() {
 fn an_unreadable_repository_checks_nothing() {
     let report = report(read(&FakeGitHub::default()));
     assert_eq!(report.exit_code(), EXIT_SECURITY_UNKNOWN);
-    assert_eq!(
-        report.repos[0].code_scanning.state,
-        SourceState::Unavailable
-    );
+    assert_eq!(report.repos[0].scans.state, SourceState::Unavailable);
 }
 
 #[test]
@@ -157,6 +181,94 @@ fn code_alerts_are_grouped_by_rule_across_pages() {
     assert_eq!(groups[0].alerts[0].path, "src/a.c:3");
     assert_eq!(groups[0].alerts[0].age_days, Some(10));
     assert_eq!(report.open, 3);
+}
+
+#[test]
+fn a_page_limit_is_reported_and_is_not_complete() {
+    let github = quiet()
+        .page(
+            ANALYSES,
+            &json!([analysis("/language:a", "2030-06-30T00:00:00Z", "")]),
+            "second",
+        )
+        .page(
+            "second",
+            &json!([analysis("/language:a", "2030-06-29T00:00:00Z", "")]),
+            "third",
+        );
+    let report = report(read(&github));
+    let scans = &report.repos[0].scans;
+    assert_eq!(scans.state, SourceState::Partial);
+    let detail = scans.detail.as_deref().expect("detail");
+    assert!(
+        detail.contains("page limit reached after 2 pages"),
+        "{detail}"
+    );
+    assert!(detail.contains("2030-06-29"), "{detail}");
+    assert_eq!(report.exit_code(), EXIT_SECURITY_UNKNOWN);
+}
+
+#[test]
+fn only_the_newest_record_of_a_configuration_counts() {
+    let (configs, unreadable) = classify(
+        &[
+            analysis("/language:a", "2030-06-28T00:00:00Z", "old failure"),
+            analysis("/language:a", "2030-06-30T00:00:00Z", ""),
+            analysis("/language:b", "2030-06-30T00:00:00Z", "fresh failure"),
+            analysis("/language:b", "2030-06-28T00:00:00Z", ""),
+        ],
+        now(),
+        7,
+    );
+    assert_eq!(unreadable, 0);
+    assert_eq!(configs.len(), 2);
+    assert_eq!(configs[0].status, ScanStatus::Ok);
+    assert_eq!(configs[1].status, ScanStatus::Broken);
+}
+
+#[test]
+fn stale_and_retired_are_told_apart() {
+    let only = classify(
+        &[analysis("/language:a", "2030-06-01T00:00:00Z", "")],
+        now(),
+        7,
+    )
+    .0;
+    assert_eq!(only[0].status, ScanStatus::Stale);
+
+    let with_live_sibling = classify(
+        &[
+            analysis("/language:a", "2030-06-01T00:00:00Z", "gone"),
+            analysis("/language:b", "2030-06-30T00:00:00Z", ""),
+        ],
+        now(),
+        7,
+    )
+    .0;
+    assert_eq!(with_live_sibling[0].status, ScanStatus::RetiredOrStale);
+    assert_eq!(with_live_sibling[1].status, ScanStatus::Ok);
+}
+
+#[test]
+fn a_leg_that_failed_minutes_before_its_sibling_is_broken_not_retired() {
+    let configs = classify(
+        &[
+            analysis("/language:a", "2030-06-30T00:00:00Z", "exit 1"),
+            analysis("/language:b", "2030-06-30T00:05:00Z", ""),
+        ],
+        now(),
+        7,
+    )
+    .0;
+    assert_eq!(configs[0].status, ScanStatus::Broken);
+}
+
+#[test]
+fn no_analysis_is_unavailable() {
+    let empty = read(&quiet().ok(ANALYSES, &json!([])));
+    assert_eq!(empty.scans.state, SourceState::Unavailable);
+    let missing = read(&quiet().fail(ANALYSES, 404, "no analysis found"));
+    assert_eq!(missing.scans.state, SourceState::Unavailable);
 }
 
 #[test]
@@ -198,6 +310,58 @@ fn remote_text_cannot_carry_tokens_or_terminal_escapes() {
 }
 
 #[test]
+fn a_covered_history_window_is_complete_although_more_pages_exist() {
+    // "third" is not listed by the fake, so asking for it would fail.
+    let github = quiet()
+        .page(
+            ANALYSES,
+            &json!([analysis("/language:a", "2030-06-30T00:00:00Z", "")]),
+            "second",
+        )
+        .page(
+            "second",
+            &json!([
+                analysis("/language:a", "2030-06-20T00:00:00Z", ""),
+                analysis("/language:a", "2030-06-01T00:00:00Z", ""),
+            ]),
+            "third",
+        );
+    let report = report(read(&github));
+    let scans = &report.repos[0].scans;
+    assert_eq!(scans.state, SourceState::Ok, "{:?}", scans.detail);
+    assert_eq!(
+        scans.detail.as_deref(),
+        Some("configurations silent for longer than 14 days are not listed")
+    );
+    assert_eq!(report.exit_code(), 0);
+}
+
+#[test]
+fn a_configuration_silent_inside_the_window_still_shows() {
+    let github = quiet().page(
+        ANALYSES,
+        &json!([
+            analysis("/language:a", "2030-06-30T00:00:00Z", ""),
+            analysis("/language:b", "2030-06-20T00:00:00Z", ""),
+            analysis("/language:c", "2030-05-01T00:00:00Z", ""),
+        ]),
+        "second",
+    );
+    let report = report(read(&github));
+    let configs = report.repos[0].scans.items.as_ref().expect("read");
+    let status: Vec<_> = configs.iter().map(|scan| scan.status).collect();
+    // The record older than the window was read, so it is judged too.
+    assert_eq!(
+        status,
+        [
+            ScanStatus::Ok,
+            ScanStatus::RetiredOrStale,
+            ScanStatus::RetiredOrStale
+        ]
+    );
+}
+
+#[test]
 fn open_findings_win_over_a_partial_source() {
     let github = quiet()
         .page(ALERTS, &json!([{"number": 1}]), "second")
@@ -211,17 +375,22 @@ fn open_findings_win_over_a_partial_source() {
 }
 
 #[test]
-fn page_limit_and_sources_not_covered_are_said() {
-    let github = quiet()
-        .page(ALERTS, &json!([]), "second")
-        .page("second", &json!([]), "third")
-        .page("third", &json!([]), "fourth");
-    let report = report(read(&github));
-    assert_eq!(report.exit_code(), EXIT_SECURITY_UNKNOWN);
+fn sources_not_covered_are_said() {
+    let report = report(read(&quiet()));
     let page = human(&report);
-    assert!(page.contains("page limit reached after 3 pages"), "{page}");
     assert!(
-        page.contains("NOT checked: scan health, Dependabot alerts, pinned sources."),
+        page.contains("NOT checked: Dependabot alerts, pinned sources."),
         "{page}"
     );
+    assert!(page.contains("every covered source was read"), "{page}");
+}
+
+#[test]
+fn remote_text_loses_every_directional_mark() {
+    let marks = [
+        '\u{061c}', '\u{200e}', '\u{200f}', '\u{202a}', '\u{202e}', '\u{2066}', '\u{2069}',
+    ];
+    for mark in marks {
+        assert_eq!(super::clean(&format!("a{mark}b")), "a b", "{mark:?}");
+    }
 }

@@ -661,8 +661,9 @@ pub(super) enum Command {
     },
     /// Open security findings, printed locally. Read-only.
     ///
-    /// For each repository: open code-scanning alerts. Scan health, Dependabot
-    /// alerts and pinned sources are NOT checked.
+    /// For each repository: open code-scanning alerts, and code scans that are
+    /// failing or have stopped reporting. Dependabot alerts and pinned sources
+    /// are NOT checked.
     ///
     /// The results are unfixed problems. Do not paste them into a public
     /// issue, pull request, comment or commit message. Nothing is posted to
@@ -675,9 +676,29 @@ pub(super) enum Command {
         /// OWNER/REPO; repeat for several. Defaults to the `origin` remote.
         #[arg(long = "repo", value_name = "OWNER/REPO")]
         repos: Vec<String>,
+        /// Also every repository on the merge steward's fleet list
+        /// (`$SHIPYARD_STEWARD_FLEET_REPOS`, else
+        /// `~/.local/share/shipyard-steward/fleet-repos.txt`).
+        #[arg(long)]
+        fleet: bool,
+        /// A scan configuration with no result for longer than this is stale.
+        #[arg(long = "stale-days", value_name = "DAYS", default_value_t = 7,
+              value_parser = clap::value_parser!(u32).range(1..=3650))]
+        stale_days: u32,
         /// Pages of 100 read per alert list before reporting it partial.
-        #[arg(long = "max-alert-pages", value_name = "COUNT", default_value_t = 20)]
-        max_alert_pages: usize,
+        #[arg(long = "max-alert-pages", value_name = "COUNT", default_value_t = 20,
+              value_parser = clap::value_parser!(u32).range(1..=10_000))]
+        max_alert_pages: u32,
+        /// Days of scan history to read; must exceed --stale-days. A
+        /// configuration silent for longer than this is not listed.
+        #[arg(long = "history-days", value_name = "DAYS", default_value_t = 14,
+              value_parser = clap::value_parser!(u32).range(2..=3650))]
+        history_days: u32,
+        /// Pages of 100 of scan history at most; scan health is partial when
+        /// they run out before --history-days is covered.
+        #[arg(long = "max-analysis-pages", value_name = "COUNT", default_value_t = 30,
+              value_parser = clap::value_parser!(u32).range(1..=10_000))]
+        max_analysis_pages: u32,
     },
     /// Pull requests that have sat in one blocked state past its dwell
     /// limit, with the next action, owner and any act taken. Read-only.

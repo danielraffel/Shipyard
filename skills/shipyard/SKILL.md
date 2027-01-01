@@ -348,14 +348,17 @@ The off switch is a host clamp, on the steward host: `shipyard autonomy off --re
 
 ## Open security findings: `shipyard security`
 
-`shipyard security [--repo O/R]... [--json]` reads code-scanning alerts
-(`docs/security-report.md`). It does NOT check scan health, Dependabot alerts and pinned sources.
+`shipyard security [--repo O/R]... [--fleet] [--json]` reads code-scanning alerts and scan health
+(`docs/security-report.md`). It does NOT check Dependabot alerts and pinned sources.
 
 - The output is private. Never paste it into a public issue, PR, comment or
   commit message, and do not add a path that posts it to GitHub.
 - Exit 10 means something is open, 9 means it could not check everything it
   covers, 0 means every covered source was read and nothing is open.
 - `unavailable` is not zero.
+- Scan health covers `--history-days` (14) of analyses; a configuration silent
+  for longer is not listed. It is `partial` only when the page limit runs out
+  first.
 
 ## Overdue pull requests and what lands next: `shipyard overdue`, `shipyard next`
 

@@ -2,6 +2,7 @@
 
 use std::io::{self, Write};
 
+use super::scans::ScanStatus;
 use super::{RepoReport, Report, Source, SourceState};
 
 fn heading<T>(out: &mut dyn Write, title: &str, source: &Source<T>) -> io::Result<()> {
@@ -19,7 +20,9 @@ fn heading<T>(out: &mut dyn Write, title: &str, source: &Source<T>) -> io::Resul
 
 fn repository(out: &mut dyn Write, repo: &RepoReport) -> io::Result<()> {
     writeln!(out, "\n{}", repo.repo)?;
-    code_scanning(out, repo)
+    code_scanning(out, repo)?;
+    scan_health(out, repo)?;
+    Ok(())
 }
 
 fn code_scanning(out: &mut dyn Write, repo: &RepoReport) -> io::Result<()> {
@@ -51,6 +54,43 @@ fn code_scanning(out: &mut dyn Write, repo: &RepoReport) -> io::Result<()> {
     Ok(())
 }
 
+fn scan_health(out: &mut dyn Write, repo: &RepoReport) -> io::Result<()> {
+    heading(out, "Scan health", &repo.scans)?;
+    if let Some(configs) = &repo.scans.items {
+        let unhealthy = configs.iter().filter(|scan| scan.status != ScanStatus::Ok);
+        writeln!(
+            out,
+            "    {} configurations seen, {} need attention",
+            configs.len(),
+            unhealthy.clone().count()
+        )?;
+        for scan in unhealthy {
+            let status = match scan.status {
+                ScanStatus::Ok => "ok",
+                ScanStatus::Broken => "BROKEN",
+                ScanStatus::Stale => "STALE",
+                ScanStatus::RetiredOrStale => "retired or stale",
+            };
+            let name = if scan.category.is_empty() {
+                &scan.analysis_key
+            } else {
+                &scan.category
+            };
+            writeln!(
+                out,
+                "    {status}: {} {name} ({}) last result {}{}",
+                scan.tool,
+                scan.analysis_key,
+                scan.last_result_at.format("%Y-%m-%d"),
+                scan.error
+                    .as_ref()
+                    .map_or_else(String::new, |error| format!("; error: {error}"))
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// Write the report for a person.
 ///
 /// # Errors
@@ -69,12 +109,13 @@ pub fn write_human(out: &mut dyn Write, report: &Report) -> io::Result<()> {
     }
     writeln!(
         out,
-        "\n{} open finding(s); {}.",
+        "\n{} open finding(s); {}. Scans are stale after {} days.",
         report.open,
         if report.complete {
             "every covered source was read"
         } else {
             "NOT every covered source was fully read, so there may be more"
-        }
+        },
+        report.stale_days
     )
 }

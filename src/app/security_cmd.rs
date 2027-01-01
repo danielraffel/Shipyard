@@ -6,6 +6,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use super::CliFailure;
+use super::merge_steward_cmd::ready_event;
 use crate::cloud::GitHubActions;
 use crate::config::LoadedConfig;
 use crate::identity::RuntimeMode;
@@ -17,22 +18,33 @@ use crate::security::{Report, render};
 /// Parsed command line.
 pub(super) struct SecurityArgs {
     pub repos: Vec<String>,
+    pub fleet: bool,
+    pub stale_days: u32,
+    pub history_days: u32,
     pub max_alert_pages: usize,
+    pub max_analysis_pages: usize,
     pub json: bool,
 }
 
-/// `--repo` values; else the checkout.
+/// `--repo` values and, with `--fleet`, the steward's list; else the checkout.
 fn repositories(
     args: &SecurityArgs,
+    fleet: impl FnOnce() -> Result<Vec<String>, String>,
     current: impl FnOnce() -> Option<String>,
 ) -> Result<Vec<String>, CliFailure> {
     let mut repos = args.repos.clone();
-    if repos.is_empty() {
+    if args.fleet {
+        let listed = fleet().map_err(|error| CliFailure::new(1, error))?;
+        if listed.is_empty() {
+            return Err(CliFailure::new(1, "the steward's fleet list is empty"));
+        }
+        repos.extend(listed);
+    } else if repos.is_empty() {
         repos.push(current().ok_or_else(|| {
             CliFailure::new(
                 1,
-                "No repo detected. Pass --repo OWNER/REPO or run inside a git clone with a \
-                 GitHub origin.",
+                "No repo detected. Pass --repo OWNER/REPO, --fleet, or run inside a git clone \
+                 with a GitHub origin.",
             )
         })?);
     }
@@ -45,6 +57,20 @@ fn repositories(
     Ok(repos)
 }
 
+/// A window no longer than the stale age could never show a stale scan.
+fn check_window(args: &SecurityArgs) -> Result<(), CliFailure> {
+    if args.history_days > args.stale_days {
+        return Ok(());
+    }
+    Err(CliFailure::new(
+        1,
+        format!(
+            "--history-days ({}) must be greater than --stale-days ({})",
+            args.history_days, args.stale_days
+        ),
+    ))
+}
+
 /// Run `shipyard security`.
 pub(super) fn security_command<W: Write>(
     mode: RuntimeMode,
@@ -52,12 +78,18 @@ pub(super) fn security_command<W: Write>(
     args: &SecurityArgs,
     stdout: &mut W,
 ) -> Result<ExitCode, CliFailure> {
+    check_window(args)?;
     let config = LoadedConfig::load_from_cwd(mode, cwd)
         .map_err(|error| CliFailure::new(1, error.to_string()))?;
-    let repos = repositories(args, || gate::resolve_repo(&config, cwd))?;
+    let repos = repositories(args, ready_event::fleet_repos, || {
+        gate::resolve_repo(&config, cwd)
+    })?;
     let options = Options {
         now: chrono::Utc::now(),
+        stale_days: args.stale_days,
+        history_days: args.history_days,
         max_alert_pages: args.max_alert_pages,
+        max_analysis_pages: args.max_analysis_pages,
     };
     let reports = repos
         .iter()
@@ -68,7 +100,7 @@ pub(super) fn security_command<W: Write>(
             gather::repository(&reader, repo, &options)
         })
         .collect();
-    let report = Report::new(options.now, reports);
+    let report = Report::new(options.now, options.stale_days, reports);
     if args.json {
         crate::output::write_pretty_json(stdout, &report)
             .map_err(|error| CliFailure::new(1, error.to_string()))?;
@@ -81,19 +113,55 @@ pub(super) fn security_command<W: Write>(
 
 #[cfg(test)]
 mod tests {
-    use super::{SecurityArgs, repositories};
+    use super::{SecurityArgs, check_window, repositories};
+
+    fn args(repos: &[&str], fleet: bool) -> SecurityArgs {
+        SecurityArgs {
+            repos: repos.iter().map(|repo| (*repo).to_owned()).collect(),
+            fleet,
+            stale_days: 7,
+            history_days: 14,
+            max_alert_pages: 1,
+            max_analysis_pages: 1,
+            json: false,
+        }
+    }
 
     #[test]
-    fn repeated_repositories_are_read_once_and_a_bad_slug_is_an_error() {
-        let mut args = SecurityArgs {
-            repos: vec!["a/b".to_owned(), "A/B".to_owned()],
-            max_alert_pages: 1,
-            json: false,
-        };
-        assert_eq!(repositories(&args, || None).expect("repos"), ["a/b"]);
-        args.repos = vec!["a/b?x=1".to_owned()];
-        assert!(repositories(&args, || None).is_err());
-        args.repos.clear();
-        assert!(repositories(&args, || None).is_err());
+    fn fleet_adds_to_the_named_repositories_once() {
+        let repos = repositories(
+            &args(&["a/b"], true),
+            || Ok(vec!["A/B".to_owned(), "c/d".to_owned()]),
+            || None,
+        )
+        .expect("repos");
+        assert_eq!(repos, ["a/b", "c/d"]);
+    }
+
+    #[test]
+    fn a_missing_fleet_list_or_bad_slug_is_an_error() {
+        assert!(repositories(&args(&[], true), || Err("missing".to_owned()), || None).is_err());
+        assert!(repositories(&args(&[], false), || Ok(Vec::new()), || None).is_err());
+        assert!(repositories(&args(&["a/b?x=1"], false), || Ok(Vec::new()), || None).is_err());
+    }
+
+    #[test]
+    fn a_page_limit_of_zero_is_refused() {
+        for flag in ["--max-alert-pages", "--max-analysis-pages"] {
+            let parse =
+                |value| crate::app::cli::Cli::try_parse_from(["shipyard", "security", flag, value]);
+            assert!(parse("0").is_err(), "{flag}");
+            assert!(parse("1").is_ok(), "{flag}");
+        }
+    }
+
+    #[test]
+    fn the_history_window_must_exceed_the_stale_age() {
+        let mut args = args(&[], false);
+        assert!(check_window(&args).is_ok());
+        for days in [7, 3] {
+            args.history_days = days;
+            assert!(check_window(&args).is_err(), "{days}");
+        }
     }
 }

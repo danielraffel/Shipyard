@@ -828,14 +828,22 @@ where
         }
         Command::Security {
             repos,
+            fleet,
+            stale_days,
+            history_days,
             max_alert_pages,
+            max_analysis_pages,
         } => {
             return security_cmd::security_command(
                 cli.mode.into(),
                 &cwd,
                 &security_cmd::SecurityArgs {
                     repos,
-                    max_alert_pages,
+                    fleet,
+                    stale_days,
+                    history_days,
+                    max_alert_pages: max_alert_pages as usize,
+                    max_analysis_pages: max_analysis_pages as usize,
                     json: cli.json,
                 },
                 stdout,
