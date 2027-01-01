@@ -69,6 +69,9 @@ and an entry without a reason is ignored.
 
 ## States and exit codes
 
+`--json` names the sources read in `covers` and any not read in `not_covered`,
+which is empty.
+
 Each source of each repository is `ok`, `partial` or `unavailable`, with the
 reason. An unavailable source has `items: null`, never an empty list.
 Dependabot or code scanning being disabled, a missing App permission and "no

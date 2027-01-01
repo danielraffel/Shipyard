@@ -632,3 +632,18 @@ fn many_unchecked_pins_are_counted_and_only_some_named() {
     let json = serde_json::to_string(&report).expect("json");
     assert!(json.contains("pin8"));
 }
+
+#[test]
+fn the_json_names_what_is_and_is_not_covered() {
+    let json = serde_json::to_value(report(read(&quiet(), &silent_osv()))).expect("json");
+    assert_eq!(
+        json["covers"],
+        json!([
+            "code-scanning alerts",
+            "scan health",
+            "Dependabot alerts",
+            "pinned sources"
+        ])
+    );
+    assert_eq!(json["not_covered"], json!([]));
+}

@@ -39,6 +39,17 @@ pub const EXIT_SECURITY_UNKNOWN: u8 = 9;
 pub const PRIVACY_NOTICE: &str = "PRIVATE: these are unfixed problems. Do not paste them into a \
                                   public issue, pull request, comment or commit message.";
 
+/// Sources the report reads.
+pub const COVERS: &[&str] = &[
+    "code-scanning alerts",
+    "scan health",
+    "Dependabot alerts",
+    "pinned sources",
+];
+
+/// Sources it does not read. Empty, and kept so the schema's fields stay.
+pub const NOT_COVERED: &[&str] = &[];
+
 /// Longest remote string kept in the report.
 const MAX_TEXT: usize = 300;
 
@@ -257,6 +268,10 @@ pub struct Report {
     pub stale_days: u32,
     /// [`PRIVACY_NOTICE`].
     pub notice: &'static str,
+    /// [`COVERS`]; `open`, `complete` and the exit code speak only of these.
+    pub covers: &'static [&'static str],
+    /// [`NOT_COVERED`].
+    pub not_covered: &'static [&'static str],
     /// Open findings across all repositories, counting only what was read.
     pub open: usize,
     /// False when any source was partial or unavailable.
@@ -274,6 +289,8 @@ impl Report {
             generated_at,
             stale_days,
             notice: PRIVACY_NOTICE,
+            covers: COVERS,
+            not_covered: NOT_COVERED,
             open: repos.iter().map(RepoReport::open_count).sum(),
             complete: !repos.is_empty() && repos.iter().all(RepoReport::complete),
             repos,
