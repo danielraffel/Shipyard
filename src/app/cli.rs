@@ -661,9 +661,9 @@ pub(super) enum Command {
     },
     /// Open security findings, printed locally. Read-only.
     ///
-    /// For each repository: open code-scanning alerts, and code scans that are
-    /// failing or have stopped reporting. Dependabot alerts and pinned sources
-    /// are NOT checked.
+    /// For each repository: open Dependabot alerts, open code-scanning alerts,
+    /// and code scans that are failing or have stopped reporting. Pinned
+    /// sources are NOT checked.
     ///
     /// The results are unfixed problems. Do not paste them into a public
     /// issue, pull request, comment or commit message. Nothing is posted to

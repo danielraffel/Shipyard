@@ -20,10 +20,11 @@ Reads use the App credential Shipyard is configured with.
 
 ## Sources
 
-**This version reads code-scanning alerts and scan health only.** It does not check Dependabot alerts and pinned sources: the output says so, `--json` lists them in `not_covered`, and exit 0 means only that nothing is open in what was read.
+**This version reads code-scanning alerts, scan health and Dependabot alerts only.** It does not check pinned sources: the output says so, `--json` lists them in `not_covered`, and exit 0 means only that nothing is open in what was read.
 
 | Source | Read | Reports |
 |---|---|---|
+| Dependabot | open alerts | package, manifest, severity, first patched version, number, URL |
 | Code scanning | open alerts | grouped by rule: number, severity, path, age, URL |
 | Scan health | analyses of the default branch | configurations that are broken, stale, or retired or stale |
 
@@ -51,7 +52,7 @@ the window is covered, the source is `partial` and says how far back it read.
 
 Each covered source of each repository is `ok`, `partial` or `unavailable`, with the
 reason. An unavailable source has `items: null`, never an empty list.
-Code scanning being disabled, a missing App permission and "no analysis
+Dependabot or code scanning being disabled, a missing App permission and "no analysis
 found" are all `unavailable`.
 
 | Exit | Meaning |

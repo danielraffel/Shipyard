@@ -78,6 +78,7 @@ impl GitHubRead for FakeGitHub {
 }
 
 const META: &str = "repos/example/widget";
+const DEPENDABOT: &str = "repos/example/widget/dependabot/alerts?state=open&per_page=100";
 const ALERTS: &str = "repos/example/widget/code-scanning/alerts?state=open&per_page=100";
 const ANALYSES: &str = "repos/example/widget/code-scanning/analyses?ref=refs%2Fheads%2Fmain&sort=created&direction=desc&per_page=100";
 fn analysis(category: &str, created_at: &str, error: &str) -> Value {
@@ -97,6 +98,7 @@ fn analysis(category: &str, created_at: &str, error: &str) -> Value {
 fn quiet() -> FakeGitHub {
     FakeGitHub::default()
         .ok(META, &json!({"default_branch": "main"}))
+        .ok(DEPENDABOT, &json!([]))
         .ok(ALERTS, &json!([]))
         .ok(
             ANALYSES,
@@ -129,24 +131,24 @@ fn a_quiet_repository_exits_zero() {
 #[test]
 fn an_unreadable_source_is_not_reported_as_zero() {
     let github = quiet().fail(
-        ALERTS,
+        DEPENDABOT,
         403,
-        "Code scanning is not enabled for this repository.",
+        "Dependabot alerts are disabled for this repository.",
     );
     let report = report(read(&github));
-    let source = &report.repos[0].code_scanning;
+    let source = &report.repos[0].dependabot;
     assert_eq!(source.state, SourceState::Unavailable);
     assert!(source.items.is_none());
     assert!(!report.complete);
     assert_eq!(report.exit_code(), EXIT_SECURITY_UNKNOWN);
     let json = serde_json::to_value(&report).expect("json");
-    assert_eq!(json["repos"][0]["code_scanning"]["items"], Value::Null);
+    assert_eq!(json["repos"][0]["dependabot"]["items"], Value::Null);
     let page = human(&report);
     assert!(
-        page.contains("Code-scanning alerts [UNAVAILABLE] HTTP 403"),
+        page.contains("Dependabot alerts [UNAVAILABLE] HTTP 403"),
         "{page}"
     );
-    assert!(!page.contains("Code-scanning alerts [ok]"), "{page}");
+    assert!(!page.contains("Dependabot alerts [ok]"), "{page}");
 }
 
 #[test]
@@ -154,6 +156,26 @@ fn an_unreadable_repository_checks_nothing() {
     let report = report(read(&FakeGitHub::default()));
     assert_eq!(report.exit_code(), EXIT_SECURITY_UNKNOWN);
     assert_eq!(report.repos[0].scans.state, SourceState::Unavailable);
+}
+
+#[test]
+fn open_findings_win_over_an_unreadable_source() {
+    let github = quiet().fail(ALERTS, 404, "no analysis found").ok(
+        DEPENDABOT,
+        &json!([{
+            "number": 4,
+            "dependency": {"package": {"name": "leftpad"}, "manifest_path": "package.json"},
+            "security_advisory": {"severity": "high"},
+            "security_vulnerability": {"first_patched_version": {"identifier": "2.0.0"}},
+            "html_url": "https://example.invalid/4",
+        }]),
+    );
+    let report = report(read(&github));
+    assert_eq!(report.exit_code(), EXIT_SECURITY_OPEN);
+    assert!(!report.complete);
+    let alert = &report.repos[0].dependabot.items.as_ref().expect("read")[0];
+    assert_eq!(alert.package, "leftpad");
+    assert_eq!(alert.first_patched_version.as_deref(), Some("2.0.0"));
 }
 
 #[test]
@@ -206,6 +228,17 @@ fn a_page_limit_is_reported_and_is_not_complete() {
     );
     assert!(detail.contains("2030-06-29"), "{detail}");
     assert_eq!(report.exit_code(), EXIT_SECURITY_UNKNOWN);
+}
+
+#[test]
+fn a_failed_later_page_keeps_what_was_read_as_partial() {
+    let github = quiet()
+        .page(DEPENDABOT, &json!([{"number": 1}]), "second")
+        .fail("second", 500, "boom");
+    let report = report(read(&github));
+    let source = &report.repos[0].dependabot;
+    assert_eq!(source.state, SourceState::Partial);
+    assert_eq!(source.items.as_ref().map(Vec::len), Some(1));
 }
 
 #[test]
@@ -267,10 +300,7 @@ fn a_leg_that_failed_minutes_before_its_sibling_is_broken_not_retired() {
 fn no_analysis_is_unavailable() {
     let empty = read(&quiet().ok(ANALYSES, &json!([])));
     assert_eq!(empty.scans.state, SourceState::Unavailable);
-    let missing = read(
-        &quiet().fail(ANALYSES, 404, "no analysis found"),
-        &silent_osv(),
-    );
+    let missing = read(&quiet().fail(ANALYSES, 404, "no analysis found"));
     assert_eq!(missing.scans.state, SourceState::Unavailable);
 }
 
@@ -303,7 +333,7 @@ fn a_response_is_split_into_status_next_page_and_body() {
 #[test]
 fn remote_text_cannot_carry_tokens_or_terminal_escapes() {
     let github = quiet().fail(
-        ALERTS,
+        DEPENDABOT,
         401,
         "bad token ghs_abcdefghijklmnopqrstuvwxyz \u{1b}[2J",
     );
@@ -365,25 +395,9 @@ fn a_configuration_silent_inside_the_window_still_shows() {
 }
 
 #[test]
-fn open_findings_win_over_a_partial_source() {
-    let github = quiet()
-        .page(ALERTS, &json!([{"number": 1}]), "second")
-        .fail("second", 500, "boom");
-    let report = report(read(&github));
-    let source = &report.repos[0].code_scanning;
-    assert_eq!(source.state, SourceState::Partial);
-    assert_eq!(source.items.as_ref().map(Vec::len), Some(1));
-    assert_eq!(report.exit_code(), EXIT_SECURITY_OPEN);
-    assert!(!report.complete);
-}
-
-#[test]
 fn sources_not_covered_are_said() {
     let report = report(read(&quiet()));
     let page = human(&report);
-    assert!(
-        page.contains("NOT checked: Dependabot alerts, pinned sources."),
-        "{page}"
-    );
+    assert!(page.contains("NOT checked: pinned sources."), "{page}");
     assert!(page.contains("every covered source was read"), "{page}");
 }

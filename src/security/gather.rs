@@ -6,7 +6,7 @@ use chrono::{DateTime, Duration, Utc};
 use serde_json::Value;
 
 use super::transport::GitHubRead;
-use super::{CodeAlert, RepoReport, RuleGroup, Source, clean, scans};
+use super::{CodeAlert, DependabotAlert, RepoReport, RuleGroup, Source, clean, scans};
 use crate::required_check_policy::encode_path_segment;
 
 /// Bounds and clock of one pass.
@@ -107,6 +107,38 @@ fn with_unreadable(incomplete: Option<String>, unreadable: usize) -> Option<Stri
     }
     let note = format!("{unreadable} records could not be understood");
     Some(incomplete.map_or_else(|| note.clone(), |reason| format!("{reason}; {note}")))
+}
+
+fn dependabot(github: &dyn GitHubRead, repo: &str, options: &Options) -> Source<DependabotAlert> {
+    let path = format!("repos/{repo}/dependabot/alerts?state=open&per_page=100");
+    let listing = match list(github, path, options.max_alert_pages, &|_| false) {
+        Ok(listing) => listing,
+        Err(error) => return Source::unavailable(error),
+    };
+    let mut unreadable = 0;
+    let alerts = listing
+        .records
+        .iter()
+        .filter_map(|record| {
+            let Some(number) = record.get("number").and_then(Value::as_u64) else {
+                unreadable += 1;
+                return None;
+            };
+            Some(DependabotAlert {
+                number,
+                package: text(record, "/dependency/package/name"),
+                manifest: text(record, "/dependency/manifest_path"),
+                severity: text(record, "/security_advisory/severity"),
+                first_patched_version: Some(text(
+                    record,
+                    "/security_vulnerability/first_patched_version/identifier",
+                ))
+                .filter(|version| !version.is_empty()),
+                url: text(record, "/html_url"),
+            })
+        })
+        .collect();
+    Source::read(alerts, with_unreadable(listing.incomplete, unreadable))
 }
 
 fn code_scanning(github: &dyn GitHubRead, repo: &str, options: &Options) -> Source<RuleGroup> {
@@ -213,7 +245,7 @@ fn scan_history(
 /// Read every source of `repo`.
 pub fn repository(github: &dyn GitHubRead, repo: &str, options: &Options) -> RepoReport {
     let branch = github
-        .get(&format!("repos/{repo}"), false)
+        .get(&format!("repos/{repo}"))
         .map_err(|error| error.to_string())
         .and_then(|page| {
             serde_json::from_str::<Value>(&page.body)
@@ -228,6 +260,7 @@ pub fn repository(github: &dyn GitHubRead, repo: &str, options: &Options) -> Rep
             return RepoReport {
                 repo: repo.to_owned(),
                 default_branch: None,
+                dependabot: Source::unavailable(&reason),
                 code_scanning: Source::unavailable(&reason),
                 scans: Source::unavailable(&reason),
             };
@@ -235,6 +268,7 @@ pub fn repository(github: &dyn GitHubRead, repo: &str, options: &Options) -> Rep
     };
     RepoReport {
         repo: repo.to_owned(),
+        dependabot: dependabot(github, repo, options),
         code_scanning: code_scanning(github, repo, options),
         scans: scan_history(github, repo, &branch, options),
         default_branch: Some(clean(&branch)),
