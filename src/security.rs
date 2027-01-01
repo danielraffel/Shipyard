@@ -1,10 +1,11 @@
 //! `shipyard security`: one read-only page of a repository's open security
 //! findings.
 //!
-//! Three sources are read per repository: open Dependabot alerts, open
-//! code-scanning alerts, and the newest code-scanning analysis of each
+//! Four sources are read per repository: open Dependabot alerts, open
+//! code-scanning alerts, the newest code-scanning analysis of each
 //! configuration on the default branch (a scan that errors or stops reporting
-//! raises no alert of its own). Pinned sources are not read ([`NOT_COVERED`]).
+//! raises no alert of its own), and OSV lookups for the pinned third-party
+//! sources in `tools/deps/manifest.json`.
 //!
 //! Every source carries its own [`SourceState`]. A source that could not be
 //! read has no item list at all, so it cannot be mistaken for an empty one.
@@ -38,11 +39,16 @@ pub const EXIT_SECURITY_UNKNOWN: u8 = 9;
 pub const PRIVACY_NOTICE: &str = "PRIVATE: these are unfixed problems. Do not paste them into a \
                                   public issue, pull request, comment or commit message.";
 
-/// Sources this version reads.
-pub const COVERS: &[&str] = &["code-scanning alerts", "scan health", "Dependabot alerts"];
+/// Sources the report reads.
+pub const COVERS: &[&str] = &[
+    "code-scanning alerts",
+    "scan health",
+    "Dependabot alerts",
+    "pinned sources",
+];
 
-/// Sources this version does not read at all.
-pub const NOT_COVERED: &[&str] = &["pinned sources"];
+/// Sources it does not read. Empty, and kept so the schema's fields stay.
+pub const NOT_COVERED: &[&str] = &[];
 
 /// Longest remote string kept in the report.
 const MAX_TEXT: usize = 300;
@@ -141,7 +147,60 @@ pub struct RuleGroup {
     pub alerts: Vec<CodeAlert>,
 }
 
-/// One repository's three sources.
+/// What OSV said about one manifest pin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PinStatus {
+    /// At least one advisory has not been reviewed.
+    AdvisoryFound,
+    /// Every advisory found is listed as reviewed.
+    ReviewedOnly,
+    /// OSV returned nothing. Its coverage is incomplete, so this is not a
+    /// statement that the pin is free of vulnerabilities.
+    NoAdvisoryFound,
+    /// No lookup was possible for this kind of pin.
+    NotChecked,
+    /// A repository of one of the fleet's own owners; never sent to OSV.
+    SkippedFirstParty,
+    /// The lookup failed or did not finish.
+    LookupFailed,
+}
+
+/// One advisory OSV matched.
+#[derive(Clone, Debug, Serialize)]
+pub struct Advisory {
+    /// OSV id.
+    pub id: String,
+    /// Other ids of the same advisory.
+    pub aliases: Vec<String>,
+    /// One-line summary.
+    pub summary: String,
+    /// The manifest's reason, for a reviewed advisory.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reviewed_reason: Option<String>,
+}
+
+/// One manifest pin.
+#[derive(Clone, Debug, Serialize)]
+pub struct PinResult {
+    /// Dependency name.
+    pub name: String,
+    /// Pinned version as the manifest spells it.
+    pub version: String,
+    /// Upstream repository.
+    pub repository: String,
+    /// Outcome.
+    pub status: PinStatus,
+    /// Why it was not checked, or why the lookup failed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// Advisories with no review.
+    pub open: Vec<Advisory>,
+    /// Advisories the manifest lists in `advisories_reviewed`.
+    pub reviewed: Vec<Advisory>,
+}
+
+/// One repository's four sources.
 #[derive(Clone, Debug, Serialize)]
 pub struct RepoReport {
     /// `OWNER/REPO`.
@@ -154,10 +213,13 @@ pub struct RepoReport {
     pub code_scanning: Source<RuleGroup>,
     /// Newest analysis per code-scanning configuration.
     pub scans: Source<scans::ScanConfig>,
+    /// OSV results per manifest pin.
+    pub known_vulnerabilities: Source<PinResult>,
 }
 
 impl RepoReport {
-    /// Findings that are open: alerts and scans that are not healthy.
+    /// Findings that are open: alerts, scans that are not healthy, and
+    /// unreviewed advisories.
     #[must_use]
     pub fn open_count(&self) -> usize {
         self.dependabot.items().len()
@@ -173,6 +235,12 @@ impl RepoReport {
                 .iter()
                 .filter(|scan| scan.status != scans::ScanStatus::Ok)
                 .count()
+            + self
+                .known_vulnerabilities
+                .items()
+                .iter()
+                .map(|pin| pin.open.len())
+                .sum::<usize>()
     }
 
     /// Whether every source was read to the end.
@@ -182,6 +250,7 @@ impl RepoReport {
             self.dependabot.state,
             self.code_scanning.state,
             self.scans.state,
+            self.known_vulnerabilities.state,
         ]
         .iter()
         .all(|state| *state == SourceState::Ok)
@@ -205,7 +274,7 @@ pub struct Report {
     pub not_covered: &'static [&'static str],
     /// Open findings across all repositories, counting only what was read.
     pub open: usize,
-    /// False when any covered source was partial or unavailable.
+    /// False when any source was partial or unavailable.
     pub complete: bool,
     /// One entry per repository.
     pub repos: Vec<RepoReport>,
