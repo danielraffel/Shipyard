@@ -1,8 +1,10 @@
 //! `shipyard security`: one read-only page of a repository's open security
 //! findings.
 //!
-//! One source is read per repository: open code-scanning alerts. Scan health,
-//! Dependabot alerts and pinned sources are not read ([`NOT_COVERED`]).
+//! Two sources are read per repository: open code-scanning alerts, and the
+//! newest code-scanning analysis of each configuration on the default branch (a
+//! scan that errors or stops reporting raises no alert of its own). Dependabot
+//! alerts and pinned sources are not read ([`NOT_COVERED`]).
 //!
 //! Every source carries its own [`SourceState`]. A source that could not be
 //! read has no item list at all, so it cannot be mistaken for an empty one.
@@ -16,6 +18,7 @@ use serde::Serialize;
 
 pub mod gather;
 pub mod render;
+pub mod scans;
 pub mod transport;
 
 #[cfg(test)]
@@ -36,10 +39,10 @@ pub const PRIVACY_NOTICE: &str = "PRIVATE: these are unfixed problems. Do not pa
                                   public issue, pull request, comment or commit message.";
 
 /// Sources this version reads.
-pub const COVERS: &[&str] = &["code-scanning alerts"];
+pub const COVERS: &[&str] = &["code-scanning alerts", "scan health"];
 
 /// Sources this version does not read at all.
-pub const NOT_COVERED: &[&str] = &["scan health", "Dependabot alerts", "pinned sources"];
+pub const NOT_COVERED: &[&str] = &["Dependabot alerts", "pinned sources"];
 
 /// Longest remote string kept in the report.
 const MAX_TEXT: usize = 300;
@@ -121,17 +124,21 @@ pub struct RuleGroup {
     pub alerts: Vec<CodeAlert>,
 }
 
-/// One repository's one source.
+/// One repository's two sources.
 #[derive(Clone, Debug, Serialize)]
 pub struct RepoReport {
     /// `OWNER/REPO`.
     pub repo: String,
+    /// Default branch, when the repository could be read.
+    pub default_branch: Option<String>,
     /// Open code-scanning alerts, grouped by rule.
     pub code_scanning: Source<RuleGroup>,
+    /// Newest analysis per code-scanning configuration.
+    pub scans: Source<scans::ScanConfig>,
 }
 
 impl RepoReport {
-    /// Findings that are open.
+    /// Findings that are open: alerts and scans that are not healthy.
     #[must_use]
     pub fn open_count(&self) -> usize {
         self.code_scanning
@@ -139,12 +146,18 @@ impl RepoReport {
             .iter()
             .map(|group| group.alerts.len())
             .sum::<usize>()
+            + self
+                .scans
+                .items()
+                .iter()
+                .filter(|scan| scan.status != scans::ScanStatus::Ok)
+                .count()
     }
 
     /// Whether every source was read to the end.
     #[must_use]
     pub fn complete(&self) -> bool {
-        [self.code_scanning.state]
+        [self.code_scanning.state, self.scans.state]
             .iter()
             .all(|state| *state == SourceState::Ok)
     }
@@ -157,6 +170,8 @@ pub struct Report {
     pub schema: &'static str,
     /// When the reads were made.
     pub generated_at: DateTime<Utc>,
+    /// Age past which a scan configuration is stale.
+    pub stale_days: u32,
     /// [`PRIVACY_NOTICE`].
     pub notice: &'static str,
     /// [`COVERS`]; `open`, `complete` and the exit code speak only of these.
@@ -174,10 +189,11 @@ pub struct Report {
 impl Report {
     /// Assemble the totals.
     #[must_use]
-    pub fn new(generated_at: DateTime<Utc>, repos: Vec<RepoReport>) -> Self {
+    pub fn new(generated_at: DateTime<Utc>, stale_days: u32, repos: Vec<RepoReport>) -> Self {
         Self {
             schema: SCHEMA,
             generated_at,
+            stale_days,
             notice: PRIVACY_NOTICE,
             covers: COVERS,
             not_covered: NOT_COVERED,
