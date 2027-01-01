@@ -148,7 +148,7 @@ shipyard next [--repo OWNER/REPO] [--json]    # the top five to admit, closest t
 shipyard fleet-report [--format md|json] [--hosts-file PATH] # one local page of per-repo PR status, owner actions, pool and optional host lines; no GitHub reads
 shipyard security --deliver --dry-run [--repo OWNER/REPO]... # what the daemon would tell each relay lead; writes and sends nothing (security-report.md)
 shipyard security --last [--repo OWNER/REPO]... [--json] # counts and age from this host's saved result, no network (security-report.md)
-shipyard security [--repo OWNER/REPO]... [--fleet] [--stale-days N] [--json] # PRIVATE output: open Dependabot and code-scanning alerts, broken or stale scans, OSV on pinned sources; exit 10 open, 9 could not check (security-report.md)
+shipyard security [--repo OWNER/REPO]... [--fleet] [--stale-days N] [--history-days N] [--json] # PRIVATE output: open Dependabot and code-scanning alerts, broken or stale scans, OSV on pinned sources; exit 10 open, 9 could not check (security-report.md)
 shipyard who --pr 123 [--repo OWNER/REPO]    # which host/session (and agent, if set) armed, enqueued, merged or removed it; joins every
                                              #   host's queue-arms.jsonl + queue-removals.jsonl to the PR timeline
                                              #   (repo+PR+verb+head; time breaks ties); unexplained = unattributed

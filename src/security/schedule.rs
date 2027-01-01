@@ -22,6 +22,7 @@ use super::RepoReport;
 use super::delivery::{self, DeliveryState, Route};
 use super::saved::{self, Observation, SAVED_SCHEMA, Saved};
 use crate::config::LoadedConfig;
+use crate::relay::config::{Address, RelayConfig};
 
 /// How often the daemon asks whether a gather is due.
 pub const CHECK_INTERVAL_SECS: u64 = 5 * 60;
@@ -182,13 +183,15 @@ pub fn gather_due(
     pass
 }
 
-/// The daemon's pass: live config, live reads.
-#[must_use]
-pub fn daemon_pass(
+/// The daemon's pass with its reads and its sends supplied: live config and
+/// host state.
+pub(crate) fn pass_with(
     global_dir: &Path,
     state_dir: &Path,
     daemon_repos: &[String],
     now: DateTime<Utc>,
+    gather: &mut dyn FnMut(&LoadedConfig, &str) -> RepoReport,
+    send: &mut Send<'_>,
 ) -> GatherPass {
     let config = match LoadedConfig::load_machine_global_from_dir(global_dir.to_path_buf()) {
         Ok(config) => config,
@@ -212,20 +215,13 @@ pub fn daemon_pass(
         relay.as_ref().and_then(|relay| relay.host_name.as_deref()),
         &|name| std::env::var(name).ok(),
     );
-    let actions = crate::cloud::GitHubActions::from_loaded_config(std::env::temp_dir(), &config);
-    let options = super::gather::Options::standard(now);
     let mut pass = gather_due(
         state_dir,
         &delivery,
         daemon_repos,
         &host,
         now,
-        &mut |repo| {
-            let reader = super::transport::GhReader {
-                actions: actions.clone().with_repo_override(repo),
-            };
-            super::gather::repository(&reader, &super::transport::OsvHttp, repo, &options)
-        },
+        &mut |repo| gather(&config, repo),
     );
     let Some(relay) = relay else {
         return pass;
@@ -235,20 +231,54 @@ pub fn daemon_pass(
         owner: is_owner(global_dir, state_dir),
         remind: delivery.remind,
     };
-    let runner = crate::relay::transport::ProcessRunner {
-        timeout: std::time::Duration::from_secs(40),
-    };
     let repos = if delivery.repos.is_empty() {
         daemon_repos
     } else {
         &delivery.repos
     };
     pass.sent = delivery::send_due(state_dir, repos, &route, now, &mut |lead, message| {
-        let mut routes = crate::relay::transport::Routes::new();
-        crate::relay::transport::send(&runner, &relay, &host, lead, message, &mut routes)
-            .map(|_| ())
+        send(&relay, &host, lead, message)
     });
     pass
+}
+
+/// Hand one message to the relay.
+pub(crate) type Send<'a> = dyn FnMut(&RelayConfig, &str, &Address, &str) -> Result<(), String> + 'a;
+
+/// The daemon's pass: [`pass_with`] reading GitHub and OSV and sending over
+/// the relay.
+#[must_use]
+pub fn daemon_pass(
+    global_dir: &Path,
+    state_dir: &Path,
+    daemon_repos: &[String],
+    now: DateTime<Utc>,
+) -> GatherPass {
+    let options = super::gather::Options::standard(now);
+    let runner = crate::relay::transport::ProcessRunner {
+        timeout: std::time::Duration::from_secs(40),
+    };
+    pass_with(
+        global_dir,
+        state_dir,
+        daemon_repos,
+        now,
+        &mut |config, repo| {
+            let reader = super::transport::GhReader {
+                actions: crate::cloud::GitHubActions::from_loaded_config(
+                    std::env::temp_dir(),
+                    config,
+                )
+                .with_repo_override(repo),
+            };
+            super::gather::repository(&reader, &super::transport::OsvHttp, repo, &options)
+        },
+        &mut |relay, host, lead, message| {
+            let mut routes = crate::relay::transport::Routes::new();
+            crate::relay::transport::send(&runner, relay, host, lead, message, &mut routes)
+                .map(|_| ())
+        },
+    )
 }
 
 /// Whether this host is the one `[merge_queue] mutation_machine` names.

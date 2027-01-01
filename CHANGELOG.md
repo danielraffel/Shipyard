@@ -3,8 +3,29 @@
 All notable changes to Shipyard are documented here. Each published version links
 to its [GitHub Release](https://github.com/danielraffel/Shipyard/releases).
 
+<a id="v05652"></a>
+## 0.565.2 - 2027-01-01
+
+- release/version at land ([#2796](https://github.com/danielraffel/Shipyard/pull/2796))
+- feature/security report 4 ([#2794](https://github.com/danielraffel/Shipyard/pull/2794))
+- release/changelog sync ([#2795](https://github.com/danielraffel/Shipyard/pull/2795))
+
+<a id="v05651"></a>
+## [0.565.1] - 2027-01-01
+
+- release/version at land ([#2793](https://github.com/danielraffel/Shipyard/pull/2793))
+- release/changelog sync ([#2792](https://github.com/danielraffel/Shipyard/pull/2792))
+- feature/security report 3 ([#2791](https://github.com/danielraffel/Shipyard/pull/2791))
+
+<a id="v05650"></a>
+## [0.565.0] - 2027-01-01
+
+- release/version at land ([#2790](https://github.com/danielraffel/Shipyard/pull/2790))
+- feature/security report 2 ([#2789](https://github.com/danielraffel/Shipyard/pull/2789))
+- release/changelog sync ([#2788](https://github.com/danielraffel/Shipyard/pull/2788))
+
 <a id="v05640"></a>
-## 0.564.0 - 2027-01-01
+## [0.564.0] - 2027-01-01
 
 - release/version at land ([#2787](https://github.com/danielraffel/Shipyard/pull/2787))
 - feature/security report 1 ([#2785](https://github.com/danielraffel/Shipyard/pull/2785))
@@ -4495,6 +4516,9 @@ to its [GitHub Release](https://github.com/danielraffel/Shipyard/releases).
 
 - feat/shipyard phases 1 4 ([#1](https://github.com/danielraffel/Shipyard/pull/1))
 
+[0.565.1]: https://github.com/danielraffel/Shipyard/releases/tag/v0.565.1
+[0.565.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.565.0
+[0.564.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.564.0
 [0.563.1]: https://github.com/danielraffel/Shipyard/releases/tag/v0.563.1
 [0.563.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.563.0
 [0.562.0]: https://github.com/danielraffel/Shipyard/releases/tag/v0.562.0
