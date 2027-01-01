@@ -1,7 +1,8 @@
-//! Saving and the gather schedule. Everything here is invented.
+//! Saving, the gather schedule and `--last`. Everything here is invented.
 
 use chrono::{DateTime, Duration, Utc};
 
+use super::last::{self, LastStatus};
 use super::saved::{self, SavedState};
 use super::schedule::{DeliveryConfig, GatherPass, due, gather_due, host_offset};
 use super::{DependabotAlert, RepoReport, Source};
@@ -208,4 +209,71 @@ fn hosts_start_at_different_points_in_the_interval() {
     let distinct: std::collections::BTreeSet<_> = offsets.iter().collect();
     assert_eq!(distinct.len(), offsets.len());
     assert!(offsets.iter().all(|offset| (0..86_400).contains(offset)));
+}
+
+fn answer(state: &std::path::Path, now: DateTime<Utc>) -> (u8, LastStatus, String) {
+    let last = last::read(state, &config(true), &[], now);
+    let mut out = Vec::new();
+    last.write_human(&mut out).expect("write");
+    let text = String::from_utf8(out).expect("utf8");
+    (last.exit_code(), last.repos[0].status, text)
+}
+
+#[test]
+fn last_never_calls_a_missing_old_or_partial_result_clear() {
+    let state = tempfile::tempdir().expect("dir");
+    let dir = state.path();
+    let (code, status, text) = answer(dir, start());
+    assert_eq!((code, status), (9, LastStatus::Missing), "{text}");
+
+    pass(dir, start(), &report(0));
+    let later = |hours| start() + Duration::hours(hours);
+    assert_eq!(answer(dir, later(5)).1, LastStatus::Clear);
+    assert_eq!(answer(dir, later(5)).0, 0);
+    for now in [later(73), later(-1)] {
+        let (code, status, text) = answer(dir, now);
+        assert_eq!((code, status), (9, LastStatus::Stale), "{text}");
+    }
+
+    pass(dir, later(48), &unreadable());
+    let (code, status, text) = answer(dir, later(49));
+    assert_eq!((code, status), (9, LastStatus::Incomplete), "{text}");
+    assert!(text.contains("scans not readable"), "{text}");
+
+    std::fs::write(saved::path(dir, REPO).expect("path"), "{").expect("write");
+    let (code, status, _) = answer(dir, start());
+    assert_eq!((code, status), (9, LastStatus::Unreadable));
+}
+
+#[test]
+fn last_reports_what_was_open_even_when_old() {
+    let state = tempfile::tempdir().expect("dir");
+    pass(state.path(), start(), &report(3));
+    let (code, status, text) = answer(state.path(), start() + Duration::hours(2));
+    assert_eq!((code, status), (10, LastStatus::Open));
+    assert!(
+        text.contains("3 open (Dependabot 3), checked 2h ago"),
+        "{text}"
+    );
+    assert!(!text.contains("left-pad"), "{text}");
+    let (code, status, _) = answer(state.path(), start() + Duration::days(9));
+    assert_eq!((code, status), (10, LastStatus::Stale));
+}
+
+#[test]
+fn last_says_when_the_host_or_repository_is_not_gathered() {
+    let state = tempfile::tempdir().expect("dir");
+    let off = last::read(state.path(), &config(false), &[], start());
+    assert_eq!(
+        (off.exit_code(), off.opted_in, off.repos.len()),
+        (9, false, 0)
+    );
+    let mut out = Vec::new();
+    off.write_human(&mut out).expect("write");
+    assert_eq!(String::from_utf8_lossy(&out).lines().count(), 1);
+
+    let named = ["other/repo".to_owned()];
+    let other = last::read(state.path(), &config(true), &named, start());
+    assert_eq!(other.repos[0].status, LastStatus::NotListed);
+    assert_eq!(other.exit_code(), 9);
 }

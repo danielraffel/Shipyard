@@ -12,8 +12,9 @@ use crate::config::LoadedConfig;
 use crate::identity::RuntimeMode;
 use crate::landability::gate;
 use crate::security::gather::{self, Options};
+use crate::security::schedule::DeliveryConfig;
 use crate::security::transport::{GhReader, OsvHttp};
-use crate::security::{Report, render};
+use crate::security::{Report, last, render};
 
 /// Parsed command line.
 pub(super) struct SecurityArgs {
@@ -69,6 +70,33 @@ fn check_window(args: &SecurityArgs) -> Result<(), CliFailure> {
             args.history_days, args.stale_days
         ),
     ))
+}
+
+/// Run `shipyard security --last`.
+pub(super) fn last_command<W: Write>(
+    global_dir: &Path,
+    state_dir: &Path,
+    repos: &[String],
+    json: bool,
+    stdout: &mut W,
+) -> Result<ExitCode, CliFailure> {
+    let failure = |error: String| CliFailure::new(1, error);
+    let config = LoadedConfig::load_machine_global_from_dir(global_dir.to_path_buf())
+        .map_err(|error| failure(error.to_string()))?;
+    for repo in repos {
+        crate::gh::validate_repo_slug(repo).map_err(|error| failure(error.to_string()))?;
+    }
+    let delivery = DeliveryConfig::from_config(&config);
+    let answer = last::read(state_dir, &delivery, repos, chrono::Utc::now());
+    if json {
+        crate::output::write_pretty_json(stdout, &answer)
+            .map_err(|error| failure(error.to_string()))?;
+    } else {
+        answer
+            .write_human(stdout)
+            .map_err(|error| failure(error.to_string()))?;
+    }
+    Ok(ExitCode::from(answer.exit_code()))
 }
 
 /// Run `shipyard security`.
@@ -153,6 +181,17 @@ mod tests {
             assert!(parse("0").is_err(), "{flag}");
             assert!(parse("1").is_ok(), "{flag}");
         }
+    }
+
+    #[test]
+    fn last_takes_no_flag_that_belongs_to_a_live_read() {
+        let parse = |more: &[&str]| {
+            let args = [&["shipyard", "security", "--last"][..], more].concat();
+            crate::app::cli::Cli::try_parse_from(args)
+        };
+        assert!(parse(&["--repo", "o/r"]).is_ok());
+        assert!(parse(&["--fleet"]).is_err());
+        assert!(parse(&["--stale-days", "9"]).is_err());
     }
 
     #[test]

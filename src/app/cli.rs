@@ -673,6 +673,12 @@ pub(super) enum Command {
     /// Exit 0 nothing open and every source read, 10 something open, 9 nothing
     /// open was found but a source was unavailable or only partly read.
     Security {
+        /// Print what this host last saved, without any network read. Exit 10
+        /// something was open, 0 fresh, complete and clear, 9 otherwise.
+        #[arg(long, conflicts_with_all = [
+            "fleet", "stale_days", "history_days", "max_alert_pages", "max_analysis_pages"
+        ])]
+        last: bool,
         /// OWNER/REPO; repeat for several. Defaults to the `origin` remote.
         #[arg(long = "repo", value_name = "OWNER/REPO")]
         repos: Vec<String>,

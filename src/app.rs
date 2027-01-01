@@ -827,6 +827,7 @@ where
             );
         }
         Command::Security {
+            last,
             repos,
             fleet,
             stale_days,
@@ -834,6 +835,15 @@ where
             max_alert_pages,
             max_analysis_pages,
         } => {
+            if last {
+                return security_cmd::last_command(
+                    &runtime_paths.global_dir,
+                    &runtime_paths.state_dir,
+                    &repos,
+                    cli.json,
+                    stdout,
+                );
+            }
             return security_cmd::security_command(
                 cli.mode.into(),
                 &cwd,

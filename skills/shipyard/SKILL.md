@@ -353,7 +353,9 @@ code-scanning alerts, broken or stale scan configurations, and OSV results for
 the pins in `tools/deps/manifest.json` (`docs/security-report.md`).
 
 - `[security.delivery] enabled = true` (machine-global) makes the daemon save
-  each host's own result under `<state>/security/`, owner-readable only.
+  each host's own result under `<state>/security/`; `--last` prints counts from
+  it without any network read. It never exits 0 on a missing, old or partial
+  result.
 - The output is private. Never paste it into a public issue, PR, comment or
   commit message, and do not add a path that posts it to GitHub.
 - Exit 10 means something is open, 9 means it could not check everything, 0

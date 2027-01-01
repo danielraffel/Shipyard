@@ -112,3 +112,27 @@ A feature that GitHub says is off (Dependabot alerts disabled, code scanning
 not enabled, no analysis found) is saved as **not set up**, which is not an
 outage and is not retried. A plain "Not Found" or a refused permission is
 `unavailable`.
+
+## `shipyard security --last`
+
+```bash
+shipyard security --last                   # every saved repository
+shipyard security --last --repo O/A --json
+```
+
+Reads the saved files only and prints counts and age, never finding details.
+
+| Status | Meaning |
+|---|---|
+| `open` | something was open |
+| `clear` | every source read, nothing open |
+| `incomplete` | nothing open in what was read, and not everything was read |
+| `stale` | older than three days, or dated in the future |
+| `missing` | nothing saved yet |
+| `unreadable` | the saved file cannot be used |
+| `not_listed` | not one of the repositories this host gathers |
+
+Exit 10 when something was open at the last gather (however old), 0 only when
+every repository is `clear`, 9 otherwise. A host that has not opted in prints
+one line and exits 9; `--json` has `opted_in: false`, which a caller that wants
+to stay silent there should test.
