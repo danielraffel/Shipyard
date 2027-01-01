@@ -11,17 +11,20 @@
 //! read has no item list at all, so it cannot be mistaken for an empty one.
 //!
 //! The results describe unfixed problems and some repositories are public, so
-//! the report goes to standard output and nowhere else. Nothing here writes to
-//! GitHub.
+//! the report goes to standard output, or to a file only its owner can read. Nothing here writes to GitHub.
 
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 
 pub mod gather;
 pub mod render;
+pub mod saved;
 pub mod scans;
+pub mod schedule;
 pub mod transport;
 
+#[cfg(test)]
+mod saved_tests;
 #[cfg(test)]
 mod tests;
 
@@ -222,25 +225,25 @@ impl RepoReport {
     /// unreviewed advisories.
     #[must_use]
     pub fn open_count(&self) -> usize {
-        self.dependabot.items().len()
-            + self
-                .code_scanning
-                .items()
-                .iter()
-                .map(|group| group.alerts.len())
-                .sum::<usize>()
-            + self
-                .scans
-                .items()
-                .iter()
-                .filter(|scan| scan.status != scans::ScanStatus::Ok)
-                .count()
-            + self
-                .known_vulnerabilities
+        self.open_by_source().iter().sum()
+    }
+
+    /// [`Self::open_count`] for Dependabot, code scanning, scan health and
+    /// pinned sources, in that order.
+    #[must_use]
+    pub fn open_by_source(&self) -> [usize; 4] {
+        let alerts = |group: &RuleGroup| group.alerts.len();
+        let unhealthy = |scan: &&scans::ScanConfig| scan.status != scans::ScanStatus::Ok;
+        [
+            self.dependabot.items().len(),
+            self.code_scanning.items().iter().map(alerts).sum(),
+            self.scans.items().iter().filter(unhealthy).count(),
+            self.known_vulnerabilities
                 .items()
                 .iter()
                 .map(|pin| pin.open.len())
-                .sum::<usize>()
+                .sum(),
+        ]
     }
 
     /// Whether every source was read to the end.

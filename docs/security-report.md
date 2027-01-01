@@ -80,7 +80,8 @@ which is empty.
 Each source of each repository is `ok`, `partial` or `unavailable`, with the
 reason. An unavailable source has `items: null`, never an empty list.
 Dependabot or code scanning being disabled, a missing App permission and "no
-analysis found" are all `unavailable`. A missing manifest is `ok` with a note.
+analysis found" are all `unavailable` here (the saved result tells the disabled
+cases apart). A missing manifest is `ok` with a note.
 
 | Exit | Meaning |
 |---|---|
@@ -88,3 +89,14 @@ analysis found" are all `unavailable`. A missing manifest is `ok` with a note.
 | 10 | something is open (`complete` says whether everything was read) |
 | 9 | nothing open was found, but a source was unavailable or partial |
 | 1 | the command could not run (no repository, bad slug, no fleet list, window not longer than the stale age) |
+
+## Saved results
+
+A result can be kept in `<state>/security/<owner>__<repo>.json`, readable by the
+owner only. It holds the full report, so treat it as private. Nothing runs the
+gather that writes it yet.
+
+A feature that GitHub says is off (Dependabot alerts disabled, code scanning
+not enabled, no analysis found) is saved as **not set up**, which is not an
+outage and is not retried. A plain "Not Found" or a refused permission is
+`unavailable`.
