@@ -16,14 +16,10 @@ use super::scans::ScanStatus;
 use super::{RepoReport, clean};
 use crate::relay::config::{Address, Mode, RelayConfig};
 
-/// A code-scanning configuration.
+/// A code-scanning configuration, by [`super::scans::ScanConfig::identity`]:
+/// a hash, so no value GitHub sent is kept.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct ScanKey {
-    tool: String,
-    analysis_key: String,
-    category: String,
-    environment: String,
-}
+pub struct ScanKey(String);
 
 /// What makes one finding the same finding on the next read.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -85,12 +81,7 @@ pub(crate) fn findings(report: &RepoReport) -> (BTreeSet<FindingId>, BTreeSet<Sc
         }
     }
     for scan in report.scans.items() {
-        let key = ScanKey {
-            tool: scan.tool.clone(),
-            analysis_key: scan.analysis_key.clone(),
-            category: scan.category.clone(),
-            environment: scan.environment.clone(),
-        };
+        let key = ScanKey(scan.identity.clone());
         if scan.status == ScanStatus::Ok {
             healthy.insert(key);
         } else {
