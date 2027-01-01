@@ -3,7 +3,10 @@
 use std::io::{self, Write};
 
 use super::scans::ScanStatus;
-use super::{RepoReport, Report, Source, SourceState};
+use super::{PinStatus, RepoReport, Report, Source, SourceState};
+
+/// Unchecked pins named before the rest are only counted.
+const NAMED_UNCHECKED: usize = 5;
 
 fn heading<T>(out: &mut dyn Write, title: &str, source: &Source<T>) -> io::Result<()> {
     let state = match source.state {
@@ -23,7 +26,7 @@ fn repository(out: &mut dyn Write, repo: &RepoReport) -> io::Result<()> {
     dependabot(out, repo)?;
     code_scanning(out, repo)?;
     scan_health(out, repo)?;
-    Ok(())
+    pinned_sources(out, repo)
 }
 
 fn dependabot(out: &mut dyn Write, repo: &RepoReport) -> io::Result<()> {
@@ -115,6 +118,76 @@ fn scan_health(out: &mut dyn Write, repo: &RepoReport) -> io::Result<()> {
     Ok(())
 }
 
+fn pinned_sources(out: &mut dyn Write, repo: &RepoReport) -> io::Result<()> {
+    heading(out, "Pinned sources (OSV)", &repo.known_vulnerabilities)?;
+    if let Some(pins) = &repo.known_vulnerabilities.items {
+        let count = |status: PinStatus| pins.iter().filter(|pin| pin.status == status).count();
+        writeln!(
+            out,
+            "    {} pins: {} with advisories, {} reviewed only, {} no advisory found, {} not \
+             checked, {} lookup failed, {} first party skipped",
+            pins.len(),
+            count(PinStatus::AdvisoryFound),
+            count(PinStatus::ReviewedOnly),
+            count(PinStatus::NoAdvisoryFound),
+            count(PinStatus::NotChecked),
+            count(PinStatus::LookupFailed),
+            count(PinStatus::SkippedFirstParty),
+        )?;
+        for pin in pins {
+            for advisory in &pin.open {
+                writeln!(
+                    out,
+                    "    {} {}: {} {}",
+                    pin.name, pin.version, advisory.id, advisory.summary
+                )?;
+            }
+            for advisory in &pin.reviewed {
+                writeln!(
+                    out,
+                    "    {} {}: {} reviewed: {}",
+                    pin.name,
+                    pin.version,
+                    advisory.id,
+                    advisory.reviewed_reason.as_deref().unwrap_or_default()
+                )?;
+            }
+            // A note on a checked pin is a failed lookup, even when another
+            // lookup of the same pin found something.
+            if let (Some(note), false) = (&pin.note, pin.status == PinStatus::NotChecked) {
+                writeln!(
+                    out,
+                    "    {} {}: lookup failed: {}",
+                    pin.name, pin.version, note
+                )?;
+            }
+        }
+        // One line: most are pin kinds OSV cannot answer for, and `--json`
+        // carries the reason for each.
+        let unchecked: Vec<String> = pins
+            .iter()
+            .filter(|pin| pin.status == PinStatus::NotChecked)
+            .map(|pin| format!("{} {}", pin.name, pin.version))
+            .collect();
+        if !unchecked.is_empty() {
+            let shown = &unchecked[..unchecked.len().min(NAMED_UNCHECKED)];
+            let more = unchecked.len() - shown.len();
+            let tail = if more > 0 {
+                format!("; and {more} more (--json lists them)")
+            } else {
+                String::new()
+            };
+            writeln!(
+                out,
+                "    not checked ({}): {}{tail}",
+                unchecked.len(),
+                shown.join("; ")
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// Write the report for a person.
 ///
 /// # Errors
@@ -122,23 +195,17 @@ fn scan_health(out: &mut dyn Write, repo: &RepoReport) -> io::Result<()> {
 /// The writer's.
 pub fn write_human(out: &mut dyn Write, report: &Report) -> io::Result<()> {
     writeln!(out, "{}", report.notice)?;
-    writeln!(
-        out,
-        "Covers {} only. NOT checked: {}.",
-        report.covers.join(", "),
-        report.not_covered.join(", ")
-    )?;
     for repo in &report.repos {
         repository(out, repo)?;
     }
     writeln!(
         out,
-        "\n{} open finding(s); {}. Scans are stale after {} days.",
+        "\n{} open finding(s); {}. Scans are stale after {} days. OSV coverage is incomplete.",
         report.open,
         if report.complete {
-            "every covered source was read"
+            "every source was read"
         } else {
-            "NOT every covered source was fully read, so there may be more"
+            "NOT every source was fully read, so there may be more"
         },
         report.stale_days
     )

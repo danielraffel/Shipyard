@@ -20,13 +20,12 @@ Reads use the App credential Shipyard is configured with.
 
 ## Sources
 
-**This version reads code-scanning alerts, scan health and Dependabot alerts only.** It does not check pinned sources: the output says so, `--json` lists them in `not_covered`, and exit 0 means only that nothing is open in what was read.
-
 | Source | Read | Reports |
 |---|---|---|
 | Dependabot | open alerts | package, manifest, severity, first patched version, number, URL |
 | Code scanning | open alerts | grouped by rule: number, severity, path, age, URL |
 | Scan health | analyses of the default branch | configurations that are broken, stale, or retired or stale |
+| Pinned sources | `tools/deps/manifest.json` on the default branch, looked up in [OSV](https://osv.dev) | advisories per pin |
 
 ### Scan health
 
@@ -48,16 +47,36 @@ for longer than that are not listed. Records on that last page are judged even
 when they are older. If `--max-analysis-pages` (30 pages of 100) runs out before
 the window is covered, the source is `partial` and says how far back it read.
 
+### Pinned sources
+
+A commit pin is looked up by commit; a `git-tag` or `github_release` pin by tag
+and repository (and by commit too when the row has one). A `git-branch` row is
+looked up when its `version` is a full commit. Other floating refs, URL
+snapshots and `kind: none` rows are **not checked**. Repositories owned by
+`Generous-Corp` or `danielraffel` are skipped and never sent to OSV.
+
+OSV coverage is incomplete, including for some versions known to lack security
+fixes. An empty answer is reported as **no advisory found**, which is not a
+statement that the pin is safe.
+
+An advisory that has been assessed can be recorded on its manifest row. It is
+then listed as reviewed instead of open. `id` matches the OSV id or an alias,
+and an entry without a reason is ignored.
+
+```json
+"advisories_reviewed": [{"id": "CVE-2030-0001", "reason": "the affected feature is not built"}]
+```
+
 ## States and exit codes
 
-Each covered source of each repository is `ok`, `partial` or `unavailable`, with the
+Each source of each repository is `ok`, `partial` or `unavailable`, with the
 reason. An unavailable source has `items: null`, never an empty list.
-Dependabot or code scanning being disabled, a missing App permission and "no analysis
-found" are all `unavailable`.
+Dependabot or code scanning being disabled, a missing App permission and "no
+analysis found" are all `unavailable`. A missing manifest is `ok` with a note.
 
 | Exit | Meaning |
 |---|---|
-| 0 | nothing open and every covered source read |
+| 0 | nothing open and every source read |
 | 10 | something is open (`complete` says whether everything was read) |
-| 9 | nothing open was found, but a covered source was unavailable or partial |
+| 9 | nothing open was found, but a source was unavailable or partial |
 | 1 | the command could not run (no repository, bad slug, no fleet list, window not longer than the stale age) |

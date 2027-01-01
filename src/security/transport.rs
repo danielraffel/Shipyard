@@ -1,4 +1,4 @@
-//! GitHub reads through Shipyard's App client.
+//! The two outside reads: GitHub through Shipyard's App client, and OSV.
 
 use std::time::Duration;
 
@@ -7,7 +7,11 @@ use serde_json::Value;
 use crate::cloud::GitHubActions;
 
 const GITHUB_API: &str = "https://api.github.com/";
+const OSV_QUERY: &str = "https://api.osv.dev/v1/query";
 const READ_TIMEOUT: Duration = Duration::from_mins(1);
+const OSV_TIMEOUT: Duration = Duration::from_secs(30);
+const OSV_MAX_BODY: u64 = 16 * 1024 * 1024;
+
 /// One GitHub response.
 #[derive(Clone, Debug, Default)]
 pub struct Page {
@@ -37,10 +41,20 @@ impl std::fmt::Display for ReadError {
 
 /// Read one GitHub API path.
 pub trait GitHubRead {
+    /// `raw` asks for a file's contents rather than its JSON description.
+    ///
     /// # Errors
     ///
     /// Any response that is not a success.
-    fn get(&self, path: &str) -> Result<Page, ReadError>;
+    fn get(&self, path: &str, raw: bool) -> Result<Page, ReadError>;
+}
+
+/// Post one OSV query.
+pub trait OsvQuery {
+    /// # Errors
+    ///
+    /// Any transport, status or parse failure.
+    fn query(&self, body: &Value) -> Result<Value, String>;
 }
 
 /// `gh api -i` through the configured App credential.
@@ -50,8 +64,13 @@ pub struct GhReader {
 }
 
 impl GitHubRead for GhReader {
-    fn get(&self, path: &str) -> Result<Page, ReadError> {
-        let args = vec!["api".to_owned(), "-i".to_owned(), path.to_owned()];
+    fn get(&self, path: &str, raw: bool) -> Result<Page, ReadError> {
+        let mut args = vec!["api".to_owned(), "-i".to_owned()];
+        if raw {
+            args.push("-H".to_owned());
+            args.push("Accept: application/vnd.github.raw+json".to_owned());
+        }
+        args.push(path.to_owned());
         let transport = |message: String| ReadError {
             status: None,
             message,
@@ -115,4 +134,29 @@ fn next_link(header: &str) -> Option<&str> {
         rel.contains("rel=\"next\"")
             .then(|| url.trim().trim_start_matches('<').trim_end_matches('>'))
     })
+}
+
+/// OSV over HTTPS. Sends only the query body.
+pub struct OsvHttp;
+
+impl OsvQuery for OsvHttp {
+    fn query(&self, body: &Value) -> Result<Value, String> {
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(OSV_TIMEOUT))
+            .user_agent("shipyard")
+            .build()
+            .into();
+        let mut response = agent
+            .post(OSV_QUERY)
+            .header("Content-Type", "application/json")
+            .send(body.to_string())
+            .map_err(|error| error.to_string())?;
+        let text = response
+            .body_mut()
+            .with_config()
+            .limit(OSV_MAX_BODY)
+            .read_to_string()
+            .map_err(|error| error.to_string())?;
+        serde_json::from_str(&text).map_err(|error| error.to_string())
+    }
 }

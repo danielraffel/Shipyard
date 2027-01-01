@@ -662,16 +662,16 @@ pub(super) enum Command {
     /// Open security findings, printed locally. Read-only.
     ///
     /// For each repository: open Dependabot alerts, open code-scanning alerts,
-    /// and code scans that are failing or have stopped reporting. Pinned
-    /// sources are NOT checked.
+    /// code scans that are failing or have stopped reporting, and OSV lookups
+    /// for the pinned sources in `tools/deps/manifest.json` on the default
+    /// branch. OSV coverage is incomplete: "no advisory found" is not "safe".
     ///
     /// The results are unfixed problems. Do not paste them into a public
     /// issue, pull request, comment or commit message. Nothing is posted to
     /// GitHub.
     ///
-    /// Exit 0 nothing open and every covered source read, 10 something open,
-    /// 9 nothing open was found but a covered source was unavailable or only
-    /// partly read.
+    /// Exit 0 nothing open and every source read, 10 something open, 9 nothing
+    /// open was found but a source was unavailable or only partly read.
     Security {
         /// OWNER/REPO; repeat for several. Defaults to the `origin` remote.
         #[arg(long = "repo", value_name = "OWNER/REPO")]

@@ -1,5 +1,6 @@
-//! Every repository and alert here is invented.
+//! Every repository, alert and advisory here is invented.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
@@ -7,8 +8,10 @@ use serde_json::{Value, json};
 
 use super::gather::{Options, repository};
 use super::scans::{ScanStatus, classify};
-use super::transport::{GitHubRead, Page, ReadError, parse_response};
-use super::{EXIT_SECURITY_OPEN, EXIT_SECURITY_UNKNOWN, RepoReport, Report, SourceState, render};
+use super::transport::{GitHubRead, OsvQuery, Page, ReadError, parse_response};
+use super::{
+    EXIT_SECURITY_OPEN, EXIT_SECURITY_UNKNOWN, PinStatus, RepoReport, Report, SourceState, render,
+};
 
 const REPO: &str = "example/widget";
 const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -67,7 +70,7 @@ impl FakeGitHub {
 }
 
 impl GitHubRead for FakeGitHub {
-    fn get(&self, path: &str) -> Result<Page, ReadError> {
+    fn get(&self, path: &str, _raw: bool) -> Result<Page, ReadError> {
         self.0.get(path).cloned().unwrap_or_else(|| {
             Err(ReadError {
                 status: Some(404),
@@ -77,10 +80,39 @@ impl GitHubRead for FakeGitHub {
     }
 }
 
+struct FakeOsv<F: Fn(&Value) -> Result<Value, String>> {
+    answer: F,
+    asked: RefCell<Vec<Value>>,
+}
+
+impl<F: Fn(&Value) -> Result<Value, String>> FakeOsv<F> {
+    fn new(answer: F) -> Self {
+        Self {
+            answer,
+            asked: RefCell::new(Vec::new()),
+        }
+    }
+}
+
+impl<F: Fn(&Value) -> Result<Value, String>> OsvQuery for FakeOsv<F> {
+    fn query(&self, body: &Value) -> Result<Value, String> {
+        self.asked.borrow_mut().push(body.clone());
+        (self.answer)(body)
+    }
+}
+
+type Answer = fn(&Value) -> Result<Value, String>;
+
+fn silent_osv() -> FakeOsv<Answer> {
+    FakeOsv::new(|_| Ok(json!({})))
+}
+
 const META: &str = "repos/example/widget";
 const DEPENDABOT: &str = "repos/example/widget/dependabot/alerts?state=open&per_page=100";
 const ALERTS: &str = "repos/example/widget/code-scanning/alerts?state=open&per_page=100";
 const ANALYSES: &str = "repos/example/widget/code-scanning/analyses?ref=refs%2Fheads%2Fmain&sort=created&direction=desc&per_page=100";
+const MANIFEST: &str = "repos/example/widget/contents/tools/deps/manifest.json?ref=main";
+
 fn analysis(category: &str, created_at: &str, error: &str) -> Value {
     json!({
         "tool": {"name": "Scanner"},
@@ -94,7 +126,7 @@ fn analysis(category: &str, created_at: &str, error: &str) -> Value {
     })
 }
 
-/// A repository with every covered source readable and nothing open.
+/// A repository with every source readable and nothing open.
 fn quiet() -> FakeGitHub {
     FakeGitHub::default()
         .ok(META, &json!({"default_branch": "main"}))
@@ -106,8 +138,8 @@ fn quiet() -> FakeGitHub {
         )
 }
 
-fn read(github: &FakeGitHub) -> RepoReport {
-    repository(github, REPO, &options())
+fn read(github: &FakeGitHub, osv: &dyn OsvQuery) -> RepoReport {
+    repository(github, osv, REPO, &options())
 }
 
 fn report(repo: RepoReport) -> Report {
@@ -122,7 +154,7 @@ fn human(report: &Report) -> String {
 
 #[test]
 fn a_quiet_repository_exits_zero() {
-    let report = report(read(&quiet()));
+    let report = report(read(&quiet(), &silent_osv()));
     assert!(report.complete, "{}", human(&report));
     assert_eq!(report.open, 0);
     assert_eq!(report.exit_code(), 0);
@@ -135,7 +167,7 @@ fn an_unreadable_source_is_not_reported_as_zero() {
         403,
         "Dependabot alerts are disabled for this repository.",
     );
-    let report = report(read(&github));
+    let report = report(read(&github, &silent_osv()));
     let source = &report.repos[0].dependabot;
     assert_eq!(source.state, SourceState::Unavailable);
     assert!(source.items.is_none());
@@ -153,9 +185,12 @@ fn an_unreadable_source_is_not_reported_as_zero() {
 
 #[test]
 fn an_unreadable_repository_checks_nothing() {
-    let report = report(read(&FakeGitHub::default()));
+    let report = report(read(&FakeGitHub::default(), &silent_osv()));
     assert_eq!(report.exit_code(), EXIT_SECURITY_UNKNOWN);
-    assert_eq!(report.repos[0].scans.state, SourceState::Unavailable);
+    assert_eq!(
+        report.repos[0].known_vulnerabilities.state,
+        SourceState::Unavailable
+    );
 }
 
 #[test]
@@ -170,7 +205,7 @@ fn open_findings_win_over_an_unreadable_source() {
             "html_url": "https://example.invalid/4",
         }]),
     );
-    let report = report(read(&github));
+    let report = report(read(&github, &silent_osv()));
     assert_eq!(report.exit_code(), EXIT_SECURITY_OPEN);
     assert!(!report.complete);
     let alert = &report.repos[0].dependabot.items.as_ref().expect("read")[0];
@@ -196,7 +231,7 @@ fn code_alerts_are_grouped_by_rule_across_pages() {
             "next",
         )
         .ok("next", &json!([alert(3, "r/one")]));
-    let report = report(read(&github));
+    let report = report(read(&github, &silent_osv()));
     let groups = report.repos[0].code_scanning.items.as_ref().expect("read");
     assert_eq!(groups.len(), 2);
     assert_eq!(groups[0].alerts.len(), 2);
@@ -218,7 +253,7 @@ fn a_page_limit_is_reported_and_is_not_complete() {
             &json!([analysis("/language:a", "2030-06-29T00:00:00Z", "")]),
             "third",
         );
-    let report = report(read(&github));
+    let report = report(read(&github, &silent_osv()));
     let scans = &report.repos[0].scans;
     assert_eq!(scans.state, SourceState::Partial);
     let detail = scans.detail.as_deref().expect("detail");
@@ -235,7 +270,7 @@ fn a_failed_later_page_keeps_what_was_read_as_partial() {
     let github = quiet()
         .page(DEPENDABOT, &json!([{"number": 1}]), "second")
         .fail("second", 500, "boom");
-    let report = report(read(&github));
+    let report = report(read(&github, &silent_osv()));
     let source = &report.repos[0].dependabot;
     assert_eq!(source.state, SourceState::Partial);
     assert_eq!(source.items.as_ref().map(Vec::len), Some(1));
@@ -298,10 +333,145 @@ fn a_leg_that_failed_minutes_before_its_sibling_is_broken_not_retired() {
 
 #[test]
 fn no_analysis_is_unavailable() {
-    let empty = read(&quiet().ok(ANALYSES, &json!([])));
+    let empty = read(&quiet().ok(ANALYSES, &json!([])), &silent_osv());
     assert_eq!(empty.scans.state, SourceState::Unavailable);
-    let missing = read(&quiet().fail(ANALYSES, 404, "no analysis found"));
+    let missing = read(
+        &quiet().fail(ANALYSES, 404, "no analysis found"),
+        &silent_osv(),
+    );
     assert_eq!(missing.scans.state, SourceState::Unavailable);
+}
+
+fn manifest(rows: &Value) -> FakeGitHub {
+    quiet().ok(MANIFEST, &json!({"dependencies": rows}))
+}
+
+fn row(name: &str, repository: &str, upstream: &Value) -> Value {
+    json!({"name": name, "version": "1.0", "repository": repository, "upstream": upstream})
+}
+
+#[test]
+fn pins_are_looked_up_by_commit_or_tag_and_first_party_never_leaves() {
+    let github = manifest(&json!([
+        row(
+            "by-commit",
+            "https://github.com/other/c.git",
+            &json!({"kind": "git-commit", "ref": COMMIT})
+        ),
+        row(
+            "by-tag",
+            "https://github.com/other/t.git",
+            &json!({"kind": "git-tag", "ref": "v1.0"})
+        ),
+        row(
+            "floating",
+            "https://github.com/other/f.git",
+            &json!({"kind": "git-branch", "ref": "main"})
+        ),
+        row(
+            "ours",
+            "https://github.com/Generous-Corp/x.git",
+            &json!({"kind": "git-tag", "ref": "v1"})
+        ),
+        row(
+            "mine",
+            "https://github.com/danielraffel/y",
+            &json!({"kind": "git-commit", "ref": COMMIT})
+        ),
+    ]));
+    let osv = silent_osv();
+    let report = report(read(&github, &osv));
+    let pins = report.repos[0]
+        .known_vulnerabilities
+        .items
+        .as_ref()
+        .expect("read");
+    let status: Vec<_> = pins.iter().map(|pin| pin.status).collect();
+    assert_eq!(
+        status,
+        [
+            PinStatus::NoAdvisoryFound,
+            PinStatus::NoAdvisoryFound,
+            PinStatus::NotChecked,
+            PinStatus::SkippedFirstParty,
+            PinStatus::SkippedFirstParty,
+        ]
+    );
+    assert_eq!(
+        *osv.asked.borrow(),
+        [
+            json!({"commit": COMMIT}),
+            json!({"version": "v1.0", "package": {"name": "https://github.com/other/t", "ecosystem": "GIT"}}),
+        ]
+    );
+    let page = human(&report).to_lowercase();
+    assert!(page.contains("no advisory found"));
+    assert!(page.contains("not checked (1): floating 1.0\n"), "{page}");
+    assert!(!page.contains("clean") && !page.contains(" safe"), "{page}");
+}
+
+#[test]
+fn a_reviewed_advisory_is_shown_but_not_open() {
+    let mut reviewed = row(
+        "lib",
+        "https://github.com/other/c.git",
+        &json!({"kind": "git-commit", "ref": COMMIT}),
+    );
+    reviewed["advisories_reviewed"] = json!([
+        {"id": "CVE-2030-1", "reason": "feature not built"},
+        {"id": "OSV-2", "reason": "  "},
+    ]);
+    let github = manifest(&json!([reviewed]));
+    // The first is matched through an alias; the second has no reason.
+    let osv = FakeOsv::new(|body| {
+        Ok(if body.get("page_token").is_none() {
+            json!({"vulns": [{"id": "OSV-1", "aliases": ["CVE-2030-1"]}], "next_page_token": "p2"})
+        } else {
+            json!({"vulns": [{"id": "OSV-2"}]})
+        })
+    });
+    let report = report(read(&github, &osv));
+    let pin = &report.repos[0]
+        .known_vulnerabilities
+        .items
+        .as_ref()
+        .expect("read")[0];
+    assert_eq!(pin.reviewed.len(), 1);
+    assert_eq!(pin.reviewed[0].id, "OSV-1");
+    assert_eq!(pin.open.len(), 1);
+    assert_eq!(pin.open[0].id, "OSV-2");
+    assert_eq!(report.open, 1);
+}
+
+#[test]
+fn a_failed_lookup_is_partial_and_never_no_advisory_found() {
+    let github = manifest(&json!([row(
+        "lib",
+        "https://github.com/other/c.git",
+        &json!({"kind": "git-commit", "ref": COMMIT}),
+    )]));
+    let report = report(read(
+        &github,
+        &FakeOsv::new(|_| Err("timed out".to_owned())),
+    ));
+    let source = &report.repos[0].known_vulnerabilities;
+    assert_eq!(source.state, SourceState::Partial);
+    assert_eq!(
+        source.items.as_ref().expect("read")[0].status,
+        PinStatus::LookupFailed
+    );
+    assert_eq!(report.exit_code(), EXIT_SECURITY_UNKNOWN);
+}
+
+#[test]
+fn an_unreadable_manifest_is_unavailable_but_an_absent_one_is_not() {
+    let absent = read(&quiet(), &silent_osv());
+    assert_eq!(absent.known_vulnerabilities.state, SourceState::Ok);
+    let forbidden = read(&quiet().fail(MANIFEST, 403, "denied"), &silent_osv());
+    assert_eq!(
+        forbidden.known_vulnerabilities.state,
+        SourceState::Unavailable
+    );
 }
 
 #[test]
@@ -337,9 +507,58 @@ fn remote_text_cannot_carry_tokens_or_terminal_escapes() {
         401,
         "bad token ghs_abcdefghijklmnopqrstuvwxyz \u{1b}[2J",
     );
-    let page = human(&report(read(&github)));
+    let page = human(&report(read(&github, &silent_osv())));
     assert!(!page.contains("ghs_"), "{page}");
     assert!(!page.contains('\u{1b}'), "{page}");
+}
+
+#[test]
+fn a_branch_pin_is_looked_up_only_when_its_version_is_a_commit() {
+    let mut pinned = row(
+        "pinned",
+        "https://github.com/other/p.git",
+        &json!({"kind": "git-branch", "ref": "dev"}),
+    );
+    pinned["version"] = json!(COMMIT);
+    let mut archive = row(
+        "archive",
+        "https://github.com/other/a.git",
+        &json!({"kind": "url-snapshot", "ref": "https://example.invalid/a.tgz"}),
+    );
+    archive["version"] = json!(COMMIT);
+    let osv = silent_osv();
+    let report = report(read(&manifest(&json!([pinned, archive])), &osv));
+    let pins = report.repos[0]
+        .known_vulnerabilities
+        .items
+        .as_ref()
+        .expect("read");
+    assert_eq!(pins[0].status, PinStatus::NoAdvisoryFound);
+    assert_eq!(pins[1].status, PinStatus::NotChecked);
+    assert_eq!(*osv.asked.borrow(), [json!({"commit": COMMIT})]);
+}
+
+#[test]
+fn a_failed_second_lookup_is_named_even_when_the_first_found_something() {
+    let github = manifest(&json!([row(
+        "lib",
+        "https://github.com/other/t.git",
+        &json!({"kind": "git-tag", "ref": "v1.0", "commit": COMMIT}),
+    )]));
+    let osv = FakeOsv::new(|body| {
+        if body.get("commit").is_some() {
+            Ok(json!({"vulns": [{"id": "OSV-9"}]}))
+        } else {
+            Err("timed out".to_owned())
+        }
+    });
+    let report = report(read(&github, &osv));
+    assert_eq!(
+        report.repos[0].known_vulnerabilities.state,
+        SourceState::Partial
+    );
+    let page = human(&report);
+    assert!(page.contains("lib 1.0: lookup failed: timed out"), "{page}");
 }
 
 #[test]
@@ -359,7 +578,7 @@ fn a_covered_history_window_is_complete_although_more_pages_exist() {
             ]),
             "third",
         );
-    let report = report(read(&github));
+    let report = report(read(&github, &silent_osv()));
     let scans = &report.repos[0].scans;
     assert_eq!(scans.state, SourceState::Ok, "{:?}", scans.detail);
     assert_eq!(
@@ -380,7 +599,7 @@ fn a_configuration_silent_inside_the_window_still_shows() {
         ]),
         "second",
     );
-    let report = report(read(&github));
+    let report = report(read(&github, &silent_osv()));
     let configs = report.repos[0].scans.items.as_ref().expect("read");
     let status: Vec<_> = configs.iter().map(|scan| scan.status).collect();
     // The record older than the window was read, so it is judged too.
@@ -395,9 +614,21 @@ fn a_configuration_silent_inside_the_window_still_shows() {
 }
 
 #[test]
-fn sources_not_covered_are_said() {
-    let report = report(read(&quiet()));
+fn many_unchecked_pins_are_counted_and_only_some_named() {
+    let rows: Vec<Value> = (1..=8)
+        .map(|n| {
+            row(
+                &format!("pin{n}"),
+                "https://example.invalid/x",
+                &json!({"kind": "none"}),
+            )
+        })
+        .collect();
+    let report = report(read(&manifest(&json!(rows)), &silent_osv()));
     let page = human(&report);
-    assert!(page.contains("NOT checked: pinned sources."), "{page}");
-    assert!(page.contains("every covered source was read"), "{page}");
+    assert!(page.contains("not checked (8): pin1 1.0;"), "{page}");
+    assert!(page.contains("and 3 more"), "{page}");
+    assert!(!page.contains("pin6"), "{page}");
+    let json = serde_json::to_string(&report).expect("json");
+    assert!(json.contains("pin8"));
 }

@@ -12,7 +12,7 @@ use crate::config::LoadedConfig;
 use crate::identity::RuntimeMode;
 use crate::landability::gate;
 use crate::security::gather::{self, Options};
-use crate::security::transport::GhReader;
+use crate::security::transport::{GhReader, OsvHttp};
 use crate::security::{Report, render};
 
 /// Parsed command line.
@@ -97,7 +97,7 @@ pub(super) fn security_command<W: Write>(
             let reader = GhReader {
                 actions: GitHubActions::from_loaded_config(cwd, &config).with_repo_override(repo),
             };
-            gather::repository(&reader, repo, &options)
+            gather::repository(&reader, &OsvHttp, repo, &options)
         })
         .collect();
     let report = Report::new(options.now, options.stale_days, reports);
