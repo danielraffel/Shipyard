@@ -97,9 +97,49 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked --bin shipyard
 
+      # The pinned pytest needs Python >= 3.10, and a self-hosted Mac's
+      # `python3` may be Apple's 3.9. Hosted legs download an interpreter;
+      # self-hosted legs use an installed one, because setup-python's macOS
+      # builds expect the hosted /Users/runner tool cache.
+      - name: Set up Python
+        id: python
+        if: runner.environment == 'github-hosted'
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.12'
+          update-environment: false
+
       - name: Install pinned pytest
+        env:
+          # First match wins. Homebrew paths are absolute because a runner's
+          # PATH may omit them.
+          PYTHON_CANDIDATES: >-
+            ${{ steps.python.outputs.python-path }}
+            /opt/homebrew/bin/python3.14
+            /opt/homebrew/bin/python3.13
+            /opt/homebrew/bin/python3.12
+            /opt/homebrew/bin/python3.11
+            /opt/homebrew/bin/python3.10
+            /usr/local/bin/python3.14
+            /usr/local/bin/python3.13
+            /usr/local/bin/python3.12
+            /usr/local/bin/python3.11
+            /usr/local/bin/python3.10
+            python3
         run: |
-          python3 -m venv .venv-sandbox
+          python=""
+          for candidate in $PYTHON_CANDIDATES; do
+            if "$candidate" -c 'import sys; sys.exit(sys.version_info < (3, 10))' 2>/dev/null; then
+              python="$candidate"
+              break
+            fi
+          done
+          if [ -z "$python" ]; then
+            echo "::error::Sandbox E2E needs Python >= 3.10 and found none on this runner. Tried: $PYTHON_CANDIDATES" >&2
+            exit 1
+          fi
+          echo "Using $python ($("$python" --version))"
+          "$python" -m venv --clear .venv-sandbox
           .venv-sandbox/bin/python -m pip install --require-hashes \
             -r tools/sandbox-e2e/requirements.txt
 

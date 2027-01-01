@@ -536,8 +536,13 @@ class CiMatrixTests(unittest.TestCase):
             workflow = (root / relative).read_text(encoding="utf-8")
             self.assertEqual(workflow.count("uses: Swatinem/rust-cache@"), expected)
             self.assertEqual(workflow.count(guarded_save), expected)
+            # Bound to the cache step: other steps may share the condition.
             self.assertEqual(
-                workflow.count("if: runner.environment == 'github-hosted'"), expected
+                workflow.count(
+                    "if: runner.environment == 'github-hosted'\n"
+                    "        uses: Swatinem/rust-cache@"
+                ),
+                expected,
             )
 
     def test_ci_runs_both_installer_shell_tests(self) -> None:
