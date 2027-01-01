@@ -312,6 +312,8 @@ pub mod route_shadow;
 pub mod runner_provision;
 /// Self-hosted runner watchdog detection logic.
 pub mod runner_watchdog;
+/// Read-only security findings report.
+pub mod security;
 /// Ship execution orchestration helpers.
 pub mod ship;
 /// Read-only orphan/liveness classification for in-flight ship states.
