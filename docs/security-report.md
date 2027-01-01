@@ -57,6 +57,9 @@ snapshots and `kind: none` rows are **not checked**. A lookup requires a
 recognized HTTPS repository URL. Repositories owned by
 `Generous-Corp` or `danielraffel` are skipped and never sent to OSV.
 
+After three failed requests in a row the rest of that repository's pins are not
+asked, and are reported as failed lookups.
+
 OSV coverage is incomplete, including for some versions known to lack security
 fixes. An empty answer is reported as **no advisory found**, which is not a
 statement that the pin is safe.
