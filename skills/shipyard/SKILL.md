@@ -357,6 +357,8 @@ the pins in `tools/deps/manifest.json` (`docs/security-report.md`).
 - Exit 10 means something is open, 9 means it could not check everything, 0
   means every source was read and nothing is open.
 - `unavailable` is not zero, and an OSV "no advisory found" is not "safe".
+- After three failed OSV requests in a row the rest of that repository's pins
+  are not asked; they are failed lookups, so the source reads `partial`.
 - Scan health covers `--history-days` (14) of analyses; a configuration silent
   for longer is not listed. It is `partial` only when the page limit runs out
   first.
