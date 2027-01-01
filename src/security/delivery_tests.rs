@@ -53,6 +53,7 @@ fn scans(status: Option<ScanStatus>) -> RepoReport {
         commit_sha: String::new(),
         error: None,
         warning: None,
+        identity: "leg".to_owned(),
     });
     RepoReport {
         scans: Source::read(scan.into_iter().collect(), None),
@@ -462,4 +463,28 @@ fn remind_days_is_read_from_config_and_defaults_to_seven() {
         read("[security.delivery]\nremind_days = 2\n"),
         Duration::days(2)
     );
+}
+
+#[test]
+fn a_healthy_leg_does_not_clear_a_broken_one_it_looks_like() {
+    let leg = |name: &str, error: &str| {
+        serde_json::json!({
+            "tool": {"name": "CodeQL"},
+            "environment": format!("{}{name}", "x".repeat(400)),
+            "created_at": "2030-07-01T10:00:00Z",
+            "error": error,
+        })
+    };
+    let records = [leg("linux", ""), leg("macos", "build failed")];
+    let (configs, _) = super::scans::classify(&records, start(), 7);
+    let answer = RepoReport {
+        scans: Source::read(configs, None),
+        ..report(0)
+    };
+    let mut host = Host::new();
+    assert!(host.day(&answer).is_some_and(|m| m.contains("scans 1")));
+    assert_eq!(host.day(&answer), None);
+    let path = saved::path(host.dir.path(), REPO).expect("path");
+    let kept = std::fs::read_to_string(path).expect("saved");
+    assert!(!kept.contains("macos"), "a raw value was saved");
 }
