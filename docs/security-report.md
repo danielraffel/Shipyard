@@ -97,12 +97,14 @@ without the network. Machine-global config, off by default:
 enabled = true
 repos = ["OWNER/REPO"]     # default: the repositories the daemon serves
 interval_hours = 24        # 1 to 168
+remind_days = 7            # 0 turns reminders off
 ```
 
 The running daemon asks every five minutes whether a repository is due. Each
 host gathers for itself. Intervals begin at an offset taken from the host name,
 so hosts do not all read at once. When a source was partial or unavailable the
-repository is read again after an hour, at most three times in one interval.
+repository is read again after an hour: at most three reads per gather interval
+(`interval_hours`), the first included.
 
 Results are kept in `<state>/security/<owner>__<repo>.json`, readable by the
 owner only. They hold the full report, so treat them as private.
@@ -132,6 +134,12 @@ no alert number, package, advisory id or URL.
   a row failed, including when it has never been read. It is reported again
   only after it has been read successfully and fails twice again. **Not set
   up** is reported once, at once.
+- The relay taking a message does not show that the lead read it. When findings
+  already told are still open `remind_days` after the last message it took, one
+  reminder gives the counts still open, and again every `remind_days`. Any other
+  message restarts the count. A reminder uses only a saved result less than three
+  days old, counts only what its latest read lists, and says when a source was
+  not fully read.
 - A failed send is retried at most once an hour from the saved result, without
   reading GitHub. `--last` shows the last error. A missing lead is an error;
   each repository gets its own message even when leads are shared.

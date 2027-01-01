@@ -50,6 +50,7 @@ pub(super) fn config(enabled: bool) -> DeliveryConfig {
         enabled,
         repos: vec![REPO.to_owned()],
         interval: Duration::hours(24),
+        remind: Duration::days(7),
     }
 }
 

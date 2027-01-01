@@ -65,6 +65,7 @@ struct Host {
     dir: tempfile::TempDir,
     relay: RelayConfig,
     owner: bool,
+    remind: Duration,
     refuse: bool,
     said: Vec<(String, String)>,
     tries: usize,
@@ -77,6 +78,7 @@ impl Host {
             dir: tempfile::tempdir().expect("dir"),
             relay: sending(),
             owner: true,
+            remind: Duration::days(7),
             refuse: false,
             said: Vec::new(),
             tries: 0,
@@ -108,6 +110,7 @@ impl Host {
         let route = Route {
             relay: &self.relay,
             owner: self.owner,
+            remind: self.remind,
         };
         let before = self.said.len();
         send_due(
@@ -241,6 +244,7 @@ fn only_the_owner_with_a_sending_relay_marks_anything_told() {
         let route = Route {
             relay: &host.relay,
             owner,
+            remind: host.remind,
         };
         assert_eq!(route.lead(REPO).err(), Some(reason));
     }
@@ -304,6 +308,7 @@ fn a_preview_says_what_would_happen_and_writes_nothing() {
         let route = Route {
             relay: &shadow,
             owner: true,
+            remind: Duration::zero(),
         };
         preview(dir, &route, answer, start()).expect("preview")
     };
@@ -324,4 +329,137 @@ fn a_preview_says_what_would_happen_and_writes_nothing() {
         "Example/Widget: nothing to send"
     );
     assert!(!dir.path().join("security").exists());
+}
+
+/// Gather daily and collect what was sent over `days`.
+fn days(host: &mut Host, answer: &RepoReport, days: usize) -> Vec<(usize, String)> {
+    (1..=days)
+        .filter_map(|day| host.day(answer).map(|message| (day, message)))
+        .collect()
+}
+
+/// A host whose lead was told of two findings and has heard nothing since.
+fn told() -> Host {
+    let mut host = Host::new();
+    assert!(host.day(&report(2)).is_some());
+    host
+}
+
+#[test]
+fn findings_still_open_are_mentioned_again_each_week() {
+    let mut host = told();
+    // Days here are 25 hours, so the seventh is the first past a week.
+    let said = days(&mut host, &report(2), 14);
+    assert_eq!(
+        said.iter().map(|(day, _)| *day).collect::<Vec<_>>(),
+        [7, 14]
+    );
+    assert_eq!(
+        said[0].1,
+        "shipyard-relay: security: Example/Widget: reminder, still open: Dependabot 2. \
+         Run `shipyard security --repo Example/Widget`."
+    );
+    assert!(!crate::relay::refuses_verdict_text(&said[0].1));
+}
+
+#[test]
+fn a_normal_message_restarts_the_week() {
+    let mut host = told();
+    assert!(days(&mut host, &report(2), 5).is_empty());
+    assert!(host.day(&report(3)).is_some());
+    assert!(days(&mut host, &report(3), 6).is_empty());
+    assert!(
+        host.day(&report(3))
+            .is_some_and(|m| m.contains("still open: Dependabot 3."))
+    );
+}
+
+#[test]
+fn only_findings_in_the_latest_read_are_counted() {
+    let mut host = told();
+    assert!(
+        days(&mut host, &report(1), 7)[0]
+            .1
+            .contains("still open: Dependabot 1.")
+    );
+    assert!(days(&mut host, &report(0), 21).is_empty());
+}
+
+#[test]
+fn an_old_saved_result_reminds_of_nothing() {
+    let mut host = told();
+    let gathered = host.now;
+    // The gathers stop; only send passes run.
+    host.now = gathered + Duration::days(8);
+    assert_eq!(host.send(), None);
+    host.remind = Duration::days(1);
+    host.now = gathered + Duration::days(3) + Duration::minutes(1);
+    assert_eq!(host.send(), None);
+    host.now = gathered + Duration::days(3);
+    assert!(host.send().is_some());
+}
+
+#[test]
+fn a_source_not_fully_read_is_not_counted_as_complete() {
+    let mut host = told();
+    // The second partial read is itself news; the week starts over from it.
+    let said = days(&mut host, &partly(1), 9);
+    assert_eq!(said.len(), 2, "{said:?}");
+    let reminder = &said.last().expect("reminder").1;
+    assert!(
+        reminder.contains("still open: Dependabot at least 1; not fully read: Dependabot."),
+        "{reminder}"
+    );
+    let gone = RepoReport {
+        dependabot: Source::unavailable("HTTP 502: Bad Gateway"),
+        ..report(0)
+    };
+    let said = days(&mut host, &gone, 7);
+    let reminder = &said.last().expect("reminder").1;
+    assert!(
+        reminder.contains("reminder, not fully read: Dependabot."),
+        "{reminder}"
+    );
+}
+
+#[test]
+fn zero_turns_reminders_off() {
+    let mut host = told();
+    host.remind = Duration::zero();
+    assert!(days(&mut host, &report(2), 30).is_empty());
+}
+
+#[test]
+fn a_failed_reminder_keeps_the_hourly_backoff() {
+    let mut host = told();
+    host.refuse = true;
+    assert!(days(&mut host, &report(2), 7).is_empty());
+    let (tries, failed) = (host.tries, host.now);
+    host.now = failed + Duration::minutes(59);
+    host.send();
+    assert_eq!(host.tries, tries);
+    host.now = failed + Duration::minutes(60);
+    host.refuse = false;
+    assert!(host.send().is_some_and(|m| m.contains("reminder")));
+}
+
+#[test]
+fn remind_days_is_read_from_config_and_defaults_to_seven() {
+    let dir = tempfile::tempdir().expect("dir");
+    let read = |text: &str| {
+        std::fs::write(dir.path().join("config.toml"), text).expect("write");
+        let config =
+            crate::config::LoadedConfig::load_machine_global_from_dir(dir.path().to_path_buf())
+                .expect("config");
+        super::schedule::DeliveryConfig::from_config(&config).remind
+    };
+    assert_eq!(read(""), Duration::days(7));
+    assert_eq!(
+        read("[security.delivery]\nremind_days = 0\n"),
+        Duration::zero()
+    );
+    assert_eq!(
+        read("[security.delivery]\nremind_days = 2\n"),
+        Duration::days(2)
+    );
 }

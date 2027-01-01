@@ -5,6 +5,7 @@
 //! enabled = true             # default false: nothing is read or written
 //! repos = ["OWNER/REPO"]     # default: the repositories the daemon serves
 //! interval_hours = 24
+//! remind_days = 7           # 0 never repeats a finding already told
 //! ```
 //!
 //! Each host that opts in gathers and saves its own result. Intervals start at
@@ -29,6 +30,9 @@ pub const MAX_ATTEMPTS: u32 = 3;
 /// Default hours between gathers.
 const DEFAULT_INTERVAL_HOURS: i64 = 24;
 
+/// Default days before an open finding is mentioned again.
+const DEFAULT_REMIND_DAYS: i64 = 7;
+
 /// `[security.delivery]`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeliveryConfig {
@@ -38,6 +42,8 @@ pub struct DeliveryConfig {
     pub repos: Vec<String>,
     /// Time between gathers.
     pub interval: Duration,
+    /// Time before open findings are mentioned again; zero never.
+    pub remind: Duration,
 }
 
 impl DeliveryConfig {
@@ -62,6 +68,12 @@ impl DeliveryConfig {
                 .map(str::to_owned)
                 .collect(),
             interval: Duration::hours(hours),
+            remind: Duration::days(
+                config
+                    .get("security.delivery.remind_days")
+                    .and_then(toml::Value::as_integer)
+                    .map_or(DEFAULT_REMIND_DAYS, |days| days.clamp(0, 365)),
+            ),
         }
     }
 }
@@ -221,6 +233,7 @@ pub fn daemon_pass(
     let route = Route {
         relay: &relay,
         owner: is_owner(global_dir, state_dir),
+        remind: delivery.remind,
     };
     let runner = crate::relay::transport::ProcessRunner {
         timeout: std::time::Duration::from_secs(40),

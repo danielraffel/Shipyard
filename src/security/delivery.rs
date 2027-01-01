@@ -1,6 +1,9 @@
 //! Telling a repository's lead, over the relay, that `shipyard security` has
 //! something new. A message carries counts and source names, never a finding.
 //!
+//! A taken message does not show the lead read it, so findings that stay open
+//! are mentioned again every `remind_days`.
+//!
 //! Only the host `[merge_queue] mutation_machine` names sends. What was told is
 //! remembered only after the relay takes the message, so a shadow, disabled or
 //! failed send is still pending later.
@@ -141,6 +144,9 @@ pub struct DeliveryState {
     /// Reads in a row that did not finish, per source.
     not_read: BTreeMap<SourceKind, u32>,
     last_send_at: Option<DateTime<Utc>>,
+    /// When the relay last took a message; reminders count from here.
+    #[serde(default)]
+    last_taken_at: Option<DateTime<Utc>>,
     /// Why the last message did not go out.
     pub last_error: Option<String>,
 }
@@ -195,10 +201,52 @@ impl DeliveryState {
         }
     }
 
+    /// A message about findings already told and still open, once `every` has
+    /// passed since the last message the relay took. Zero turns it off.
+    pub(crate) fn reminder(
+        &self,
+        seen: &Observation,
+        repo: &str,
+        now: DateTime<Utc>,
+        every: Duration,
+    ) -> Option<String> {
+        let due = !every.is_zero() && self.last_taken_at.is_some_and(|last| now - last >= every);
+        if !due || saved::too_old(seen.gathered_at, now) {
+            return None;
+        }
+        let mut counts = Vec::new();
+        let mut unread = Vec::new();
+        for (&kind, source) in &seen.sources {
+            let told = self.delivered.iter().filter(|id| id.source() == kind);
+            let open = told.clone().filter(|id| seen.open_ids.contains(id)).count();
+            let read = condition(source.state) != Condition::NotReadable;
+            // A read that did not finish cannot show that a finding has gone.
+            if !read && told.count() > 0 {
+                unread.push(kind.label());
+            }
+            if open > 0 {
+                let floor = if read { "" } else { "at least " };
+                counts.push(format!("{} {floor}{open}", kind.label()));
+            }
+        }
+        let mut parts = Vec::new();
+        if !counts.is_empty() {
+            parts.push(format!("still open: {}", counts.join(", ")));
+        }
+        if !unread.is_empty() {
+            parts.push(format!("not fully read: {}", unread.join(", ")));
+        }
+        (!parts.is_empty()).then(|| message(repo, &format!("reminder, {}", parts.join("; "))))
+    }
+
     fn announce(&mut self, pending: Pending) {
         self.delivered.extend(pending.ids);
         self.announced.extend(pending.sources);
     }
+}
+
+fn message(repo: &str, news: &str) -> String {
+    format!("shipyard-relay: security: {repo}: {news}. Run `shipyard security --repo {repo}`.")
 }
 
 /// News for one repository.
@@ -242,10 +290,7 @@ impl Pending {
                 parts.push(format!("{words}: {}", named.join(", ")));
             }
         }
-        Some(format!(
-            "shipyard-relay: security: {repo}: {}. Run `shipyard security --repo {repo}`.",
-            parts.join("; ")
-        ))
+        Some(message(repo, &parts.join("; ")))
     }
 }
 
@@ -254,6 +299,8 @@ pub(crate) struct Route<'a> {
     pub(crate) relay: &'a RelayConfig,
     /// This host is `[merge_queue] mutation_machine`.
     pub(crate) owner: bool,
+    /// How long before findings still open are mentioned again; zero never.
+    pub(crate) remind: Duration,
 }
 
 /// Why nothing goes out.
@@ -315,7 +362,10 @@ pub(crate) fn send_due(
             continue;
         };
         let pending = document.delivery.pending(seen);
-        let message = pending.message(repo);
+        // News comes first; a reminder only when there is none.
+        let message = pending
+            .message(repo)
+            .or_else(|| document.delivery.reminder(seen, repo, now, route.remind));
         let state = &mut document.delivery;
         let Some(message) = message else {
             // Nothing is waiting, so an old failure no longer matters.
@@ -341,6 +391,7 @@ pub(crate) fn send_due(
                 match send(&lead, &message) {
                     Ok(()) => {
                         state.announce(pending);
+                        state.last_taken_at = Some(now);
                         state.last_error = None;
                         taken += 1;
                     }
@@ -373,7 +424,10 @@ pub(crate) fn preview(
     let seen = Observation::of(report, now);
     state.observe(&seen);
     let pending = state.pending(&seen);
-    let mut lines = match pending.message(repo) {
+    let message = pending
+        .message(repo)
+        .or_else(|| state.reminder(&seen, repo, now, route.remind));
+    let mut lines = match message {
         None => vec![format!("{repo}: nothing to send")],
         Some(message) => {
             let to = match route.lead(repo) {
