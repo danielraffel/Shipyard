@@ -1,13 +1,14 @@
 //! The result this host last gathered, one private file per repository under
 //! `<state>/security/`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::delivery::{self, DeliveryState, FindingId, ScanKey};
 use super::{RepoReport, Source, SourceState};
 
 /// Versioned name of the saved document.
@@ -106,6 +107,12 @@ pub struct Observation {
     pub gathered_at: DateTime<Utc>,
     /// Each source.
     pub sources: BTreeMap<SourceKind, SourceSnapshot>,
+    /// Open findings among what was read.
+    #[serde(default)]
+    pub open_ids: BTreeSet<FindingId>,
+    /// Scan configurations seen healthy.
+    #[serde(default)]
+    pub healthy_scans: BTreeSet<ScanKey>,
 }
 
 impl Observation {
@@ -128,9 +135,12 @@ impl Observation {
                 snapshot(&report.known_vulnerabilities, pins),
             ),
         ];
+        let (open_ids, healthy_scans) = delivery::findings(report);
         Self {
             gathered_at,
             sources: sources.into(),
+            open_ids,
+            healthy_scans,
         }
     }
 
@@ -158,6 +168,9 @@ pub struct Saved {
     pub observation: Option<Observation>,
     /// The full report of that gather.
     pub report: Value,
+    /// What was told to the repository's lead.
+    #[serde(default)]
+    pub delivery: DeliveryState,
 }
 
 /// Where `repo`'s document lives. Repository names ignore case.

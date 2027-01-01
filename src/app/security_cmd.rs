@@ -11,8 +11,9 @@ use crate::cloud::GitHubActions;
 use crate::config::LoadedConfig;
 use crate::identity::RuntimeMode;
 use crate::landability::gate;
+use crate::security::delivery::{self, Route};
 use crate::security::gather::{self, Options};
-use crate::security::schedule::DeliveryConfig;
+use crate::security::schedule::{self, DeliveryConfig};
 use crate::security::transport::{GhReader, OsvHttp};
 use crate::security::{Report, last, render};
 
@@ -99,6 +100,63 @@ pub(super) fn last_command<W: Write>(
     Ok(ExitCode::from(answer.exit_code()))
 }
 
+/// Run `shipyard security --deliver --dry-run`.
+pub(super) fn deliver_dry_run<W: Write>(
+    mode: RuntimeMode,
+    cwd: &Path,
+    global_dir: &Path,
+    state_dir: &Path,
+    args: &SecurityArgs,
+    stdout: &mut W,
+) -> Result<ExitCode, CliFailure> {
+    let failure = |error: String| CliFailure::new(1, error);
+    check_window(args)?;
+    let config = LoadedConfig::load_from_cwd(mode, cwd).map_err(|e| failure(e.to_string()))?;
+    let machine = LoadedConfig::load_machine_global_from_dir(global_dir.to_path_buf())
+        .map_err(|e| failure(e.to_string()))?;
+    let delivery = DeliveryConfig::from_config(&machine);
+    let configured = args.repos.is_empty() && !args.fleet && !delivery.repos.is_empty();
+    let repos = if configured {
+        delivery.repos.clone()
+    } else {
+        repositories(args, ready_event::fleet_repos, || {
+            gate::resolve_repo(&config, cwd)
+        })?
+    };
+    let relay = crate::relay::config::parse(&machine.data).map_err(failure)?;
+    let route = Route {
+        relay: &relay,
+        owner: schedule::is_owner(global_dir, state_dir),
+    };
+    let options = options(args);
+    for repo in &repos {
+        let reader = GhReader {
+            actions: GitHubActions::from_loaded_config(cwd, &config).with_repo_override(repo),
+        };
+        let report = gather::repository(&reader, &OsvHttp, repo, &options);
+        let text = delivery::preview(state_dir, &route, &report, options.now).map_err(failure)?;
+        writeln!(stdout, "{text}").map_err(|e| failure(e.to_string()))?;
+    }
+    if !delivery.enabled {
+        writeln!(
+            stdout,
+            "note: [security.delivery] enabled is not set on this host"
+        )
+        .map_err(|e| failure(e.to_string()))?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn options(args: &SecurityArgs) -> Options {
+    Options {
+        now: chrono::Utc::now(),
+        stale_days: args.stale_days,
+        history_days: args.history_days,
+        max_alert_pages: args.max_alert_pages,
+        max_analysis_pages: args.max_analysis_pages,
+    }
+}
+
 /// Run `shipyard security`.
 pub(super) fn security_command<W: Write>(
     mode: RuntimeMode,
@@ -112,13 +170,7 @@ pub(super) fn security_command<W: Write>(
     let repos = repositories(args, ready_event::fleet_repos, || {
         gate::resolve_repo(&config, cwd)
     })?;
-    let options = Options {
-        now: chrono::Utc::now(),
-        stale_days: args.stale_days,
-        history_days: args.history_days,
-        max_alert_pages: args.max_alert_pages,
-        max_analysis_pages: args.max_analysis_pages,
-    };
+    let options = options(args);
     let reports = repos
         .iter()
         .map(|repo| {
@@ -192,6 +244,18 @@ mod tests {
         assert!(parse(&["--repo", "o/r"]).is_ok());
         assert!(parse(&["--fleet"]).is_err());
         assert!(parse(&["--stale-days", "9"]).is_err());
+    }
+
+    #[test]
+    fn delivery_can_only_be_previewed_from_the_command_line() {
+        let parse = |more: &[&str]| {
+            let args = [&["shipyard", "security"][..], more].concat();
+            crate::app::cli::Cli::try_parse_from(args)
+        };
+        assert!(parse(&["--deliver", "--dry-run"]).is_ok());
+        assert!(parse(&["--deliver"]).is_err());
+        assert!(parse(&["--dry-run"]).is_err());
+        assert!(parse(&["--deliver", "--dry-run", "--last"]).is_err());
     }
 
     #[test]

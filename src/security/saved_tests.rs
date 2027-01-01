@@ -9,15 +9,15 @@ use super::{DependabotAlert, RepoReport, Source};
 
 const REPO: &str = "Example/Widget";
 
-fn at(time: &str) -> DateTime<Utc> {
+pub(super) fn at(time: &str) -> DateTime<Utc> {
     time.parse().expect("timestamp")
 }
 
-fn start() -> DateTime<Utc> {
+pub(super) fn start() -> DateTime<Utc> {
     at("2030-06-30T12:00:00Z")
 }
 
-fn report(open: u64) -> RepoReport {
+pub(super) fn report(open: u64) -> RepoReport {
     let alerts = (1..=open)
         .map(|number| DependabotAlert {
             number,
@@ -45,7 +45,7 @@ fn unreadable() -> RepoReport {
     }
 }
 
-fn config(enabled: bool) -> DeliveryConfig {
+pub(super) fn config(enabled: bool) -> DeliveryConfig {
     DeliveryConfig {
         enabled,
         repos: vec![REPO.to_owned()],

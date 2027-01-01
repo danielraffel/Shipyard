@@ -51,6 +51,9 @@ pub struct LastRepo {
     /// Per source.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub sources: BTreeMap<SourceKind, SourceSnapshot>,
+    /// Why the last message to the lead did not go out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub send_error: Option<String>,
 }
 
 /// The `--last` answer.
@@ -71,6 +74,7 @@ fn one(state_dir: &Path, config: &DeliveryConfig, repo: &str, now: DateTime<Utc>
         age_hours: None,
         open: None,
         sources: BTreeMap::new(),
+        send_error: None,
     };
     let listed = config.repos.is_empty()
         || config
@@ -85,6 +89,9 @@ fn one(state_dir: &Path, config: &DeliveryConfig, repo: &str, now: DateTime<Utc>
         entry.status = LastStatus::Unreadable;
         return entry;
     };
+    entry.send_error = saved
+        .as_ref()
+        .and_then(|saved| saved.delivery.last_error.clone());
     let observation = saved.and_then(|saved| saved.observation);
     let Some(observation) = observation else {
         return entry;
@@ -176,7 +183,10 @@ impl Last {
             return writeln!(out, "security: no saved result on this host yet");
         }
         for repo in &self.repos {
-            writeln!(out, "security: {}: {}", repo.repo, line(repo))?;
+            let error = repo.send_error.as_ref().map_or_else(String::new, |error| {
+                format!("; last message not sent: {error}")
+            });
+            writeln!(out, "security: {}: {}{error}", repo.repo, line(repo))?;
         }
         Ok(())
     }

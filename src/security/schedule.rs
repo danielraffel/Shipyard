@@ -18,6 +18,7 @@ use chrono::{DateTime, Duration, Utc};
 use sha2::{Digest, Sha256};
 
 use super::RepoReport;
+use super::delivery::{self, DeliveryState, Route};
 use super::saved::{self, Observation, SAVED_SCHEMA, Saved};
 use crate::config::LoadedConfig;
 
@@ -105,6 +106,8 @@ pub struct GatherPass {
     pub gathered: usize,
     /// Repositories that could not be handled.
     pub failed: usize,
+    /// Messages the relay took.
+    pub sent: usize,
 }
 
 /// Gather every repository that is due and save what was seen.
@@ -143,13 +146,16 @@ pub fn gather_due(
             last_attempt_at: now,
             observation: None,
             report: serde_json::Value::Null,
+            delivery: DeliveryState::default(),
         });
         (document.cycle, document.attempts) = (cycle, attempts);
         document.last_attempt_at = now;
         // Counted before reading, so a crash cannot repeat an attempt at once.
         let outcome = saved::store(state_dir, &document).and_then(|()| {
             let report = gather(repo);
-            document.observation = Some(Observation::of(&report, now));
+            let seen = Observation::of(&report, now);
+            document.delivery.observe(&seen);
+            document.observation = Some(seen);
             document.report = serde_json::to_value(&report).map_err(|error| error.to_string())?;
             saved::store(state_dir, &document)
         });
@@ -177,8 +183,8 @@ pub fn daemon_pass(
         Err(error) => {
             eprintln!("security: config: {error}");
             return GatherPass {
-                gathered: 0,
                 failed: 1,
+                ..GatherPass::default()
             };
         }
     };
@@ -186,15 +192,17 @@ pub fn daemon_pass(
     if !delivery.enabled {
         return GatherPass::default();
     }
-    let relay_host = crate::relay::config::parse(&config.data)
-        .ok()
-        .and_then(|relay| relay.host_name);
-    let host = crate::owner_registry::resolve_host_name(relay_host.as_deref(), &|name| {
-        std::env::var(name).ok()
-    });
+    // An unreadable `[relay]` sends nothing; gathering goes on.
+    let relay = crate::relay::config::parse(&config.data)
+        .map_err(|error| eprintln!("security: [relay] config: {error}"))
+        .ok();
+    let host = crate::owner_registry::resolve_host_name(
+        relay.as_ref().and_then(|relay| relay.host_name.as_deref()),
+        &|name| std::env::var(name).ok(),
+    );
     let actions = crate::cloud::GitHubActions::from_loaded_config(std::env::temp_dir(), &config);
     let options = super::gather::Options::standard(now);
-    gather_due(
+    let mut pass = gather_due(
         state_dir,
         &delivery,
         daemon_repos,
@@ -206,5 +214,37 @@ pub fn daemon_pass(
             };
             super::gather::repository(&reader, &super::transport::OsvHttp, repo, &options)
         },
+    );
+    let Some(relay) = relay else {
+        return pass;
+    };
+    let route = Route {
+        relay: &relay,
+        owner: is_owner(global_dir, state_dir),
+    };
+    let runner = crate::relay::transport::ProcessRunner {
+        timeout: std::time::Duration::from_secs(40),
+    };
+    let repos = if delivery.repos.is_empty() {
+        daemon_repos
+    } else {
+        &delivery.repos
+    };
+    pass.sent = delivery::send_due(state_dir, repos, &route, now, &mut |lead, message| {
+        let mut routes = crate::relay::transport::Routes::new();
+        crate::relay::transport::send(&runner, &relay, &host, lead, message, &mut routes)
+            .map(|_| ())
+    });
+    pass
+}
+
+/// Whether this host is the one `[merge_queue] mutation_machine` names.
+pub(crate) fn is_owner(global_dir: &Path, state_dir: &Path) -> bool {
+    crate::merge_queue_control::authority_status(
+        state_dir,
+        Path::new("."),
+        crate::identity::RuntimeMode::Shipyard,
+        global_dir,
     )
+    .is_ok_and(|status| status["authority_matches"].as_bool() == Some(true))
 }

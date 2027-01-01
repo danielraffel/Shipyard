@@ -105,13 +105,44 @@ so hosts do not all read at once. When a source was partial or unavailable the
 repository is read again after an hour, at most three times in one interval.
 
 Results are kept in `<state>/security/<owner>__<repo>.json`, readable by the
-owner only. They hold the full report, so treat them as private. Nothing is
-sent anywhere.
+owner only. They hold the full report, so treat them as private.
 
 A feature that GitHub says is off (Dependabot alerts disabled, code scanning
 not enabled, no analysis found) is saved as **not set up**, which is not an
 outage and is not retried. A plain "Not Found" or a refused permission is
 `unavailable`.
+
+## Telling the lead
+
+The same pass tells a repository's `[relay.repo."OWNER/REPO"] lead` when there
+is something new. Gathering and sending are separate: any opted-in host
+gathers, and only the host whose machine tag is `[merge_queue]
+mutation_machine` sends, with `[relay]` enabled and in `send` mode.
+
+A message holds the repository, counts of new findings per source, the names of
+sources that are not readable or not set up, and the command to run. It holds
+no alert number, package, advisory id or URL.
+
+- A finding is new until a message carrying it is taken by the relay. A shadow,
+  disabled, non-owner or failed send marks nothing, so it stays pending.
+- An alert or advisory is forgotten only after its source was read to the end
+  without it. A scan is forgotten only when its configuration is seen healthy,
+  because a silent one leaves the history window.
+- A source that was partial or unavailable is reported once, after two reads in
+  a row failed, including when it has never been read. It is reported again
+  only after it has been read successfully and fails twice again. **Not set
+  up** is reported once, at once.
+- A failed send is retried at most once an hour from the saved result, without
+  reading GitHub. `--last` shows the last error. A missing lead is an error;
+  each repository gets its own message even when leads are shared.
+
+```bash
+shipyard security --deliver --dry-run     # reads now; writes and sends nothing
+```
+
+It prints, per repository, the message, where it would go or why it would not,
+and any source still waiting for its second failed read. Repositories default
+to `[security.delivery] repos`.
 
 ## `shipyard security --last`
 

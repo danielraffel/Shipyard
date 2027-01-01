@@ -1,0 +1,327 @@
+//! What is told to a lead, and when. Everything here is invented.
+
+use std::path::Path;
+
+use chrono::{DateTime, Duration, Utc};
+
+use super::delivery::{DeliveryState, Held, Route, preview, send_due};
+use super::last;
+use super::saved;
+use super::saved_tests::{config, report, start};
+use super::scans::{ScanConfig, ScanStatus};
+use super::schedule::gather_due;
+use super::{RepoReport, Source};
+use crate::relay::config::RelayConfig;
+
+const REPO: &str = "Example/Widget";
+
+fn relay(extra: &str) -> RelayConfig {
+    let text =
+        format!("[relay]\n{extra}\n[relay.repo.\"example/widget\"]\nlead = \"host-b/surface:1\"\n");
+    crate::relay::config::parse(&text.parse().expect("toml")).expect("relay")
+}
+
+fn sending() -> RelayConfig {
+    relay("mode = \"send\"")
+}
+
+fn broken() -> RepoReport {
+    RepoReport {
+        scans: Source::unavailable("HTTP 502: Bad Gateway"),
+        ..report(0)
+    }
+}
+
+/// Alerts were read, but not to the end.
+fn partly(open: u64) -> RepoReport {
+    let mut answer = report(open);
+    answer.dependabot = Source::read(
+        answer.dependabot.items.clone().unwrap_or_default(),
+        Some("page limit".to_owned()),
+    );
+    answer
+}
+
+fn scans(status: Option<ScanStatus>) -> RepoReport {
+    let scan = status.map(|status| ScanConfig {
+        tool: "CodeQL".to_owned(),
+        analysis_key: "a.yml:analyze".to_owned(),
+        category: "cpp".to_owned(),
+        environment: "{}".to_owned(),
+        status,
+        last_result_at: start(),
+        commit_sha: String::new(),
+        error: None,
+        warning: None,
+    });
+    RepoReport {
+        scans: Source::read(scan.into_iter().collect(), None),
+        ..report(0)
+    }
+}
+
+/// One host: a relay that takes or refuses, and what it was given.
+struct Host {
+    dir: tempfile::TempDir,
+    relay: RelayConfig,
+    owner: bool,
+    refuse: bool,
+    said: Vec<(String, String)>,
+    tries: usize,
+    now: DateTime<Utc>,
+}
+
+impl Host {
+    fn new() -> Self {
+        Self {
+            dir: tempfile::tempdir().expect("dir"),
+            relay: sending(),
+            owner: true,
+            refuse: false,
+            said: Vec::new(),
+            tries: 0,
+            now: start(),
+        }
+    }
+
+    /// Gather `answer` a day later and send what is pending.
+    fn day(&mut self, answer: &RepoReport) -> Option<String> {
+        self.now += Duration::hours(25);
+        let mut reads = 0;
+        gather_due(
+            self.dir.path(),
+            &config(true),
+            &[],
+            "host-a",
+            self.now,
+            &mut |_| {
+                reads += 1;
+                answer.clone()
+            },
+        );
+        assert_eq!(reads, 1);
+        self.send()
+    }
+
+    /// A send pass alone, as between gathers.
+    fn send(&mut self) -> Option<String> {
+        let route = Route {
+            relay: &self.relay,
+            owner: self.owner,
+        };
+        let before = self.said.len();
+        send_due(
+            self.dir.path(),
+            &[REPO.to_owned()],
+            &route,
+            self.now,
+            &mut |lead, message| {
+                self.tries += 1;
+                if self.refuse {
+                    return Err("no route".to_owned());
+                }
+                self.said.push((
+                    format!("{}/{}", lead.host, lead.surface),
+                    message.to_owned(),
+                ));
+                Ok(())
+            },
+        );
+        self.said.get(before).map(|(_, message)| message.clone())
+    }
+
+    fn state(&self) -> DeliveryState {
+        saved::load(self.dir.path(), REPO)
+            .expect("load")
+            .expect("saved")
+            .delivery
+    }
+}
+
+#[test]
+fn a_finding_is_told_once_without_naming_it() {
+    let mut host = Host::new();
+    assert_eq!(host.day(&report(0)), None);
+    let message = host.day(&report(2)).expect("message");
+    assert_eq!(
+        message,
+        "shipyard-relay: security: Example/Widget: new open findings: Dependabot 2. \
+         Run `shipyard security --repo Example/Widget`."
+    );
+    assert!(!crate::relay::refuses_verdict_text(&message));
+    assert_eq!(host.said[0].0, "host-b/surface:1");
+    assert_eq!(host.day(&report(2)), None);
+    let message = host.day(&report(3)).expect("message");
+    assert!(message.contains("Dependabot 1."), "{message}");
+}
+
+#[test]
+fn a_source_is_reported_on_its_second_failed_read_and_again_after_recovery() {
+    let mut host = Host::new();
+    // The first gather ever, and the source never worked.
+    assert_eq!(host.day(&broken()), None);
+    let message = host.day(&broken()).expect("message");
+    assert!(message.contains("not readable: scans."), "{message}");
+    assert_eq!(host.day(&broken()), None);
+    assert_eq!(host.day(&report(0)), None);
+    assert_eq!(host.day(&broken()), None);
+    assert!(host.day(&broken()).is_some());
+}
+
+#[test]
+fn failures_are_counted_per_source_and_partial_is_unavailable() {
+    let mut host = Host::new();
+    assert_eq!(host.day(&broken()), None);
+    // Another source failing once does not confirm the first.
+    assert_eq!(host.day(&partly(0)), None);
+    let message = host.day(&partly(0)).expect("message");
+    assert!(message.contains("not readable: Dependabot."), "{message}");
+    let unavailable = RepoReport {
+        dependabot: Source::unavailable("HTTP 502: Bad Gateway"),
+        ..report(0)
+    };
+    assert_eq!(host.day(&unavailable), None);
+}
+
+#[test]
+fn a_partial_read_tells_new_findings_and_clears_none() {
+    let mut host = Host::new();
+    assert!(host.day(&report(2)).is_some());
+    // Alert 2 is missing from a read that did not finish.
+    assert_eq!(host.day(&partly(1)), None);
+    assert!(
+        host.day(&partly(3))
+            .is_some_and(|m| m.contains("Dependabot 1"))
+    );
+    assert_eq!(host.day(&report(2)), None);
+    // A full read showed alert 3 gone, so its return is news.
+    assert!(
+        host.day(&report(3))
+            .is_some_and(|m| m.contains("Dependabot 1"))
+    );
+}
+
+#[test]
+fn a_scan_is_forgotten_only_when_seen_healthy() {
+    let mut host = Host::new();
+    let stale = scans(Some(ScanStatus::Stale));
+    assert!(host.day(&stale).is_some_and(|m| m.contains("scans 1")));
+    // Silent long enough to leave the history window.
+    assert_eq!(host.day(&scans(None)), None);
+    assert_eq!(host.day(&stale), None);
+    assert!(host.day(&scans(Some(ScanStatus::Broken))).is_some());
+    assert_eq!(host.day(&scans(Some(ScanStatus::Ok))), None);
+    assert!(host.day(&stale).is_some());
+}
+
+#[test]
+fn a_feature_that_is_off_is_told_once_at_once() {
+    let mut host = Host::new();
+    let off = RepoReport {
+        code_scanning: Source::unavailable("HTTP 404: no analysis found"),
+        ..report(0)
+    };
+    let message = host.day(&off).expect("message");
+    assert!(message.contains("not set up: code scanning."), "{message}");
+    assert_eq!(host.day(&off), None);
+}
+
+#[test]
+fn only_the_owner_with_a_sending_relay_marks_anything_told() {
+    let mut host = Host::new();
+    let held = [
+        (relay("mode = \"send\""), false, Held::NotOwner),
+        (relay("mode = \"shadow\""), true, Held::Shadow),
+        (relay("enabled = false"), true, Held::RelayOff),
+    ];
+    for (config, owner, reason) in held {
+        (host.relay, host.owner) = (config, owner);
+        assert_eq!(host.day(&report(1)), None);
+        assert_eq!(host.tries, 0);
+        let route = Route {
+            relay: &host.relay,
+            owner,
+        };
+        assert_eq!(route.lead(REPO).err(), Some(reason));
+    }
+    (host.relay, host.owner) = (sending(), true);
+    assert!(host.send().is_some());
+}
+
+#[test]
+fn a_missing_lead_is_saved_as_the_error() {
+    let mut host = Host::new();
+    host.relay = crate::relay::config::parse(&"[relay]\nmode = \"send\"".parse().expect("toml"))
+        .expect("relay");
+    assert_eq!(host.day(&report(1)), None);
+    assert_eq!(
+        host.state().last_error.as_deref(),
+        Some(Held::NoLead.reason())
+    );
+    host.relay = sending();
+    assert!(host.send().is_some());
+    assert_eq!(host.state().last_error, None);
+}
+
+#[test]
+fn a_failed_send_waits_an_hour_and_reads_nothing() {
+    let mut host = Host::new();
+    host.refuse = true;
+    assert_eq!(host.day(&report(1)), None);
+    assert_eq!(host.tries, 1);
+    let seen = last::read(host.dir.path(), &config(true), &[], host.now);
+    let mut out = Vec::new();
+    seen.write_human(&mut out).expect("write");
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(text.contains("last message not sent: no route"), "{text}");
+
+    let failed = host.now;
+    host.now = failed + Duration::minutes(59);
+    host.send();
+    assert_eq!(host.tries, 1);
+    host.now = failed + Duration::minutes(60);
+    host.refuse = false;
+    assert!(host.send().is_some());
+    assert_eq!(host.tries, 2);
+    assert_eq!(host.send(), None);
+}
+
+#[test]
+fn an_unusable_saved_file_sends_nothing() {
+    let mut host = Host::new();
+    let path = saved::path(host.dir.path(), REPO).expect("path");
+    std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
+    std::fs::write(&path, "{").expect("write");
+    assert_eq!(host.send(), None);
+    assert_eq!(std::fs::read_to_string(&path).expect("read"), "{");
+}
+
+#[test]
+fn a_preview_says_what_would_happen_and_writes_nothing() {
+    let dir = tempfile::tempdir().expect("dir");
+    let shadow = relay("mode = \"shadow\"");
+    let say = |dir: &Path, answer: &RepoReport| {
+        let route = Route {
+            relay: &shadow,
+            owner: true,
+        };
+        preview(dir, &route, answer, start()).expect("preview")
+    };
+    let mut answer = report(1);
+    answer.scans = broken().scans;
+    let text = say(dir.path(), &answer);
+    assert!(
+        text.contains("would not send: the relay is in shadow mode"),
+        "{text}"
+    );
+    assert!(
+        text.contains("scans not read; told only if the next read fails too"),
+        "{text}"
+    );
+    assert!(!text.contains("left-pad"), "{text}");
+    assert_eq!(
+        say(dir.path(), &report(0)),
+        "Example/Widget: nothing to send"
+    );
+    assert!(!dir.path().join("security").exists());
+}
