@@ -1,5 +1,6 @@
 //! Read one repository's four sources.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Duration, Utc};
@@ -18,6 +19,31 @@ const MANIFEST: &str = "tools/deps/manifest.json";
 const FIRST_PARTY: &[&str] = &["generous-corp", "danielraffel"];
 /// OSV result pages followed per query.
 const MAX_OSV_PAGES: usize = 20;
+/// Failed requests in a row after which a repository's lookups stop.
+const MAX_OSV_FAILURES: u32 = 3;
+
+/// Stops asking an OSV that keeps failing, so an unreachable one cannot stall
+/// the report for every pin.
+struct Breaker<'a> {
+    osv: &'a dyn OsvQuery,
+    failed: Cell<u32>,
+}
+
+impl OsvQuery for Breaker<'_> {
+    fn query(&self, body: &Value) -> Result<Value, String> {
+        if self.failed.get() >= MAX_OSV_FAILURES {
+            return Err(format!(
+                "not asked: {MAX_OSV_FAILURES} lookups in a row had failed"
+            ));
+        }
+        let answer = self.osv.query(body);
+        self.failed.set(match answer {
+            Ok(_) => 0,
+            Err(_) => self.failed.get() + 1,
+        });
+        answer
+    }
+}
 
 /// Bounds and clock of one pass.
 #[derive(Clone, Copy, Debug)]
@@ -469,7 +495,11 @@ fn known_vulnerabilities(
     let Some(rows) = manifest.get("dependencies").and_then(Value::as_array) else {
         return Source::unavailable(format!("{MANIFEST} has no dependencies list"));
     };
-    let pins: Vec<PinResult> = rows.iter().map(|row| pin(osv, row)).collect();
+    let osv = Breaker {
+        osv,
+        failed: Cell::new(0),
+    };
+    let pins: Vec<PinResult> = rows.iter().map(|row| pin(&osv, row)).collect();
     let failed = pins
         .iter()
         .filter(|pin| pin.note.is_some() && pin.status != PinStatus::NotChecked);
