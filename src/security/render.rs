@@ -20,8 +20,32 @@ fn heading<T>(out: &mut dyn Write, title: &str, source: &Source<T>) -> io::Resul
 
 fn repository(out: &mut dyn Write, repo: &RepoReport) -> io::Result<()> {
     writeln!(out, "\n{}", repo.repo)?;
+    dependabot(out, repo)?;
     code_scanning(out, repo)?;
     scan_health(out, repo)?;
+    Ok(())
+}
+
+fn dependabot(out: &mut dyn Write, repo: &RepoReport) -> io::Result<()> {
+    heading(out, "Dependabot alerts", &repo.dependabot)?;
+    if let Some(alerts) = &repo.dependabot.items {
+        writeln!(out, "    {} open", alerts.len())?;
+        for alert in alerts {
+            writeln!(
+                out,
+                "    #{} {} {} ({}); fixed in {}\n      {}",
+                alert.number,
+                alert.severity,
+                alert.package,
+                alert.manifest,
+                alert
+                    .first_patched_version
+                    .as_deref()
+                    .unwrap_or("no release"),
+                alert.url
+            )?;
+        }
+    }
     Ok(())
 }
 

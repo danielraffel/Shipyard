@@ -1,10 +1,10 @@
 //! `shipyard security`: one read-only page of a repository's open security
 //! findings.
 //!
-//! Two sources are read per repository: open code-scanning alerts, and the
-//! newest code-scanning analysis of each configuration on the default branch (a
-//! scan that errors or stops reporting raises no alert of its own). Dependabot
-//! alerts and pinned sources are not read ([`NOT_COVERED`]).
+//! Three sources are read per repository: open Dependabot alerts, open
+//! code-scanning alerts, and the newest code-scanning analysis of each
+//! configuration on the default branch (a scan that errors or stops reporting
+//! raises no alert of its own). Pinned sources are not read ([`NOT_COVERED`]).
 //!
 //! Every source carries its own [`SourceState`]. A source that could not be
 //! read has no item list at all, so it cannot be mistaken for an empty one.
@@ -39,10 +39,10 @@ pub const PRIVACY_NOTICE: &str = "PRIVATE: these are unfixed problems. Do not pa
                                   public issue, pull request, comment or commit message.";
 
 /// Sources this version reads.
-pub const COVERS: &[&str] = &["code-scanning alerts", "scan health"];
+pub const COVERS: &[&str] = &["code-scanning alerts", "scan health", "Dependabot alerts"];
 
 /// Sources this version does not read at all.
-pub const NOT_COVERED: &[&str] = &["Dependabot alerts", "pinned sources"];
+pub const NOT_COVERED: &[&str] = &["pinned sources"];
 
 /// Longest remote string kept in the report.
 const MAX_TEXT: usize = 300;
@@ -98,6 +98,23 @@ impl<T> Source<T> {
     }
 }
 
+/// One open Dependabot alert.
+#[derive(Clone, Debug, Serialize)]
+pub struct DependabotAlert {
+    /// Alert number.
+    pub number: u64,
+    /// Package name.
+    pub package: String,
+    /// Manifest that names the package.
+    pub manifest: String,
+    /// Advisory severity.
+    pub severity: String,
+    /// First version with the fix, when one exists.
+    pub first_patched_version: Option<String>,
+    /// Alert page.
+    pub url: String,
+}
+
 /// One open code-scanning alert.
 #[derive(Clone, Debug, Serialize)]
 pub struct CodeAlert {
@@ -124,13 +141,15 @@ pub struct RuleGroup {
     pub alerts: Vec<CodeAlert>,
 }
 
-/// One repository's two sources.
+/// One repository's three sources.
 #[derive(Clone, Debug, Serialize)]
 pub struct RepoReport {
     /// `OWNER/REPO`.
     pub repo: String,
     /// Default branch, when the repository could be read.
     pub default_branch: Option<String>,
+    /// Open Dependabot alerts.
+    pub dependabot: Source<DependabotAlert>,
     /// Open code-scanning alerts, grouped by rule.
     pub code_scanning: Source<RuleGroup>,
     /// Newest analysis per code-scanning configuration.
@@ -141,11 +160,13 @@ impl RepoReport {
     /// Findings that are open: alerts and scans that are not healthy.
     #[must_use]
     pub fn open_count(&self) -> usize {
-        self.code_scanning
-            .items()
-            .iter()
-            .map(|group| group.alerts.len())
-            .sum::<usize>()
+        self.dependabot.items().len()
+            + self
+                .code_scanning
+                .items()
+                .iter()
+                .map(|group| group.alerts.len())
+                .sum::<usize>()
             + self
                 .scans
                 .items()
@@ -157,9 +178,13 @@ impl RepoReport {
     /// Whether every source was read to the end.
     #[must_use]
     pub fn complete(&self) -> bool {
-        [self.code_scanning.state, self.scans.state]
-            .iter()
-            .all(|state| *state == SourceState::Ok)
+        [
+            self.dependabot.state,
+            self.code_scanning.state,
+            self.scans.state,
+        ]
+        .iter()
+        .all(|state| *state == SourceState::Ok)
     }
 }
 

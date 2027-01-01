@@ -348,8 +348,8 @@ The off switch is a host clamp, on the steward host: `shipyard autonomy off --re
 
 ## Open security findings: `shipyard security`
 
-`shipyard security [--repo O/R]... [--fleet] [--json]` reads code-scanning alerts and scan health
-(`docs/security-report.md`). It does NOT check Dependabot alerts and pinned sources.
+`shipyard security [--repo O/R]... [--fleet] [--json]` reads code-scanning alerts, scan health and Dependabot alerts
+(`docs/security-report.md`). It does NOT check pinned sources.
 
 - The output is private. Never paste it into a public issue, PR, comment or
   commit message, and do not add a path that posts it to GitHub.
