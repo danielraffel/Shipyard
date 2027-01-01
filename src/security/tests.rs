@@ -401,3 +401,13 @@ fn sources_not_covered_are_said() {
     assert!(page.contains("NOT checked: pinned sources."), "{page}");
     assert!(page.contains("every covered source was read"), "{page}");
 }
+
+#[test]
+fn remote_text_loses_every_directional_mark() {
+    let marks = [
+        '\u{061c}', '\u{200e}', '\u{200f}', '\u{202a}', '\u{202e}', '\u{2066}', '\u{2069}',
+    ];
+    for mark in marks {
+        assert_eq!(super::clean(&format!("a{mark}b")), "a b", "{mark:?}");
+    }
+}
