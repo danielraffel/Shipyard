@@ -466,6 +466,7 @@ fn a_reviewed_advisory_is_shown_but_not_open() {
 
 #[test]
 fn manifest_uses_raw_accept_only_for_contents() {
+    const RAW: &str = "Accept: application/vnd.github.raw+json";
     let github = manifest(&json!([]));
     let repo = read(&github, &silent_osv());
     assert_eq!(repo.known_vulnerabilities.state, SourceState::Ok);
@@ -476,7 +477,6 @@ fn manifest_uses_raw_accept_only_for_contents() {
             "{path}"
         );
     }
-    const RAW: &str = "Accept: application/vnd.github.raw+json";
     assert_eq!(
         github_read_args(MANIFEST, true),
         ["api", "-i", "-H", RAW, MANIFEST]
