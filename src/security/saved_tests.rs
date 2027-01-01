@@ -4,7 +4,7 @@ use chrono::{DateTime, Duration, Utc};
 
 use super::saved::{self, SavedState, SourceKind};
 use super::scans::{ScanConfig, ScanStatus};
-use super::schedule::{DeliveryConfig, GatherPass, due, gather_due, host_offset};
+use super::schedule::{DeliveryConfig, GatherPass, due, gather_due, host_offset, pass_with};
 use super::{
     Advisory, CodeAlert, DependabotAlert, PinResult, PinStatus, RepoReport, RuleGroup, Source,
 };
@@ -367,4 +367,40 @@ fn a_pass_falls_back_to_the_daemons_repositories_and_counts_failures() {
         }
     );
     assert!(saved::load(state.path(), REPO).expect("load").is_some());
+}
+
+#[test]
+fn the_daemon_pass_reads_machine_config_and_starts_where_the_host_name_says() {
+    let global = tempfile::tempdir().expect("dir");
+    let write = |text: &str| {
+        std::fs::write(global.path().join("config.toml"), text).expect("write");
+    };
+    let repos = [REPO.to_owned()];
+    let run = |state: &std::path::Path, now| {
+        pass_with(global.path(), state, &repos, now, &mut |_, _| report(0))
+    };
+
+    write("");
+    let state = tempfile::tempdir().expect("dir");
+    assert_eq!(run(state.path(), start()), GatherPass::default());
+
+    write("[security.delivery]\nenabled = true\n[relay]\nhost_name = \"host-a\"\n");
+    let offset = host_offset("host-a", Duration::hours(24));
+    let boundary = at("2030-06-30T00:00:00Z") + Duration::seconds(offset);
+    let day = boundary.timestamp() - offset;
+    // Either side of this host's boundary, which no other offset satisfies.
+    for (now, cycle) in [
+        (boundary - Duration::seconds(1), day / 86_400 - 1),
+        (boundary, day / 86_400),
+    ] {
+        let state = tempfile::tempdir().expect("dir");
+        assert_eq!(run(state.path(), now).gathered, 1);
+        let saved = saved::load(state.path(), REPO)
+            .expect("load")
+            .expect("saved");
+        assert_eq!(saved.cycle, cycle);
+    }
+
+    write("not toml [");
+    assert_eq!(run(state.path(), start()).failed, 1);
 }

@@ -11,7 +11,8 @@
 //! read has no item list at all, so it cannot be mistaken for an empty one.
 //!
 //! The results describe unfixed problems and some repositories are public, so
-//! the report goes to standard output, or to a file only its owner can read. Nothing here writes to GitHub.
+//! the report goes to standard output, or to a file only its owner can read
+//! when the host gathers on a schedule. Nothing here writes to GitHub.
 
 use chrono::{DateTime, Utc};
 use serde::Serialize;
