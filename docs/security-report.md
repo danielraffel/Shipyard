@@ -32,7 +32,8 @@ Reads use the App credential Shipyard is configured with.
 
 A configuration is one `(tool, analysis_key, category, environment)`, and its
 newest analysis is its state. An older failure behind a newer success is not
-broken.
+broken. Configurations are told apart by the values as GitHub sends them, not
+by the shortened text the report shows.
 
 - `broken`: the newest analysis has an error.
 - `stale`: no analysis for more than `--stale-days` (7).

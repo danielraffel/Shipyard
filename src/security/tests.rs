@@ -411,3 +411,29 @@ fn remote_text_loses_every_directional_mark() {
         assert_eq!(super::clean(&format!("a{mark}b")), "a b", "{mark:?}");
     }
 }
+
+#[test]
+fn legs_that_differ_past_the_display_limit_stay_apart() {
+    let leg = |name: &str, created: &str, error: &str| {
+        json!({
+            "tool": {"name": "CodeQL"},
+            "analysis_key": "ci.yml:analyze",
+            "category": "cpp",
+            "environment": format!("{{\"pad\":\"{}\",\"os\":\"{name}\"}}", "x".repeat(400)),
+            "created_at": created,
+            "error": error,
+        })
+    };
+    let records = [
+        leg("linux", "2030-06-30T10:00:00Z", ""),
+        leg("macos", "2030-06-29T10:00:00Z", "build failed"),
+    ];
+    let (configs, _) = classify(&records, now(), 7);
+    let statuses: Vec<ScanStatus> = configs.iter().map(|scan| scan.status).collect();
+    assert_eq!(configs.len(), 2, "{statuses:?}");
+    assert!(statuses.contains(&ScanStatus::Broken), "{statuses:?}");
+    assert_eq!(configs[0].environment, configs[1].environment);
+    assert_ne!(configs[0].identity, configs[1].identity);
+    let printed = serde_json::to_value(&configs).expect("json");
+    assert!(printed[0].get("identity").is_none(), "{printed}");
+}
