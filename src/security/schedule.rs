@@ -18,6 +18,7 @@ use chrono::{DateTime, Duration, Utc};
 use sha2::{Digest, Sha256};
 
 use super::RepoReport;
+use super::delivery::DeliveryState;
 use super::saved::{self, Observation, SAVED_SCHEMA, Saved};
 use crate::config::LoadedConfig;
 
@@ -143,13 +144,16 @@ pub fn gather_due(
             last_attempt_at: now,
             observation: None,
             report: serde_json::Value::Null,
+            delivery: DeliveryState::default(),
         });
         (document.cycle, document.attempts) = (cycle, attempts);
         document.last_attempt_at = now;
         // Counted before reading, so a crash cannot repeat an attempt at once.
         let outcome = saved::store(state_dir, &document).and_then(|()| {
             let report = gather(repo);
-            document.observation = Some(Observation::of(&report, now));
+            let seen = Observation::of(&report, now);
+            document.delivery.observe(&seen);
+            document.observation = Some(seen);
             document.report = serde_json::to_value(&report).map_err(|error| error.to_string())?;
             saved::store(state_dir, &document)
         });

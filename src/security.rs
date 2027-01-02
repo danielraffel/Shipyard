@@ -17,6 +17,7 @@
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 
+pub mod delivery;
 pub mod gather;
 pub mod last;
 pub mod render;
@@ -25,6 +26,8 @@ pub mod scans;
 pub mod schedule;
 pub mod transport;
 
+#[cfg(test)]
+mod delivery_tests;
 #[cfg(test)]
 mod saved_tests;
 #[cfg(test)]
