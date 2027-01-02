@@ -602,3 +602,14 @@ fn a_preview_shows_a_reminder_that_is_due() {
         "{text}"
     );
 }
+
+#[test]
+fn news_is_sent_instead_of_a_reminder_that_is_also_due() {
+    let mut host = told();
+    assert!(days(&mut host, &report(2), 6).is_empty());
+    let message = host.day(&report(3)).expect("message");
+    assert!(
+        message.contains("new open findings: Dependabot 1."),
+        "{message}"
+    );
+}
