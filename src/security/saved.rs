@@ -27,6 +27,19 @@ pub enum SourceKind {
     Pins,
 }
 
+impl SourceKind {
+    /// Name used in human output.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Dependabot => "Dependabot",
+            Self::CodeScanning => "code scanning",
+            Self::Scans => "scans",
+            Self::Pins => "pinned sources",
+        }
+    }
+}
+
 /// How much of a source the gather read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -184,4 +197,20 @@ pub fn load(state_dir: &Path, repo: &str) -> Result<Option<Saved>, String> {
 pub fn store(state_dir: &Path, saved: &Saved) -> Result<(), String> {
     let path = path(state_dir, &saved.repo)?;
     crate::durable_file::replace_json(&path, saved, true).map_err(|error| error.to_string())
+}
+
+/// Repositories that have a document.
+#[must_use]
+pub fn listed(state_dir: &Path) -> Vec<String> {
+    let mut repos: Vec<String> = std::fs::read_dir(state_dir.join("security"))
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            Some(name.strip_suffix(".json")?.replacen("__", "/", 1))
+        })
+        .collect();
+    repos.sort();
+    repos
 }

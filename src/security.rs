@@ -18,6 +18,7 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 
 pub mod gather;
+pub mod last;
 pub mod render;
 pub mod saved;
 pub mod scans;

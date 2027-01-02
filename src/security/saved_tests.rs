@@ -1,12 +1,14 @@
-//! Saving and the gather schedule. Everything here is invented.
+//! Saving, the gather schedule and `--last`. Everything here is invented.
 
 use chrono::{DateTime, Duration, Utc};
 
+use super::last::{self, LastStatus};
 use super::saved::{self, SavedState, SourceKind};
 use super::scans::{ScanConfig, ScanStatus};
 use super::schedule::{DeliveryConfig, GatherPass, due, gather_due, host_offset, pass_with};
 use super::{
     Advisory, CodeAlert, DependabotAlert, PinResult, PinStatus, RepoReport, RuleGroup, Source,
+    SourceState,
 };
 
 const REPO: &str = "Example/Widget";
@@ -213,6 +215,73 @@ fn hosts_start_at_different_points_in_the_interval() {
     assert!(offsets.iter().all(|offset| (0..86_400).contains(offset)));
 }
 
+fn answer(state: &std::path::Path, now: DateTime<Utc>) -> (u8, LastStatus, String) {
+    let last = last::read(state, &config(true), &[], now);
+    let mut out = Vec::new();
+    last.write_human(&mut out).expect("write");
+    let text = String::from_utf8(out).expect("utf8");
+    (last.exit_code(), last.repos[0].status, text)
+}
+
+#[test]
+fn last_never_calls_a_missing_old_or_partial_result_clear() {
+    let state = tempfile::tempdir().expect("dir");
+    let dir = state.path();
+    let (code, status, text) = answer(dir, start());
+    assert_eq!((code, status), (9, LastStatus::Missing), "{text}");
+
+    pass(dir, start(), &report(0));
+    let later = |hours| start() + Duration::hours(hours);
+    assert_eq!(answer(dir, later(5)).1, LastStatus::Clear);
+    assert_eq!(answer(dir, later(5)).0, 0);
+    for now in [later(73), later(-1)] {
+        let (code, status, text) = answer(dir, now);
+        assert_eq!((code, status), (9, LastStatus::Stale), "{text}");
+    }
+
+    pass(dir, later(48), &unreadable());
+    let (code, status, text) = answer(dir, later(49));
+    assert_eq!((code, status), (9, LastStatus::Incomplete), "{text}");
+    assert!(text.contains("scans not readable"), "{text}");
+
+    std::fs::write(saved::path(dir, REPO).expect("path"), "{").expect("write");
+    let (code, status, _) = answer(dir, start());
+    assert_eq!((code, status), (9, LastStatus::Unreadable));
+}
+
+#[test]
+fn last_reports_what_was_open_even_when_old() {
+    let state = tempfile::tempdir().expect("dir");
+    pass(state.path(), start(), &report(3));
+    let (code, status, text) = answer(state.path(), start() + Duration::hours(2));
+    assert_eq!((code, status), (10, LastStatus::Open));
+    assert!(
+        text.contains("3 open (Dependabot 3), checked 2h ago"),
+        "{text}"
+    );
+    assert!(!text.contains("left-pad"), "{text}");
+    let (code, status, _) = answer(state.path(), start() + Duration::days(9));
+    assert_eq!((code, status), (10, LastStatus::Stale));
+}
+
+#[test]
+fn last_says_when_the_host_or_repository_is_not_gathered() {
+    let state = tempfile::tempdir().expect("dir");
+    let off = last::read(state.path(), &config(false), &[], start());
+    assert_eq!(
+        (off.exit_code(), off.opted_in, off.repos.len()),
+        (9, false, 0)
+    );
+    let mut out = Vec::new();
+    off.write_human(&mut out).expect("write");
+    assert_eq!(String::from_utf8_lossy(&out).lines().count(), 1);
+
+    let named = ["other/repo".to_owned()];
+    let other = last::read(state.path(), &config(true), &named, start());
+    assert_eq!(other.repos[0].status, LastStatus::NotListed);
+    assert_eq!(other.exit_code(), 9);
+}
+
 #[test]
 fn delivery_config_is_off_daily_and_daemon_wide_unless_said() {
     let dir = tempfile::tempdir().expect("dir");
@@ -403,4 +472,82 @@ fn the_daemon_pass_reads_machine_config_and_starts_where_the_host_name_says() {
 
     write("not toml [");
     assert_eq!(run(state.path(), start()).failed, 1);
+}
+
+#[test]
+fn every_status_has_its_own_line() {
+    let state = tempfile::tempdir().expect("dir");
+    let dir = state.path();
+    let say = |answer: &RepoReport, hours| {
+        pass_at(dir, answer);
+        let last = last::read(dir, &config(true), &[], start() + Duration::hours(hours));
+        let mut out = Vec::new();
+        last.write_human(&mut out).expect("write");
+        let text = String::from_utf8(out).expect("utf8");
+        (text, serde_json::to_value(&last.repos[0]).expect("json"))
+    };
+    let line = |text: &str| format!("security: {REPO}: {text}\n");
+
+    assert_eq!(say(&report(0), 5).0, line("nothing open, checked 5h ago"));
+    let (text, json) = say(&every_source(), 2);
+    assert_eq!(
+        text,
+        line("10 open (Dependabot 1, code scanning 2, scans 3, pinned sources 4), checked 2h ago")
+    );
+    assert_eq!(json["status"], "open");
+    assert_eq!(json["age_hours"], 2);
+    assert_eq!(json["open"], 10);
+    assert_eq!(json["sources"]["pins"]["open"], 4);
+    assert_eq!(json["sources"]["pins"]["state"], "ok");
+
+    let mut partly = report(1);
+    partly.dependabot.state = SourceState::Partial;
+    partly.code_scanning = Source::unavailable("HTTP 404: no analysis found");
+    assert_eq!(
+        say(&partly, 2).0,
+        line("1 open (Dependabot 1 (partly read), code scanning not set up), checked 2h ago")
+    );
+    assert_eq!(
+        say(&unreadable(), 2).0,
+        line("could not check everything (scans not readable), checked 2h ago")
+    );
+    assert_eq!(
+        say(&report(3), 100).0,
+        line("last check 100h ago is too old to rely on; it saw 3 open (Dependabot 3)")
+    );
+
+    std::fs::remove_file(saved::path(dir, REPO).expect("path")).expect("remove");
+    let lines = |named: &[String]| {
+        let mut out = Vec::new();
+        last::read(dir, &config(true), named, start())
+            .write_human(&mut out)
+            .expect("write");
+        String::from_utf8(out).expect("utf8")
+    };
+    assert_eq!(lines(&[]), line("no saved result on this host"));
+    assert_eq!(
+        lines(&["other/repo".to_owned()]),
+        "security: other/repo: this host does not gather this repository\n"
+    );
+    std::fs::write(saved::path(dir, REPO).expect("path"), "{").expect("write");
+    assert_eq!(lines(&[]), line("saved result cannot be read"));
+}
+
+/// Replace whatever is saved with a gather of `answer` at [`start`].
+fn pass_at(dir: &std::path::Path, answer: &RepoReport) {
+    let _ = std::fs::remove_file(saved::path(dir, REPO).expect("path"));
+    pass(dir, start(), answer);
+}
+
+#[test]
+fn with_no_repository_configured_every_saved_one_is_listed() {
+    let state = tempfile::tempdir().expect("dir");
+    pass(state.path(), start(), &report(0));
+    std::fs::write(state.path().join("security/notes.txt"), "x").expect("write");
+    let mut unlisted = config(true);
+    unlisted.repos = Vec::new();
+    let last = last::read(state.path(), &unlisted, &[], start());
+    let repos: Vec<&str> = last.repos.iter().map(|repo| repo.repo.as_str()).collect();
+    assert_eq!(repos, ["example/widget"]);
+    assert_eq!(last.exit_code(), 0);
 }
