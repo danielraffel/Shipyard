@@ -18,9 +18,10 @@ use chrono::{DateTime, Duration, Utc};
 use sha2::{Digest, Sha256};
 
 use super::RepoReport;
-use super::delivery::DeliveryState;
+use super::delivery::{self, DeliveryState, Route};
 use super::saved::{self, Observation, SAVED_SCHEMA, Saved};
 use crate::config::LoadedConfig;
+use crate::relay::config::{Address, RelayConfig};
 
 /// How often the daemon asks whether a gather is due.
 pub const CHECK_INTERVAL_SECS: u64 = 5 * 60;
@@ -106,6 +107,8 @@ pub struct GatherPass {
     pub gathered: usize,
     /// Repositories that could not be handled.
     pub failed: usize,
+    /// Messages the relay took.
+    pub sent: usize,
 }
 
 /// Gather every repository that is due and save what was seen.
@@ -168,42 +171,70 @@ pub fn gather_due(
     pass
 }
 
-/// The daemon's pass with its reads supplied: live config and host state.
+/// The daemon's pass with its reads and its sends supplied: live config and
+/// host state.
 pub(crate) fn pass_with(
     global_dir: &Path,
     state_dir: &Path,
     daemon_repos: &[String],
     now: DateTime<Utc>,
     gather: &mut dyn FnMut(&LoadedConfig, &str) -> RepoReport,
+    send: &mut Deliver<'_>,
 ) -> GatherPass {
     let config = match LoadedConfig::load_machine_global_from_dir(global_dir.to_path_buf()) {
         Ok(config) => config,
         Err(error) => {
             eprintln!("security: config: {error}");
             return GatherPass {
-                gathered: 0,
                 failed: 1,
+                ..GatherPass::default()
             };
         }
     };
     let delivery = DeliveryConfig::from_config(&config);
-    let relay_host = crate::relay::config::parse(&config.data)
-        .ok()
-        .and_then(|relay| relay.host_name);
-    let host = crate::owner_registry::resolve_host_name(relay_host.as_deref(), &|name| {
-        std::env::var(name).ok()
-    });
-    gather_due(
+    if !delivery.enabled {
+        return GatherPass::default();
+    }
+    // An unreadable `[relay]` sends nothing; gathering goes on.
+    let relay = crate::relay::config::parse(&config.data)
+        .map_err(|error| eprintln!("security: [relay] config: {error}"))
+        .ok();
+    let host = crate::owner_registry::resolve_host_name(
+        relay.as_ref().and_then(|relay| relay.host_name.as_deref()),
+        &|name| std::env::var(name).ok(),
+    );
+    let mut pass = gather_due(
         state_dir,
         &delivery,
         daemon_repos,
         &host,
         now,
         &mut |repo| gather(&config, repo),
-    )
+    );
+    let Some(relay) = relay else {
+        return pass;
+    };
+    let route = Route {
+        relay: &relay,
+        owner: is_owner(global_dir, state_dir),
+    };
+    let repos = if delivery.repos.is_empty() {
+        daemon_repos
+    } else {
+        &delivery.repos
+    };
+    pass.sent = delivery::send_due(state_dir, repos, &route, now, &mut |lead, message| {
+        send(&relay, &host, lead, message)
+    });
+    pass
 }
 
-/// The daemon's pass: [`pass_with`] reading GitHub and OSV.
+/// Hand one message to the relay.
+pub(crate) type Deliver<'a> =
+    dyn FnMut(&RelayConfig, &str, &Address, &str) -> Result<(), String> + 'a;
+
+/// The daemon's pass: [`pass_with`] reading GitHub and OSV and sending over
+/// the relay.
 #[must_use]
 pub fn daemon_pass(
     global_dir: &Path,
@@ -212,6 +243,9 @@ pub fn daemon_pass(
     now: DateTime<Utc>,
 ) -> GatherPass {
     let options = super::gather::Options::standard(now);
+    let runner = crate::relay::transport::ProcessRunner {
+        timeout: std::time::Duration::from_secs(40),
+    };
     pass_with(
         global_dir,
         state_dir,
@@ -227,5 +261,21 @@ pub fn daemon_pass(
             };
             super::gather::repository(&reader, &super::transport::OsvHttp, repo, &options)
         },
+        &mut |relay, host, lead, message| {
+            let mut routes = crate::relay::transport::Routes::new();
+            crate::relay::transport::send(&runner, relay, host, lead, message, &mut routes)
+                .map(|_| ())
+        },
     )
+}
+
+/// Whether this host is the one `[merge_queue] mutation_machine` names.
+pub(crate) fn is_owner(global_dir: &Path, state_dir: &Path) -> bool {
+    crate::merge_queue_control::authority_status(
+        state_dir,
+        Path::new("."),
+        crate::identity::RuntimeMode::Shipyard,
+        global_dir,
+    )
+    .is_ok_and(|status| status["authority_matches"].as_bool() == Some(true))
 }

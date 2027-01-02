@@ -828,6 +828,8 @@ where
         }
         Command::Security {
             last,
+            deliver,
+            dry_run: _,
             repos,
             fleet,
             stale_days,
@@ -841,6 +843,24 @@ where
                     &runtime_paths.state_dir,
                     &repos,
                     cli.json,
+                    stdout,
+                );
+            }
+            if deliver {
+                return security_cmd::deliver_dry_run(
+                    cli.mode.into(),
+                    &cwd,
+                    &runtime_paths.global_dir,
+                    &runtime_paths.state_dir,
+                    &security_cmd::SecurityArgs {
+                        repos,
+                        fleet,
+                        stale_days,
+                        history_days,
+                        max_alert_pages: max_alert_pages as usize,
+                        max_analysis_pages: max_analysis_pages as usize,
+                        json: cli.json,
+                    },
                     stdout,
                 );
             }

@@ -119,9 +119,8 @@ outage and is not retried. A plain "Not Found" or a refused permission is
 
 ## Telling the lead
 
-These are the rules for telling a repository's `[relay.repo."OWNER/REPO"] lead`
-when there is something new. Nothing calls them yet, so nothing is sent.
-Gathering and sending are separate: any opted-in host
+The same pass tells a repository's `[relay.repo."OWNER/REPO"] lead` when there
+is something new. Gathering and sending are separate: any opted-in host
 gathers, and only the host whose machine tag is `[merge_queue]
 mutation_machine` sends, with `[relay]` enabled and in `send` mode.
 
@@ -141,6 +140,14 @@ no alert number, package, advisory id or URL.
 - A failed send is retried at most once an hour from the saved result, without
   reading GitHub. `--last` shows the last error. A missing lead is an error;
   each repository gets its own message even when leads are shared.
+
+```bash
+shipyard security --deliver --dry-run     # reads now; writes and sends nothing
+```
+
+It prints, per repository, the message, where it would go or why it would not,
+and any source still waiting for its second failed read. Repositories default
+to `[security.delivery] repos`.
 
 ## `shipyard security --last`
 

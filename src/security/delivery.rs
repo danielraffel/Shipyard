@@ -5,11 +5,6 @@
 //! remembered only after the relay takes the message, so a shadow, disabled or
 //! failed send is still pending later.
 
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the daemon pass that sends is the next change")
-)]
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -349,4 +344,41 @@ pub(crate) fn send_due(
         }
     }
     taken
+}
+
+/// What the daemon would do with a report read now. Writes nothing.
+///
+/// # Errors
+///
+/// When the saved result cannot be used.
+pub(crate) fn preview(
+    state_dir: &Path,
+    route: &Route<'_>,
+    report: &RepoReport,
+    now: DateTime<Utc>,
+) -> Result<String, String> {
+    let repo = &report.repo;
+    let mut state = saved::load(state_dir, repo)?
+        .map(|document| document.delivery)
+        .unwrap_or_default();
+    let seen = Observation::of(report, now);
+    state.observe(&seen);
+    let pending = state.pending(&seen);
+    let mut lines = match pending.message(repo) {
+        None => vec![format!("{repo}: nothing to send")],
+        Some(message) => {
+            let to = match route.lead(repo) {
+                Ok(lead) => format!("would send to {}/{}", lead.host, lead.surface),
+                Err(held) => format!("would not send: {}", held.reason()),
+            };
+            vec![format!("{repo}: {to}"), format!("  {message}")]
+        }
+    };
+    for kind in &pending.unconfirmed {
+        lines.push(format!(
+            "  {} not read; told only if the next read fails too",
+            kind.label()
+        ));
+    }
+    Ok(lines.join("\n"))
 }

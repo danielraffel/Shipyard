@@ -432,7 +432,8 @@ fn a_pass_falls_back_to_the_daemons_repositories_and_counts_failures() {
         done,
         GatherPass {
             gathered: 1,
-            failed: 1
+            failed: 1,
+            sent: 0
         }
     );
     assert!(saved::load(state.path(), REPO).expect("load").is_some());
@@ -446,7 +447,14 @@ fn the_daemon_pass_reads_machine_config_and_starts_where_the_host_name_says() {
     };
     let repos = [REPO.to_owned()];
     let run = |state: &std::path::Path, now| {
-        pass_with(global.path(), state, &repos, now, &mut |_, _| report(0))
+        pass_with(
+            global.path(),
+            state,
+            &repos,
+            now,
+            &mut |_, _| report(0),
+            &mut |_, _, _, _| Ok(()),
+        )
     };
 
     write("");
@@ -550,4 +558,63 @@ fn with_no_repository_configured_every_saved_one_is_listed() {
     let repos: Vec<&str> = last.repos.iter().map(|repo| repo.repo.as_str()).collect();
     assert_eq!(repos, ["example/widget"]);
     assert_eq!(last.exit_code(), 0);
+}
+
+#[test]
+fn the_daemon_pass_sends_only_from_the_owner_and_to_daemon_repositories() {
+    let global = tempfile::tempdir().expect("dir");
+    let state = tempfile::tempdir().expect("dir");
+    std::fs::write(
+        global.path().join("config.toml"),
+        "[security.delivery]\nenabled = true\n[merge_queue]\nmutation_machine = \"owner\"\n\
+         [relay]\nmode = \"send\"\nhost_name = \"host-a\"\n\
+         [relay.repo.\"Example/Widget\"]\nlead = \"host-b/surface:1\"\n",
+    )
+    .expect("write");
+    let repos = [REPO.to_owned()];
+    let mut said = Vec::new();
+    let run = |now, said: &mut Vec<String>| {
+        pass_with(
+            global.path(),
+            state.path(),
+            &repos,
+            now,
+            &mut |_, _| report(1),
+            &mut |_, host, lead, _| {
+                said.push(format!("{host} {}/{}", lead.host, lead.surface));
+                Ok(())
+            },
+        )
+    };
+    assert_eq!(run(start(), &mut said).sent, 0);
+    assert!(said.is_empty());
+    std::fs::write(state.path().join("machine-tag"), "owner\n").expect("tag");
+    assert_eq!(run(start() + Duration::minutes(5), &mut said).sent, 1);
+    assert_eq!(said, ["host-a host-b/surface:1"]);
+}
+
+#[test]
+fn the_daemon_pass_gathers_but_sends_nothing_without_a_usable_relay() {
+    for relay in ["mode = \"bogus\"", "enabled = false\nmode = \"send\""] {
+        let global = tempfile::tempdir().expect("dir");
+        let state = tempfile::tempdir().expect("dir");
+        std::fs::write(
+            global.path().join("config.toml"),
+            format!(
+                "[security.delivery]\nenabled = true\n[merge_queue]\nmutation_machine = \"owner\"\n\
+                 [relay]\n{relay}\n[relay.repo.\"Example/Widget\"]\nlead = \"host-b/surface:1\"\n"
+            ),
+        )
+        .expect("write");
+        std::fs::write(state.path().join("machine-tag"), "owner\n").expect("tag");
+        let pass = pass_with(
+            global.path(),
+            state.path(),
+            &[REPO.to_owned()],
+            start(),
+            &mut |_, _| report(1),
+            &mut |_, _, _, _| panic!("sent"),
+        );
+        assert_eq!((pass.gathered, pass.sent), (1, 0), "{relay}");
+    }
 }

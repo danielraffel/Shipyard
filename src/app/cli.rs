@@ -679,6 +679,13 @@ pub(super) enum Command {
             "fleet", "stale_days", "history_days", "max_alert_pages", "max_analysis_pages"
         ])]
         last: bool,
+        /// With --dry-run: read now and print what the daemon would tell each
+        /// repository's lead, and why it would not. Writes and sends nothing.
+        #[arg(long, requires = "dry_run", conflicts_with = "last")]
+        deliver: bool,
+        /// Only with --deliver.
+        #[arg(long = "dry-run", requires = "deliver")]
+        dry_run: bool,
         /// OWNER/REPO; repeat for several. Defaults to the `origin` remote.
         #[arg(long = "repo", value_name = "OWNER/REPO")]
         repos: Vec<String>,
