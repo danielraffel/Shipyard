@@ -1,4 +1,4 @@
-//! Which repositories are due a gather, and saving what it saw.
+//! Gathering on a schedule, from the daemon.
 //!
 //! ```toml
 //! [security.delivery]        # machine-global
@@ -21,6 +21,8 @@ use super::RepoReport;
 use super::saved::{self, Observation, SAVED_SCHEMA, Saved};
 use crate::config::LoadedConfig;
 
+/// How often the daemon asks whether a gather is due.
+pub const CHECK_INTERVAL_SECS: u64 = 5 * 60;
 /// Gathers of one repository in one interval.
 pub const MAX_ATTEMPTS: u32 = 3;
 /// Default hours between gathers.
@@ -96,7 +98,7 @@ pub fn due(
     (retry && waited && saved.attempts < MAX_ATTEMPTS).then_some((cycle, saved.attempts + 1))
 }
 
-/// What one pass did: counts only.
+/// What one daemon pass did. Broadcast to subscribers, so counts only.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct GatherPass {
     /// Repositories gathered.
@@ -160,4 +162,66 @@ pub fn gather_due(
         }
     }
     pass
+}
+
+/// The daemon's pass with its reads supplied: live config and host state.
+pub(crate) fn pass_with(
+    global_dir: &Path,
+    state_dir: &Path,
+    daemon_repos: &[String],
+    now: DateTime<Utc>,
+    gather: &mut dyn FnMut(&LoadedConfig, &str) -> RepoReport,
+) -> GatherPass {
+    let config = match LoadedConfig::load_machine_global_from_dir(global_dir.to_path_buf()) {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("security: config: {error}");
+            return GatherPass {
+                gathered: 0,
+                failed: 1,
+            };
+        }
+    };
+    let delivery = DeliveryConfig::from_config(&config);
+    let relay_host = crate::relay::config::parse(&config.data)
+        .ok()
+        .and_then(|relay| relay.host_name);
+    let host = crate::owner_registry::resolve_host_name(relay_host.as_deref(), &|name| {
+        std::env::var(name).ok()
+    });
+    gather_due(
+        state_dir,
+        &delivery,
+        daemon_repos,
+        &host,
+        now,
+        &mut |repo| gather(&config, repo),
+    )
+}
+
+/// The daemon's pass: [`pass_with`] reading GitHub and OSV.
+#[must_use]
+pub fn daemon_pass(
+    global_dir: &Path,
+    state_dir: &Path,
+    daemon_repos: &[String],
+    now: DateTime<Utc>,
+) -> GatherPass {
+    let options = super::gather::Options::standard(now);
+    pass_with(
+        global_dir,
+        state_dir,
+        daemon_repos,
+        now,
+        &mut |config, repo| {
+            let reader = super::transport::GhReader {
+                actions: crate::cloud::GitHubActions::from_loaded_config(
+                    std::env::temp_dir(),
+                    config,
+                )
+                .with_repo_override(repo),
+            };
+            super::gather::repository(&reader, &super::transport::OsvHttp, repo, &options)
+        },
+    )
 }

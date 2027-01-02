@@ -60,6 +60,20 @@ pub struct Options {
     pub max_analysis_pages: usize,
 }
 
+impl Options {
+    /// The command line's defaults.
+    #[must_use]
+    pub fn standard(now: DateTime<Utc>) -> Self {
+        Self {
+            now,
+            stale_days: 7,
+            history_days: 14,
+            max_alert_pages: 20,
+            max_analysis_pages: 30,
+        }
+    }
+}
+
 /// The records of a paginated list, and why it was cut short if it was.
 struct Listing {
     records: Vec<Value>,

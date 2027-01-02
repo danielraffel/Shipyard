@@ -285,6 +285,9 @@ pub fn run_blocking(config: DaemonRunConfig) -> Result<(), DaemonRunError> {
         mpsc::channel::<crate::metrics::import_schedule::ImportPass>();
     let mut metrics_import_in_flight = false;
     let mut next_metrics_import_at = Instant::now() + initial_metrics_import_delay();
+    let (security_tx, security_rx) = mpsc::channel::<crate::security::schedule::GatherPass>();
+    let mut security_in_flight = false;
+    let mut next_security_at = Instant::now() + initial_security_delay();
     let (wait_watch_tx, wait_watch_rx) = mpsc::channel::<crate::relay::waits::WatchReport>();
     let mut wait_watch_in_flight = false;
     let mut next_wait_watch_at = Instant::now() + WAIT_WATCH_INTERVAL;
@@ -348,6 +351,10 @@ pub fn run_blocking(config: DaemonRunConfig) -> Result<(), DaemonRunError> {
             metrics_import_in_flight = false;
             publish_metrics_import_pass(&server, &last_event_at, &pass);
         }
+        while let Ok(pass) = security_rx.try_recv() {
+            security_in_flight = false;
+            publish_security_pass(&server, &last_event_at, pass);
+        }
         while let Ok(report) = wait_watch_rx.try_recv() {
             wait_watch_in_flight = false;
             publish_wait_watch_pass(&server, &last_event_at, &report);
@@ -387,6 +394,17 @@ pub fn run_blocking(config: DaemonRunConfig) -> Result<(), DaemonRunError> {
                 config.state_dir.clone(),
                 repos.clone(),
                 metrics_import_tx.clone(),
+            );
+        }
+        if should_start_security(security_in_flight, now, next_security_at) {
+            security_in_flight = true;
+            next_security_at =
+                now + Duration::from_secs(crate::security::schedule::CHECK_INTERVAL_SECS);
+            start_security_worker(
+                config.global_dir.clone(),
+                config.state_dir.clone(),
+                repos.clone(),
+                security_tx.clone(),
             );
         }
         if !wait_watch_in_flight && now >= next_wait_watch_at {
@@ -837,6 +855,55 @@ fn publish_metrics_import_pass(
         "kind": "metrics_import_pass",
         "payload": pass,
     }));
+}
+
+/// Like the metrics import, the first check waits one check interval.
+#[cfg(unix)]
+fn initial_security_delay() -> Duration {
+    Duration::from_secs(crate::security::schedule::CHECK_INTERVAL_SECS)
+}
+
+#[cfg(unix)]
+fn should_start_security(in_flight: bool, now: Instant, next_at: Instant) -> bool {
+    !in_flight && now >= next_at
+}
+
+/// `[security.delivery]` is re-read each pass and is off by default.
+#[cfg(unix)]
+fn start_security_worker(
+    global_dir: PathBuf,
+    state_dir: PathBuf,
+    repos: Vec<String>,
+    sender: mpsc::Sender<crate::security::schedule::GatherPass>,
+) {
+    thread::spawn(move || {
+        let pass =
+            crate::security::schedule::daemon_pass(&global_dir, &state_dir, &repos, Utc::now());
+        let _ = sender.send(pass);
+    });
+}
+
+/// Subscribers learn only that a pass ran, never what it found.
+#[cfg(unix)]
+fn publish_security_pass(
+    server: &IpcServer,
+    last_event_at: &Arc<Mutex<Option<f64>>>,
+    pass: crate::security::schedule::GatherPass,
+) {
+    let Some(event) = security_event(pass) else {
+        return;
+    };
+    if let Ok(mut last_event_at) = last_event_at.lock() {
+        *last_event_at = Some(daemon_timestamp());
+    }
+    server.broadcast_event(event);
+}
+
+/// Nothing for a pass that did nothing.
+#[cfg(unix)]
+fn security_event(pass: crate::security::schedule::GatherPass) -> Option<serde_json::Value> {
+    (pass != crate::security::schedule::GatherPass::default())
+        .then(|| serde_json::json!({"kind": "security_gather_pass", "payload": pass}))
 }
 
 #[cfg(unix)]
@@ -5584,5 +5651,42 @@ mod tests {
             }
         }
         None
+    }
+}
+
+#[cfg(all(test, unix))]
+mod security_tick_tests {
+    use std::time::{Duration, Instant};
+
+    use super::{initial_security_delay, security_event, should_start_security};
+    use crate::security::schedule::GatherPass;
+
+    #[test]
+    fn a_pass_waits_its_turn_and_never_overlaps() {
+        let now = Instant::now();
+        assert!(should_start_security(false, now, now));
+        assert!(!should_start_security(true, now, now));
+        assert!(!should_start_security(
+            false,
+            now,
+            now + Duration::from_secs(1)
+        ));
+        assert_eq!(initial_security_delay(), Duration::from_secs(300));
+    }
+
+    #[test]
+    fn subscribers_hear_counts_only_and_only_of_work() {
+        assert!(security_event(GatherPass::default()).is_none());
+        let event = security_event(GatherPass {
+            gathered: 2,
+            failed: 1,
+        });
+        assert_eq!(
+            event,
+            Some(serde_json::json!({
+                "kind": "security_gather_pass",
+                "payload": {"gathered": 2, "failed": 1},
+            }))
+        );
     }
 }
