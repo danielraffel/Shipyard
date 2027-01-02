@@ -127,6 +127,7 @@ pub(super) fn deliver_dry_run<W: Write>(
     let route = Route {
         relay: &relay,
         owner: schedule::is_owner(global_dir, state_dir),
+        remind: delivery.remind,
     };
     let options = options(args);
     for repo in &repos {

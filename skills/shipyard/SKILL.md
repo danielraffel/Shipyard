@@ -358,7 +358,8 @@ the pins in `tools/deps/manifest.json` (`docs/security-report.md`).
   result.
 - Only the `[merge_queue] mutation_machine` host sends news to the relay lead,
   counts only; `--deliver --dry-run` shows what it would send and why not.
-  Nothing is marked told until the relay takes the message.
+  Nothing is marked told until the relay takes the message. Findings still open
+  `remind_days` (7; 0 off) after the last taken message get one reminder.
 - The output is private. Never paste it into a public issue, PR, comment or
   commit message, and do not add a path that posts it to GitHub.
 - Exit 10 means something is open, 9 means it could not check everything, 0

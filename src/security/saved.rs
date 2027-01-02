@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -149,6 +149,16 @@ impl Observation {
     pub fn open(&self) -> usize {
         self.sources.values().map(|source| source.open).sum()
     }
+}
+
+/// A saved result older than this cannot be relied on.
+const MAX_AGE_DAYS: i64 = 3;
+
+/// Whether a result gathered then is too old, or dated in the future, to use.
+#[must_use]
+pub fn too_old(gathered_at: DateTime<Utc>, now: DateTime<Utc>) -> bool {
+    let age = now - gathered_at;
+    age > Duration::days(MAX_AGE_DAYS) || age < -Duration::minutes(5)
 }
 
 /// The saved document of one repository.

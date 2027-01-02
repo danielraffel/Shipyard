@@ -5,15 +5,12 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::Path;
 
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 use serde::Serialize;
 
 use super::saved::{self, SavedState, SourceKind, SourceSnapshot};
 use super::schedule::DeliveryConfig;
 use super::{EXIT_SECURITY_OPEN, EXIT_SECURITY_UNKNOWN};
-
-/// A saved result older than this cannot be relied on.
-const MAX_AGE_DAYS: i64 = 3;
 
 /// What can be said about one repository.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -104,7 +101,7 @@ fn one(state_dir: &Path, config: &DeliveryConfig, repo: &str, now: DateTime<Utc>
             .sources
             .values()
             .all(|source| source.state == SavedState::Ok);
-    entry.status = if age > Duration::days(MAX_AGE_DAYS) || age < -Duration::minutes(5) {
+    entry.status = if saved::too_old(observation.gathered_at, now) {
         LastStatus::Stale
     } else if observation.open() > 0 {
         LastStatus::Open
