@@ -356,8 +356,9 @@ the pins in `tools/deps/manifest.json` (`docs/security-report.md`).
   each host's own result under `<state>/security/`; `--last` prints counts from
   it without any network read. It never exits 0 on a missing, old or partial
   result.
-- The rules for telling a lead (`src/security/delivery.rs`) mark nothing told
-  until the relay takes the message. Nothing sends yet.
+- Only the `[merge_queue] mutation_machine` host sends news to the relay lead,
+  counts only; `--deliver --dry-run` shows what it would send and why not.
+  Nothing is marked told until the relay takes the message.
 - The output is private. Never paste it into a public issue, PR, comment or
   commit message, and do not add a path that posts it to GitHub.
 - Exit 10 means something is open, 9 means it could not check everything, 0

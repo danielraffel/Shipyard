@@ -5680,12 +5680,13 @@ mod security_tick_tests {
         let event = security_event(GatherPass {
             gathered: 2,
             failed: 1,
+            sent: 3,
         });
         assert_eq!(
             event,
             Some(serde_json::json!({
                 "kind": "security_gather_pass",
-                "payload": {"gathered": 2, "failed": 1},
+                "payload": {"gathered": 2, "failed": 1, "sent": 3},
             }))
         );
     }

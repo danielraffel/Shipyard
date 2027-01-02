@@ -1,8 +1,10 @@
 //! What is told to a lead, and when. Everything here is invented.
 
+use std::path::Path;
+
 use chrono::{DateTime, Duration, Utc};
 
-use super::delivery::{DeliveryState, Held, Route, send_due};
+use super::delivery::{DeliveryState, Held, Route, preview, send_due};
 use super::last;
 use super::saved;
 use super::saved_tests::{config, report, start};
@@ -296,6 +298,36 @@ fn an_unusable_saved_file_sends_nothing() {
 }
 
 #[test]
+fn a_preview_says_what_would_happen_and_writes_nothing() {
+    let dir = tempfile::tempdir().expect("dir");
+    let shadow = relay("mode = \"shadow\"");
+    let say = |dir: &Path, answer: &RepoReport| {
+        let route = Route {
+            relay: &shadow,
+            owner: true,
+        };
+        preview(dir, &route, answer, start()).expect("preview")
+    };
+    let mut answer = report(1);
+    answer.scans = broken().scans;
+    let text = say(dir.path(), &answer);
+    assert!(
+        text.contains("would not send: the relay is in shadow mode"),
+        "{text}"
+    );
+    assert!(
+        text.contains("scans not read; told only if the next read fails too"),
+        "{text}"
+    );
+    assert!(!text.contains("left-pad"), "{text}");
+    assert_eq!(
+        say(dir.path(), &report(0)),
+        "Example/Widget: nothing to send"
+    );
+    assert!(!dir.path().join("security").exists());
+}
+
+#[test]
 fn a_healthy_leg_does_not_clear_a_broken_one_it_looks_like() {
     let leg = |name: &str, error: &str| {
         serde_json::json!({
@@ -380,4 +412,37 @@ fn an_old_send_error_is_dropped_when_nothing_is_waiting() {
     assert_eq!(host.state().last_error.as_deref(), Some("no route"));
     assert_eq!(host.day(&report(0)), None);
     assert_eq!(host.state().last_error, None);
+}
+
+#[test]
+fn a_preview_names_the_lead_or_why_nothing_goes() {
+    let dir = tempfile::tempdir().expect("dir");
+    let say = |config: &RelayConfig, owner| {
+        let route = Route {
+            relay: config,
+            owner,
+        };
+        let text = preview(dir.path(), &route, &report(1), start()).expect("preview");
+        text.lines().next().expect("line").to_owned()
+    };
+    let no_lead = crate::relay::config::parse(&"[relay]\nmode = \"send\"".parse().expect("toml"))
+        .expect("relay");
+    assert_eq!(
+        say(&sending(), true),
+        "Example/Widget: would send to host-b/surface:1"
+    );
+    for (config, owner, reason) in [
+        (
+            sending(),
+            false,
+            "this host is not [merge_queue] mutation_machine",
+        ),
+        (relay("enabled = false"), true, "the relay is disabled"),
+        (no_lead, true, "no [relay.repo] lead is configured"),
+    ] {
+        assert_eq!(
+            say(&config, owner),
+            format!("Example/Widget: would not send: {reason}")
+        );
+    }
 }
